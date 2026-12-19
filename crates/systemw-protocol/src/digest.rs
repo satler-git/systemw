@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Error produced when parsing a digest or blob identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -211,10 +212,61 @@ mod tests {
     }
 
     #[test]
+    fn app_revision_id_binds_manifest_and_artifacts() {
+        let wasm = ContentDigest::parse(format!("sha256:{HEX}")).unwrap();
+        let a = compute_revision_id("[app]\nid = \"a\"\n", &wasm, None);
+        let b = compute_revision_id("[app]\nid = \"b\"\n", &wasm, None);
+        assert_ne!(a, b);
+        let assets = ContentDigest::parse(format!("sha256:{}", "f".repeat(64))).unwrap();
+        assert_ne!(
+            a,
+            compute_revision_id("[app]\nid = \"a\"\n", &wasm, Some(&assets))
+        );
+        assert_eq!(a, compute_revision_id("[app]\nid = \"a\"\n", &wasm, None));
+    }
+
+    #[test]
     fn blob_ids_reject_unsafe_locators() {
         assert!(BlobId::parse("sha256:abc_-").is_ok());
         for bad in ["", "-lead", "has space", "../etc", "x/y", "x\ny"] {
             assert!(BlobId::parse(bad).is_err(), "accepted {bad}");
         }
     }
+}
+
+/// Domain separator for App revision identifiers.
+pub const APP_REVISION_FORMAT: &[u8] = b"systemw-app-revision-v1";
+
+/// Computes the immutable content-addressed revision identifier from the raw
+/// App manifest, wasm digest, and optional assets digest.
+pub fn compute_revision_id(
+    manifest_toml: &str,
+    wasm_digest: &ContentDigest,
+    assets_digest: Option<&ContentDigest>,
+) -> ContentDigest {
+    let mut hasher = Sha256::new();
+    hasher.update((APP_REVISION_FORMAT.len() as u64).to_be_bytes());
+    hasher.update(APP_REVISION_FORMAT);
+    hasher.update((manifest_toml.len() as u64).to_be_bytes());
+    hasher.update(manifest_toml.as_bytes());
+    let wasm = wasm_digest.as_str().as_bytes();
+    hasher.update((wasm.len() as u64).to_be_bytes());
+    hasher.update(wasm);
+    match assets_digest {
+        Some(digest) => {
+            hasher.update(1u8.to_be_bytes());
+            let assets = digest.as_str().as_bytes();
+            hasher.update((assets.len() as u64).to_be_bytes());
+            hasher.update(assets);
+        }
+        None => hasher.update(0u8.to_be_bytes()),
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    ContentDigest::parse(format!("sha256:{hex}")).expect("sha256 digest is canonical")
 }

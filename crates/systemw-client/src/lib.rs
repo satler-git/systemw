@@ -69,7 +69,51 @@ impl AdminClient {
         let frame = encode_request_frame(request)?;
         self.writer.write_all(&frame).await?;
         self.writer.flush().await?;
+        self.read_response().await
+    }
 
+    /// Sends a request followed immediately by raw payload bytes on the same
+    /// connection (used by `PutBlob` and `SecretSet`), then reads the
+    /// version-checked JSON response.
+    pub async fn request_with_payload(
+        &mut self,
+        request: &AdminRequest,
+        payload: &[u8],
+    ) -> Result<AdminResponse, ClientError> {
+        let frame = encode_request_frame(request)?;
+        self.writer.write_all(&frame).await?;
+        self.writer.write_all(payload).await?;
+        self.writer.flush().await?;
+        self.read_response().await
+    }
+
+    /// Uploads a secret value off the JSON channel.
+    pub async fn secret_set(
+        &mut self,
+        name: &str,
+        value: &[u8],
+    ) -> Result<AdminResponse, ClientError> {
+        let request = AdminRequest::SecretSet {
+            name: name.to_owned(),
+            value_len: value.len() as u32,
+        };
+        self.request_with_payload(&request, value).await
+    }
+
+    /// Uploads artifact bytes and then references them in `PublishApp`.
+    pub async fn put_blob(
+        &mut self,
+        digest: &systemw_protocol::digest::ContentDigest,
+        bytes: &[u8],
+    ) -> Result<AdminResponse, ClientError> {
+        let request = AdminRequest::PutBlob {
+            digest: digest.clone(),
+            size_bytes: bytes.len() as u64,
+        };
+        self.request_with_payload(&request, bytes).await
+    }
+
+    async fn read_response(&mut self) -> Result<AdminResponse, ClientError> {
         let mut line = Vec::new();
         let mut limited = (&mut self.reader).take((MAX_ADMIN_FRAME_BYTES as u64).saturating_add(1));
         let read = limited.read_until(b'\n', &mut line).await?;

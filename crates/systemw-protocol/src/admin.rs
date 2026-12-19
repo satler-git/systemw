@@ -22,9 +22,9 @@
 //! `app build` runs the build command and WIT/metadata validation in the CLI
 //! process. `PublishApp` therefore carries artifact references (digest + blob
 //! id in the node's local content-addressed store) rather than asking the
-//! daemon to execute build commands. The byte-upload channel into the blob
-//! store is part of the blob-store layer (Phase 1 local CAS, Phase 3
-//! `iroh-blobs`) and is not implemented in this scaffold.
+//! daemon to execute build commands. Artifact bytes are uploaded through
+//! `PutBlob`, followed by exactly `size_bytes` raw bytes on the same
+//! connection (the same raw-payload framing as `SecretSet`).
 
 use std::path::PathBuf;
 
@@ -43,6 +43,9 @@ pub const MAX_ADMIN_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum raw secret payload accepted after a `secret-set` request line.
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
+
+/// Maximum raw artifact payload accepted after a `put-blob` request line.
+pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default control socket relative to `$XDG_RUNTIME_DIR`.
 pub const CONTROL_SOCKET_RELATIVE: &str = "systemw/control.sock";
@@ -250,6 +253,15 @@ pub enum AdminRequest {
         instance: InstanceId,
         /// Key to read.
         key: String,
+    },
+    /// Upload artifact bytes into the node-local content-addressed blob
+    /// store. Exactly `size_bytes` raw bytes follow the JSON line (see module
+    /// docs); the daemon verifies the SHA-256 digest before acknowledging.
+    PutBlob {
+        /// Expected `sha256:<hex>` digest of the following bytes.
+        digest: ContentDigest,
+        /// Number of raw bytes that immediately follow the JSON line.
+        size_bytes: u64,
     },
     /// Register or rotate a node-local secret. Raw value bytes follow the
     /// JSON line (see module docs); this request carries only the length.
@@ -527,6 +539,21 @@ mod tests {
         assert!(!text.contains("build"));
         assert!(text.contains("sha256:aaa"));
         assert_eq!(decode_request_frame(text.as_bytes()).unwrap(), request);
+    }
+
+    #[test]
+    fn put_blob_carries_digest_and_size_not_bytes() {
+        let digest = digest('e');
+        let request = AdminRequest::PutBlob {
+            digest: digest.clone(),
+            size_bytes: 4096,
+        };
+        let frame = encode_request_frame(&request).unwrap();
+        let text = String::from_utf8(frame.clone()).unwrap();
+        assert!(text.contains("\"method\":\"put-blob\""));
+        assert!(text.contains(&digest.to_string()));
+        assert_eq!(decode_request_frame(&frame).unwrap(), request);
+        assert!(ADMIN_PROTOCOL_VERSION == 2);
     }
 
     #[test]

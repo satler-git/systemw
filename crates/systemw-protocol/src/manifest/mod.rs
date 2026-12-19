@@ -141,16 +141,19 @@ pub(crate) fn validate_secret_reference(
             "secret reference must not be empty",
         ));
     }
-    if value.len() > 256 {
+    if value.len() > 128 {
         return Err(ValidationError::new(
             field,
-            "secret reference must be at most 256 bytes",
+            "secret reference must be at most 128 bytes",
         ));
     }
-    if !value.bytes().all(|b| b.is_ascii_graphic()) {
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
         return Err(ValidationError::new(
             field,
-            "secret reference must contain printable ASCII without whitespace",
+            "secret reference may only contain ASCII letters, digits, '_', '-', and '.'",
         ));
     }
     Ok(())

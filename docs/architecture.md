@@ -1,7 +1,7 @@
 # systemw 本番実装アーキテクチャと実装順序
 
-更新日: 2026-12-19
-状態: 基礎 scaffold + 監査指摘に基づく Step 1 契約修正まで完了（ランタイム実装はこれから）
+更新日: 2026-12-20
+状態: Phase 1 完了（Step 2 縦スライス + Step 3 単体ノード、受入シナリオ・独立監査指摘反映済み）。Phase 2 契約確定・`harmion-client` 実装中
 
 正本の設計は [systemw.md](../systemw.md)。本書は本番 Cargo workspace の
 依存方向・境界・実装順序を固定し、実装と文書がずれた場合の正本を
@@ -68,18 +68,19 @@ systemw-domain   (serde, thiserror only)
    ▲
 systemw-protocol (domain + serde/toml/serde_json/sha2/chrono-tz)
    ▲
-systemw-node     (domain, protocol, runtime, store, cluster)
+systemw-node     (domain, protocol, runtime, store, cluster + tokio/chrono)
    ▲
-apps/systemwd    (node, protocol, domain)
+apps/systemwd    (node, protocol, domain, runtime)
+apps/systemw     (client, protocol, domain, node, runtime; `dev` runs the in-process node)
 
-systemw-store    (domain only)
-systemw-runtime  (domain + wasmtime; async-trait)
+systemw-store    (domain + rusqlite/aes-gcm/rand)
+systemw-runtime  (domain + wasmtime/wasmtime-wasi/wasmtime-wasi-http + reqwest/url)
 systemw-cluster  (domain + async-trait)
 systemw-client   (protocol + tokio)
-apps/systemw     (client + protocol)
 
-systemw-sdk      (serde, serde_json; host-compatible helpers; guest bindings target-gated later)
-systemw-ext-harmion / systemw-harmion-sdk / systemw-android-ffi (placeholders, no deps yet)
+systemw-sdk      (serde/serde_json + systemw-sdk-macros; wit-bindgen guest bindings are wasm32-only)
+systemw-sdk-macros (proc-macro: scheduled/oneshot/simple/alarm/http attributes)
+systemw-ext-harmion / systemw-harmion-sdk / systemw-android-ffi (placeholders, Phase 2/4)
 ```
 
 ルール:
@@ -113,26 +114,28 @@ systemw-ext-harmion / systemw-harmion-sdk / systemw-android-ffi (placeholders, n
 |---|---|---|
 | 共有・契約 | `systemw-domain` | 検証付き ID、`NodeType`、`ConsistencyPolicy`、`KvDelta`、`AlarmUpdate`、`StateBundle`。`ControlState` はローカル時計／制御時刻を別引数にし、`begin_handoff`/`commit_handoff`/`activate`/`abort_before_commit`/`renew_lease`/`takeover` に線形化観測 `observed` を必須化。`Epoch(0)`・空 Active 集合・不整合 handoff を deserialize で拒否。Active Membership の removed は単一 owner のみ検証し、joint consensus は cluster 責務 |
 | | `systemw-protocol` | `systemw-app.toml` / `instance.toml` のパースと検証（`schema_version` 省略可/1 固定、相対パス、必須 config、Secret スロット完全一致、アプリ ID 一致、正規 URL パターン、Secret ヘッダの予約名・重複・`{secret}` 1 回、cron 5 フィールドの範囲/名前/リスト/範囲/ステップ、IANA timezone、simple 排他、node_types、app_revision の `sha256:<64hex>`）。`WitContract`/WIT allowlist（`wasi:cli` の許可 interface と `wasi:cli/run` 拒否を明文化）、`EffectiveCapabilities` / `ApprovalDiff` / fingerprint、管理 API v2 エンベロープ・成果物参照・承認・Secret raw 入力・logs/KV read DTO |
-| コア実行基盤 | `systemw-runtime` | Wasmtime 51.0.2 の公開境界は不透明（型非公開）。`KvBuffer` は全操作で key/value/instance 上限を検証し、`snapshot_checkpoint()` の世代トークンを `commit_checkpoint(&token)` で検証（途中変更は `StaleCheckpoint`、原子的拒否）。`AlarmBuffer` は `set(at, local_now)` で `invalid-time` を検証し、発火コンテキストの checkpoint 消費（set/clear 優先、なければ旧予約を消費）と trap rollback を実装。`Extension` は 5 フックすべて（Capability Provider / Trigger Source / Health / async Handoff / Provisioning）と `ExtensionContext` を持つ |
-| | `systemw-store` | マイグレーション v2: `instances` から `approvals_json` を除去し `capability_approvals` を追加。`commit_control`/`load_control` で `raft_control` を epoch 単調・owner 変更は epoch 増必須で管理。`apply_checkpoint` は KV 差分・alarm 更新・kv_meta を 1 トランザクションで適用し、`raft_control` の確定 epoch と一致しない更新（古い／未来）を拒否。`load_alarm`、承認記録/取得 |
+| コア実行基盤 | `systemw-runtime` | Wasmtime 51.0.2 の公開境界は不透明（型非公開）。`wit/` から scheduled/oneshot/simple/alarm/http の別ワールドを生成し、`wasi:state`・`alarm`・`keyvalue/store`・`config/store`・`logging`・`cli`（空環境/stdout/stderr はログ捕捉）・clock/random、HTTP 有効時のみ `wasi:http/types` + `client` をリンク（filesystem/sockets/cli-run は非リンク）。WIT メタデータ抽出は `Component::component_type()` から import/export 名を返す。`KvBuffer` 世代トークン checkpoint、`AlarmBuffer` firing 消費/set・clear 優先/trap rollback、auto-checkpoint と trap rollback、`simple` の drain + 期限切れ epoch callback、全トリガーの呼び出しタイムアウト（専用 epoch ticker スレッド + ストア別 callback で他ストアを巻き込まない）、メモリ上限（既定 128 MiB）。HTTP は URL 正規化・allowlist・全解決 IP の SSRF 検査と1アドレスピン留め・redirect 禁止・`no_proxy`・Secret ヘッダ上書き注入（HTTPS/許可 host のみ）・リクエスト/レスポンス 16 MiB 上限の逐次検査・DNS/リクエスト/DNS タイムアウトを実装。`Extension` は 5 フックと `ExtensionContext` を維持（`harmion:*` の具体的な capability/trigger 登録は Phase 2 の WIT と同時に接続） |
+| | `systemw-store` | マイグレーション v3: `capability_approvals`、instance ごとの有効 capability ベースライン `instance_capabilities`、上限付き logs（インスタンスあたり 5000 行に剪定）。`apps/app_revisions` は不変コンテンツ（同一 revision の異内容上書きを拒否）。`commit_control`/`load_control`、KV/alarm/kv_meta 原子 checkpoint と epoch フェンシング、`load_alarm`。Secret Store は AES-256-GCM（ランダム 96-bit nonce、CR/LF/NUL 拒否）、ノードローカル `<db>.key`（32 byte、0600・所有者検査・親ディレクトリ fsync）。 |
 | | `systemw-cluster` | `ControlPlane` trait と Phase 1 用 `StandaloneControlPlane`。Iroh/OpenRaft は未導入。Phase 3 で同じクレートに閉じ込め、Node へは `Node::open_with_control` で注入する |
-| | `systemw-node` | `Node::open` / `open_with_control`。データディレクトリに `node.id` / `node.type` を永続化し、不一致を拒否。`with_store` は短い同期処理専用（async からは blocking worker 経由）。`NodeStatus`、`TriggerKind` |
+| | `systemw-node` | `Node::open` / `open_with_control`。データディレクトリに `node.id` / `node.type` を永続化。CAS 成果物配置（SHA-256/サイズ検証、revision ID は manifest+wasm+assets の内容アドレス）、publish/plan/apply（承認 fingerprint 必須、実行時も承認ベースラインと照合し未承認の権限拡大を拒否）、所有権/epoch/リース検査、実行中のリース継続更新（実行ごとの lease keeper）と checkpoint sink / 外部 HTTP の自己フェンシング（`LeaseFence`）、Scheduled/Oneshot/Simple/Alarm/HTTP 実行、simple resident の起動・停止、cron tick と alarm 発火（失敗時は指数バックオフ、初回+最大 6 回再試行）、KV/logs/Secret API |
 | オプショナル拡張 | `systemw-ext-harmion` | Phase 2 プレースホルダ（`EXTENSION_ID`、feature 配線は Step 4） |
-| 実行体・SDK | `systemw-client` | 管理 API v2 エンベロープを送受信しバージョン不一致を拒否。`request` / `request_ok` / `ping` / `node_status` |
-| | `systemw-sdk` | 型付き KV JSON ヘルパと `MemoryKv` モック。ゲスト WIT バインディングは Step 2/3 で追加。native 互換の純粋ヘルパを維持し、wasm 専用依存は `[target.'cfg(target_arch = "wasm32")'.dependencies]` に置く。ゲストは `cargo build -p systemw-sdk --target wasm32-wasip3` のように package 指定でビルドし、`--workspace --target wasm32-*` は使わない（ホスト専用クレートを含むため） |
+| 実行体・SDK | `systemw-client` | 管理 API v2 エンベロープを送受信しバージョン不一致を拒否。`request` / `request_ok` / `request_with_payload` / `secret_set` / `put_blob` / `ping` / `node_status` |
+| | `systemw-sdk` | 型付き KV JSON ヘルパと `MemoryKv`、`ConfigProvider`/`MemoryConfig`。wasm32 では `wit-bindgen` でゲスト WIT バインディング（`systemw_sdk::wasm`）を生成し checkpoint/alarm/KV/config/log ヘルパを提供。`systemw-sdk-macros` が `#[scheduled]` / `#[oneshot]` / `#[simple]` / `#[alarm]` / `#[http]` 属性マクロを提供 |
 | | `systemw-harmion-sdk` | Phase 2 プレースホルダ |
-| | `apps/systemwd` | データディレクトリ・Node 起動、`0700` dir / `0600` socket、symlink 拒否、stale socket の安全な検出と除去（接続拒否を確認し inode 再確認後のみ削除）、`SO_PEERCRED` UID 一致検査、SIGINT/SIGTERM 終了、管理 API エンベロープ検証、`secret-set` の raw バイト消費（ログ・応答に出さない）。`ping` / `node_status` / `instance_ps` が動作、他は未実装エラー |
-| | `apps/systemw` | CLI 骨格。socket 解決は `systemwd` と同じ `resolve_control_socket`（`--socket` > `SYSTEMW_CONTROL_SOCKET` > XDG 既定）。`status` のみ実動作 |
+| | `apps/systemwd` | 管理 API 全ハンドラ、raw Secret/成果物チャネル（過大ペイロード時は接続を閉じる）、Loopback Surface（`127.0.0.1:<port>`、`<instance>.localhost:<port>` Host 検査、同一 Origin 必須/GET 以外の Origin 必須、`Sec-Fetch-Site` 検査、`ingress="local"` のみ）、cron/alarm ticker、SIGINT/SIGTERM graceful shutdown と resident drain |
+| | `apps/systemw` | `status` / `dev` / `app build` / `app publish`（CAS アップロード・assets tar 対応）/ `instance apply`（diff 表示 + 対話または `--yes` 承認）/ `ps` / `logs` / `run` / `handoff` / `stop` / `kv` / `secret set`（端末ではエコー無効）/ `list` / `rm` |
 | | `systemw-android-ffi` | Phase 4 プレースホルダ（`cdylib`） |
 
-未実装点は各ファイルの `TODO(phase-...)` と `not_implemented` 応答で明示する。
-特に以下は Step 2 以降の担当:
-- 実コンポーネントからの WIT メタデータ抽出（`WitContract` を生成する部分）
-- ランタイムの WIT ホストバインディング（`systemw:state` / `alarm`、`wasi:keyvalue` / `config` / `logging` / `cli`）
-- トリガー実行ランナー、`simple` の drain、epoch interruption、HTTP プロキシ・URL 正規化/SSRF・Secret 注入フック
-- 管理 API の各操作ハンドラ（`PlanInstance` / `ApplyInstance` の承認フロー、`PublishApp` の成果物ステージ連携、Secret Store 暗号化、logs/KV）
-- Secret Store の暗号化方式・鍵 metadata 列・State Bundle ステージング表（§12 の未決事項確定後、additive migration で追加）
-- `systemw-sdk` のゲスト向け WIT 生成コードと属性マクロ
+Phase 1 の範囲は実装・検証済み。未実装は Phase 2 以降の担当:
+- Harmion 拡張の具体的な capability 登録 / TriggerSource / frontier API（`harmion:*` WIT と Phase 2）
+- Phase 3 の Iroh/OpenRaft、State Bundle 転送、5 ステップ移管、strict 複製、`instance handoff` の実動作（単体ノードでは明示エラー）
+- Phase 4 Android FFI / Kotlin Surface ホスト
+
+Phase 1 の既知の制限（Phase 2 以降の利用形態に影響しないもの）:
+- `systemw dev` は一時ノードで指定トリガーを実行するワンショット（常駐 Surface・ファイル変更監視によるホットリロードは未実装。`SYSTEMW_SECRET_<REF>` 環境変数で開発用 Secret を注入）
+- `instance logs` は末尾取得のみ（follow 未実装）
+- `app.assets` は publish 時の検証・CAS ステージまで（実行時の配信コンシューマは未実装）
+- 単体ノードの `instance handoff` は `not_supported` を返す（Phase 3）
 
 ---
 
@@ -153,11 +156,11 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 3. 管理 API を v2 エンベロープにし、PublishApp の成果物参照、承認 fingerprint、Secret の raw 入力経路、
    logs/KV read DTO を定義。`systemwd` の SO_PEERCRED・stale socket・SIGTERM・socket 解決統一を実装。
 
-### Step 2. ランタイム最小縦スライス（次）
+### Step 2. ランタイム最小縦スライス（完了）
 1. `systemw-runtime` に `wit/` から Wasmtime 51 のホストバインディングを生成し、
    `systemw:state` / `systemw:alarm` / `wasi:keyvalue` / `wasi:config` / `wasi:logging` /
-   `wasi:cli`（空環境・null stdio）を実装。`Extension` の `CapabilityRegistry` と
-   `TriggerSource` の実体をホストバインディングに接続する。
+   `wasi:cli`（空環境・stdout/stderr はログ捕捉）を実装。`Extension` の `CapabilityRegistry` と
+   `TriggerSource` の具体的な WIT 登録は `harmion:*` が入る Phase 2 で接続する（フック境界は確定済み）。
 2. コンポーネントの WIT メタデータ抽出器を実装し、`WitContract` を `validate_component_wit` に渡す。
 3. トリガー呼び出しランナー: イベント駆動は正常終了で auto-checkpoint、trap で rollback。
    `simple` は drain-requested → 最終 checkpoint → epoch interruption。
@@ -166,7 +169,7 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
    `AlarmBuffer` の firing 消費をノードオーケストレータで 1 本に接続。
 6. インメモリ/ローカル store で `systemw dev` を動かし、ゲスト 1 本が KV/checkpoint できることを確認。
 
-### Step 3. 単体ノード完成（Phase 1 完了）
+### Step 3. 単体ノード完成（完了・Phase 1 完了）
 1. `systemw-store` と `systemw-node` の全機能化（app/instance/承認/secret 暗号文/alarm/制御表）。
 2. トリガー駆動（HTTP/Scheduled/Oneshot/Simple/Alarm）、リース更新と自己フェンシング、`simple` の Drain。
 3. `systemwd` の各管理 API ハンドラ（Plan/Apply の承認、PublishApp の成果物ステージ連携、logs/KV、
@@ -177,8 +180,17 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
    Secret 注入付き外部 HTTPS 送信」。
 
 ### Step 4. Harmion 連携（Phase 2）
-1. `systemw-ext-harmion` の 5 フック実装と `harmion:*` WIT、`systemwd` の `ext-harmion` feature 配線。
-2. `systemw-harmion-sdk`（Query AST、編集トークン、Subscribe 冪等化）。
+契約詳細は [Harmion Extension 契約メモ](harmion-ext-contract.md)。確定方針:
+- `harmion-client` は固定 rev の git 依存で `systemw-ext-harmion` のみが取り込む。コアは Harmion に依存しない。
+- 権限は当面 `read:all` / `write:all`。Interpreter は保留し、`call` / `provide` grant・`harmion:interpreter`・Provider WS は実装しない（将来追加時は grant 変更に伴いノードごとの再認可）。
+- WIT `harmion:content@0.1.0` は Query / Get / Save / Delete / 競合 / Search / `save-batch` / 画像原本を含める。ID は 32 バイト `list<u8>`、時刻は `s64` マイクロ秒、編集トークンは可変長の不透明バイト列、`body_update_id` を明示。編集トークンは V2 を常に要求し、basis >125 の V1 32 バイトフォールバックは受理する（V1 のみのノードは対象外）。
+- `harmion:subscribe` は `[ext.harmion]` の静的条件＋ホスト TriggerSource。初期スナップショットは同期用、通常トリガーは `changes` のみ。購読状態はメモリのみで、`SubscriptionCache` は使わない。再起動・移管後は再購読＋版 ID による冪等化。
+- 再認可は `connect-start` → 所有者 `connect-approve` → `connect-complete`。access token の通常 refresh は自動、再認可フローの自動開始はせず、所有者の明示 CLI 操作を起点にする。
+- `ext-harmion` health に理由を返し、Phase 2 は unhealthy ノードでの配置・Prepare を拒否し、Harmion 呼び出しを typed error にする。
+
+実装:
+1. `systemw-ext-harmion` の 5 フック実装と `harmion:content` / `harmion:subscribe` WIT、`systemwd` の `ext-harmion` feature 配線。
+2. `systemw-harmion-sdk`（Query AST、編集トークン、Search / Save-Batch / 原本、Subscribe 冪等化）。
 3. リファレンスワークロード 2 種（Billing Collector / Mote ルーティング）を実機相当で稼働。
 
 ### Step 5. マルチノード（Phase 3）
@@ -186,7 +198,8 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
    OpenRaft 0.10.2 の adapter（型を外へ出さない）。
 2. リース更新・`strict` 複製 ACK・`epoch` フェンシング、State Bundle 転送と 5 ステップ移管、
    移管中 HTTP プロキシのホールド、Active Membership の joint consensus。
-3. 障害・分断・再構成の統合テスト（TLA+ モデルの前提と突合）。
+3. Extension health に基づく配置制約と、Harmion 依存インスタンスを healthy な別ノードへ移す health 駆動移管（まず手動、必要ならクールダウン付き自動化）。`strict` では既存の frontier 待機と組み合わせる。
+4. 障害・分断・再構成の統合テスト（TLA+ モデルの前提と突合）。
 
 ### Step 6. Android（Phase 4）
 1. `systemw-android-ffi` + 薄い Kotlin ホスト（ライフサイクル、オンデマンド起動、ローカルプロキシ）。
@@ -194,10 +207,13 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 
 ---
 
-## 4. 直近の実装着手点
+## 4. 検証と次の着手点
 
-Step 1 の契約修正は完了したので、次は **Step 2 のランタイム縦スライス**に着手する:
-1. `systemw-runtime` の WIT ホストバインディングと `KvBuffer`/`AlarmBuffer`/Store 接続。
-2. `systemw-node` のトリガー実行ランナー（scheduled 1 本）と `systemw dev` 経路。
+Phase 1 の検証:
+- `cargo test --workspace`（runtime/store/node/protocol/client/CLI/daemon のユニット・統合テスト）
+- `scripts/acceptance-phase1.sh`: daemon 起動 → `app build/publish` → `secret set` → `instance apply --yes` → oneshot/HTTP Surface → scheduled cron → 再起動復元 → 実 HTTPS（httpbin `/bearer` の応答本文で認証とゲスト指定ヘッダ上書きを確認）への Secret 注入 → `systemw dev` までを確認
+- `crates/systemw-runtime/tests/guest_fixture.rs`: 実 Wasm ゲストで checkpoint/rollback/trap/alarm/simple drain/同時実行のタイムアウト分離を確認
+- `crates/systemw-node/tests/runtime_manager.rs`: simple resident、cron 重複防止、alarm 発火/消費、アプリ拡張時の承認必須、SDK ゲストを確認
+- 独立 subagent 監査（縦スライス / Phase 1 全体）の指摘を反映済み
 
-この 2 つで「TOML → WASM 起動 → KV 書き込み → checkpoint → 再起動復元」の最初の縦スライスが通る。
+次は Step 4（Harmion 連携, Phase 2）から着手する。契約は [Harmion Extension 契約メモ](harmion-ext-contract.md) に記録済み。Phase 3/4 は未着手。

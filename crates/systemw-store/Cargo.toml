@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 systemw-domain = { workspace = true }
+aes-gcm = { workspace = true }
+libc = { workspace = true }
+rand = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 

@@ -54,7 +54,7 @@ fn migrations_are_idempotent_across_reopen() {
     let path = dir.path().join("systemw.sqlite3");
     let store = Store::open(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
-    assert_eq!(LATEST_SCHEMA_VERSION, 2);
+    assert_eq!(LATEST_SCHEMA_VERSION, 3);
     store.set_setting("node_id", "node-a").unwrap();
     drop(store);
 
@@ -396,4 +396,129 @@ fn kv_and_alarm_are_committed_atomically() {
     assert_eq!(store.load_alarm(&instance).unwrap(), None);
     assert!(store.load_kv(&instance).unwrap().is_empty());
     assert_eq!(store.load_kv_meta(&instance).unwrap().unwrap().kv_seq, 2);
+}
+
+#[test]
+fn app_revisions_are_immutable_content_records() {
+    let mut store = Store::open_in_memory().unwrap();
+    let first = revision("sha256:1");
+    store.upsert_app_revision(&first).unwrap();
+    // Exact re-publish is idempotent.
+    store.upsert_app_revision(&first).unwrap();
+    assert_eq!(
+        store.load_latest_app_revision(&app_id()).unwrap().unwrap(),
+        first
+    );
+
+    let mut tampered = first.clone();
+    tampered.manifest_toml = "[app]\nid = \"llm-router\"\n# replaced\n".to_owned();
+    let err = store.upsert_app_revision(&tampered).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidData(_)), "{err:?}");
+    assert_eq!(
+        store
+            .load_app_revision(&app_id(), "sha256:1")
+            .unwrap()
+            .unwrap(),
+        first,
+        "existing immutable revision must not be overwritten"
+    );
+    // Publishing a new revision advances the latest pointer.
+    let second = revision("sha256:2");
+    store.upsert_app_revision(&second).unwrap();
+    assert_eq!(
+        store.load_latest_app_revision(&app_id()).unwrap().unwrap(),
+        second
+    );
+}
+
+#[test]
+fn secret_store_encrypts_at_rest_and_key_file_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("systemw.sqlite3");
+    let store = Store::open(&db_path).unwrap();
+    let key_path = dir.path().join("systemw.sqlite3.key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let plaintext = b"top-secret-value-123";
+    store.secret_set("api-key", plaintext).unwrap();
+    assert_eq!(store.secret_get("api-key").unwrap().unwrap(), plaintext);
+    assert_eq!(store.secret_list().unwrap(), vec!["api-key".to_owned()]);
+    let db_bytes = std::fs::read(&db_path).unwrap();
+    assert!(!db_bytes.windows(plaintext.len()).any(|w| w == plaintext));
+    assert!(store.secret_set("bad", b"a\nb").is_err());
+    assert!(store.secret_set("bad", b"a\rb").is_err());
+    assert!(store.secret_set("bad", b"a\0b").is_err());
+    assert!(store.secret_remove("api-key").unwrap());
+    assert!(!store.secret_remove("api-key").unwrap());
+    assert!(store.secret_get("api-key").unwrap().is_none());
+    drop(store);
+
+    // Reopen decrypts with the persisted node-local key.
+    let reopened = Store::open(&db_path).unwrap();
+    reopened.secret_set("k", b"v").unwrap();
+    assert_eq!(reopened.secret_get("k").unwrap().unwrap(), b"v");
+    drop(reopened);
+
+    // A key file with widened permissions is rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = Store::open(&db_path)
+            .err()
+            .expect("insecure key mode must fail");
+        assert!(matches!(err, StoreError::InvalidData(_)), "{err:?}");
+    }
+}
+
+#[test]
+fn logs_are_bounded_and_instance_capability_baselines_roundtrip() {
+    let mut store = Store::open_in_memory().unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let entries: Vec<_> = (0..5100)
+        .map(|i| systemw_store::StoredLog {
+            timestamp_micros: i,
+            level: "info".to_owned(),
+            message: format!("entry {i}"),
+        })
+        .collect();
+    store.append_logs(&instance, &entries).unwrap();
+    let tail = store.load_logs(&instance, 100_000).unwrap();
+    assert_eq!(tail.len(), 5000);
+    assert_eq!(tail.first().unwrap().message, "entry 100");
+    assert_eq!(tail.last().unwrap().message, "entry 5099");
+    assert!(store.load_logs(&instance, 0).unwrap().is_empty());
+
+    let baseline = systemw_store::InstanceCapabilitiesRecord {
+        instance_id: instance.clone(),
+        fingerprint: "sha256:fp".to_owned(),
+        capabilities_json: "{\"http_outgoing\":[]}".to_owned(),
+        updated_at_micros: 5,
+    };
+    store.save_instance_capabilities(&baseline).unwrap();
+    assert_eq!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .unwrap(),
+        baseline
+    );
+    store.upsert_app_revision(&revision("sha256:1")).unwrap();
+    store
+        .upsert_instance(&InstanceRecord {
+            instance_id: instance.clone(),
+            app_id: app_id(),
+            app_revision_id: Some("sha256:1".to_owned()),
+            manifest_toml: "x".to_owned(),
+            consistency: ConsistencyPolicy::Strict,
+            applied_at_micros: 1,
+        })
+        .unwrap();
+    assert_eq!(store.list_instances().unwrap().len(), 1);
+    assert!(store.delete_instance(&instance).unwrap());
+    assert!(store.load_instance(&instance).unwrap().is_none());
 }

@@ -1,9 +1,13 @@
 //! SQLite connection, migrations, and repositories.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use rand::RngCore;
+use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, params};
 use systemw_domain::{
     AlarmUpdate, AppId, CommittedControl, ConsistencyPolicy, Epoch, InstanceId, KvDelta,
@@ -121,6 +125,30 @@ pub struct InstanceRecord {
     pub applied_at_micros: i64,
 }
 
+/// Baseline effective capability JSON for approval diffs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceCapabilitiesRecord {
+    /// Instance identifier.
+    pub instance_id: InstanceId,
+    /// Fingerprint of the effective set.
+    pub fingerprint: String,
+    /// Canonical JSON of the effective capability set (opaque to the store).
+    pub capabilities_json: String,
+    /// Update timestamp in Unix microseconds.
+    pub updated_at_micros: i64,
+}
+
+/// One persisted instance log entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredLog {
+    /// Timestamp in Unix microseconds.
+    pub timestamp_micros: i64,
+    /// Severity label.
+    pub level: String,
+    /// Log message.
+    pub message: String,
+}
+
 /// Persisted owner approval for one instance's effective capability set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityApprovalRecord {
@@ -141,6 +169,7 @@ pub struct CapabilityApprovalRecord {
 /// SQLite-backed local store.
 pub struct Store {
     conn: Connection,
+    master_key: [u8; 32],
 }
 
 fn u64_to_i64(value: u64, what: &str) -> Result<i64, StoreError> {
@@ -164,24 +193,37 @@ fn parse_node_id(value: String, what: &str) -> Result<NodeId, StoreError> {
 
 impl Store {
     /// Opens (or creates) the store at `path`, applies pragmas, and migrates.
+    ///
+    /// A node-local 256-bit Secret Store master key is loaded from (or
+    /// created as) `<db>.key` with mode `0600` beside the database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
-        Self::from_connection(conn)
+        let master_key = load_or_create_master_key(path)?;
+        Self::from_connection(conn, master_key)
     }
 
-    /// Opens an in-memory store (tests and `systemw dev`).
+    /// Opens an in-memory store with an ephemeral random master key.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn)
+        let mut master_key = [0u8; 32];
+        OsRng.fill_bytes(&mut master_key);
+        Self::from_connection(conn, master_key)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    /// Opens a store with an explicit master key (tests/key-provider hooks).
+    pub fn open_with_key(path: impl AsRef<Path>, master_key: [u8; 32]) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn, master_key)
+    }
+
+    fn from_connection(conn: Connection, master_key: [u8; 32]) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // WAL improves concurrency with a separate read-only inspection path;
         // in-memory databases simply report "memory".
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
-        let mut store = Self { conn };
+        let mut store = Self { conn, master_key };
         store.migrate()?;
         Ok(store)
     }
@@ -237,9 +279,50 @@ impl Store {
             .optional()?)
     }
 
-    /// Inserts or updates an App revision and makes it the App's latest revision.
+    /// Inserts an App revision and makes it the App's latest revision.
+    ///
+    /// App revisions are immutable content-addressed records: re-publishing the
+    /// exact same revision is idempotent, while an attempt to replace the
+    /// manifest or artifact digest under an existing revision ID is rejected.
     pub fn upsert_app_revision(&mut self, record: &AppRevisionRecord) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT manifest_toml, wasm_path, wasm_digest, assets_digest
+                 FROM app_revisions WHERE app_id = ?1 AND revision_id = ?2",
+                params![record.app_id.as_str(), record.revision_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((manifest_toml, wasm_path, wasm_digest, assets_digest)) = existing {
+            if manifest_toml != record.manifest_toml
+                || wasm_path != record.wasm_path
+                || wasm_digest != record.wasm_digest
+                || assets_digest != record.assets_digest
+            {
+                return Err(StoreError::InvalidData(format!(
+                    "App `{}` revision `{}` already exists with different content",
+                    record.app_id, record.revision_id
+                )));
+            }
+            tx.execute(
+                "UPDATE apps SET latest_revision_id = ?2, updated_at = ?3 WHERE app_id = ?1",
+                params![
+                    record.app_id.as_str(),
+                    record.revision_id,
+                    record.created_at_micros
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO apps (app_id, latest_revision_id, updated_at)
              VALUES (?1, ?2, ?3)
@@ -256,13 +339,7 @@ impl Store {
             "INSERT INTO app_revisions (
                  app_id, revision_id, manifest_toml, wasm_path, wasm_digest,
                  assets_digest, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(app_id, revision_id) DO UPDATE SET
-                 manifest_toml = excluded.manifest_toml,
-                 wasm_path = excluded.wasm_path,
-                 wasm_digest = excluded.wasm_digest,
-                 assets_digest = excluded.assets_digest,
-                 created_at = excluded.created_at",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 record.app_id.as_str(),
                 record.revision_id,
@@ -735,6 +812,366 @@ impl Store {
     ) -> Result<(), StoreError> {
         self.apply_checkpoint(instance_id, epoch, new_kv_seq, delta, None)
     }
+
+    /// Lists all instances ordered by identifier.
+    pub fn list_instances(&self) -> Result<Vec<InstanceRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT instance_id, app_id, app_revision_id, manifest_toml,
+                    consistency, applied_at
+             FROM instances ORDER BY instance_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut instances = Vec::new();
+        for row in rows {
+            let (
+                instance_id_text,
+                app_id_text,
+                app_revision_id,
+                manifest_toml,
+                consistency_text,
+                applied_at_micros,
+            ) = row?;
+            instances.push(InstanceRecord {
+                instance_id: InstanceId::parse(instance_id_text)
+                    .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+                app_id: AppId::parse(app_id_text)
+                    .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+                app_revision_id,
+                manifest_toml,
+                consistency: ConsistencyPolicy::parse(&consistency_text).ok_or_else(|| {
+                    StoreError::InvalidData(format!("unknown consistency `{consistency_text}`"))
+                })?,
+                applied_at_micros,
+            });
+        }
+        Ok(instances)
+    }
+
+    /// Deletes an instance definition (KV/logs/approvals are retained unless
+    /// explicitly removed by their own APIs).
+    pub fn delete_instance(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM instances WHERE instance_id = ?1",
+            params![instance_id.as_str()],
+        )? > 0)
+    }
+
+    /// Stores the baseline effective capability set used for future approval
+    /// diffs.
+    pub fn save_instance_capabilities(
+        &self,
+        record: &InstanceCapabilitiesRecord,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO instance_capabilities (
+                 instance_id, fingerprint, capabilities_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 capabilities_json = excluded.capabilities_json,
+                 updated_at = excluded.updated_at",
+            params![
+                record.instance_id.as_str(),
+                record.fingerprint,
+                record.capabilities_json,
+                record.updated_at_micros
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the baseline effective capability set for an instance.
+    pub fn load_instance_capabilities(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<InstanceCapabilitiesRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT fingerprint, capabilities_json, updated_at
+                 FROM instance_capabilities WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(
+            row.map(|(fingerprint, capabilities_json, updated_at_micros)| {
+                InstanceCapabilitiesRecord {
+                    instance_id: instance_id.clone(),
+                    fingerprint,
+                    capabilities_json,
+                    updated_at_micros,
+                }
+            }),
+        )
+    }
+
+    /// Appends log entries for an instance.
+    pub fn append_logs(
+        &self,
+        instance_id: &InstanceId,
+        entries: &[StoredLog],
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO logs (instance_id, timestamp_micros, level, message)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for entry in entries {
+                stmt.execute(params![
+                    instance_id.as_str(),
+                    entry.timestamp_micros,
+                    entry.level,
+                    entry.message
+                ])?;
+            }
+        }
+        // Bounded retention: keep the newest 5000 log rows per instance.
+        tx.execute(
+            "DELETE FROM logs
+             WHERE instance_id = ?1 AND id NOT IN (
+                 SELECT id FROM logs WHERE instance_id = ?1 ORDER BY id DESC LIMIT 5000
+             )",
+            params![instance_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads the most recent `tail` log entries in chronological order.
+    pub fn load_logs(
+        &self,
+        instance_id: &InstanceId,
+        tail: usize,
+    ) -> Result<Vec<StoredLog>, StoreError> {
+        if tail == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT timestamp_micros, level, message FROM (
+                 SELECT id, timestamp_micros, level, message FROM logs
+                 WHERE instance_id = ?1 ORDER BY id DESC LIMIT ?2
+             ) ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![instance_id.as_str(), tail as i64], |row| {
+            Ok(StoredLog {
+                timestamp_micros: row.get(0)?,
+                level: row.get(1)?,
+                message: row.get(2)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Encrypts and stores (or rotates) a node-local Secret. Values with
+    /// CR/LF/NUL bytes are rejected because they would be unsafe in injected
+    /// HTTP headers.
+    pub fn secret_set(&self, name: &str, value: &[u8]) -> Result<(), StoreError> {
+        validate_secret_name(name)?;
+        if value.len() > 64 * 1024 {
+            return Err(StoreError::InvalidData(
+                "secret value exceeds 64 KiB".to_owned(),
+            ));
+        }
+        if value.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(StoreError::InvalidData(
+                "secret value must not contain CR, LF, or NUL".to_owned(),
+            ));
+        }
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.master_key));
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), value)
+            .map_err(|_| StoreError::InvalidData("secret encryption failed".to_owned()))?;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0),
+        )
+        .unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO secrets (name, ciphertext, nonce, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 ciphertext = excluded.ciphertext,
+                 nonce = excluded.nonce,
+                 updated_at = excluded.updated_at",
+            params![name, ciphertext, nonce_bytes.as_slice(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Loads and decrypts a node-local Secret, if present.
+    pub fn secret_get(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT ciphertext, nonce FROM secrets WHERE name = ?1",
+                params![name],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        let Some((ciphertext, nonce)) = row else {
+            return Ok(None);
+        };
+        if nonce.len() != 12 {
+            return Err(StoreError::InvalidData(
+                "stored secret nonce length is invalid".to_owned(),
+            ));
+        }
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.master_key));
+        let plaintext = cipher
+            .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+            .map_err(|_| StoreError::InvalidData("secret decryption failed".to_owned()))?;
+        Ok(Some(plaintext))
+    }
+
+    /// Lists node-local Secret names (never values).
+    pub fn secret_list(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM secrets ORDER BY name")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Removes a node-local Secret. Returns true when it existed.
+    pub fn secret_remove(&self, name: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM secrets WHERE name = ?1", params![name])?
+            > 0)
+    }
+}
+
+fn validate_secret_name(name: &str) -> Result<(), StoreError> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(StoreError::InvalidData(
+            "secret name must be 1..=128 characters".to_owned(),
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(StoreError::InvalidData(
+            "secret name may only contain ASCII letters, digits, '_', '-', and '.'".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn master_key_path(db_path: &Path) -> PathBuf {
+    let mut name = db_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".key");
+    db_path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn load_or_create_master_key(db_path: &Path) -> Result<[u8; 32], StoreError> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let path = master_key_path(db_path);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::InvalidData(format!(
+                    "secret key path `{}` is not a regular file",
+                    path.display()
+                )));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            let owner = meta.uid();
+            let euid = unsafe { libc::geteuid() };
+            if mode != 0o600 || owner != euid {
+                return Err(StoreError::InvalidData(format!(
+                    "secret key file `{}` must be owned by the current user with mode 0600 (found uid {owner}, mode {mode:o})",
+                    path.display()
+                )));
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|e| StoreError::InvalidData(format!("failed to read secret key: {e}")))?;
+            if bytes.len() != 32 {
+                return Err(StoreError::InvalidData(
+                    "secret key file must contain exactly 32 bytes".to_owned(),
+                ));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(key)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            OsRng.fill_bytes(&mut key);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    file.write_all(&key).map_err(|e| {
+                        StoreError::InvalidData(format!("failed to write secret key: {e}"))
+                    })?;
+                    file.sync_all().map_err(|e| {
+                        StoreError::InvalidData(format!("failed to sync secret key: {e}"))
+                    })?;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    if let Some(parent) = path.parent()
+                        && let Ok(dir) = std::fs::File::open(parent)
+                    {
+                        let _ = dir.sync_all();
+                    }
+                    Ok(key)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    load_or_create_master_key(db_path)
+                }
+                Err(err) => Err(StoreError::InvalidData(format!(
+                    "failed to create secret key: {err}"
+                ))),
+            }
+        }
+        Err(err) => Err(StoreError::InvalidData(format!(
+            "failed to stat secret key: {err}"
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn load_or_create_master_key(_db_path: &Path) -> Result<[u8; 32], StoreError> {
+    Err(StoreError::InvalidData(
+        "persistent Secret Store key protection is not implemented on this platform".to_owned(),
+    ))
 }
 
 fn row_to_app_revision(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppRevisionRecord> {

@@ -19,25 +19,29 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use systemw_domain::NodeId;
+use systemw_node::NodeError;
 use systemw_node::{Node, NodeConfig};
 use systemw_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminError, AdminFrameError, AdminRequest, AdminResponse,
-    MAX_ADMIN_FRAME_BYTES, MAX_SECRET_BYTES, decode_request_frame, encode_response_frame,
-    resolve_control_socket,
+    MAX_ADMIN_FRAME_BYTES, MAX_ARTIFACT_BYTES, MAX_SECRET_BYTES, decode_request_frame,
+    encode_response_frame, resolve_control_socket,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
+
+mod surface;
 
 #[derive(Debug, Parser)]
 #[command(name = "systemwd", version, about = "systemw node daemon (scaffold)")]
@@ -59,6 +63,11 @@ struct Args {
     /// Drain timeout for resident (`simple`) handlers in seconds.
     #[arg(long, default_value_t = 30)]
     drain_timeout_secs: u64,
+
+    /// Loopback address for the local Surface HTTP entry. Only instances with
+    /// `[triggers.http].ingress = "local"` are reachable.
+    #[arg(long, default_value = "127.0.0.1:47821")]
+    surface_addr: SocketAddr,
 }
 
 fn env_data_dir() -> Option<PathBuf> {
@@ -243,16 +252,50 @@ async fn main() -> Result<()> {
     let listener = bind_control_socket(&socket_path)?;
     let daemon_uid = current_euid()?;
 
+    if !args.surface_addr.ip().is_loopback() {
+        bail!("the Surface listener must bind to a loopback address");
+    }
+    let surface_listener = tokio::net::TcpListener::bind(args.surface_addr)
+        .await
+        .with_context(|| format!("failed to bind Surface listener at {}", args.surface_addr))?;
+    let surface_port = surface_listener
+        .local_addr()
+        .context("failed to read Surface listener address")?
+        .port();
+    let surface_task = tokio::spawn(surface::serve(
+        surface_listener,
+        Arc::clone(&node),
+        surface_port,
+    ));
+    let tick_node = Arc::clone(&node);
+    let tick_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            tick_node.tick(now).await;
+        }
+    });
+    node.reconcile_all_residents().await;
+
     tracing::info!(
         node_id = %node.node_id(),
         node_type = %node.node_type(),
         data_dir = %data_dir.display(),
         control_socket = %socket_path.display(),
+        surface = %format!("127.0.0.1:{surface_port}"),
         protocol_version = ADMIN_PROTOCOL_VERSION,
-        "systemwd scaffold started"
+        "systemwd started"
     );
 
     run_loop(listener, Arc::clone(&node), daemon_uid).await?;
+    surface_task.abort();
+    tick_task.abort();
+    node.stop_all_residents().await;
 
     if let Err(err) = std::fs::remove_file(&socket_path) {
         tracing::debug!(error = %err, socket = %socket_path.display(), "failed to remove control socket");
@@ -353,26 +396,49 @@ async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
             }
         };
 
-        let response = if let AdminRequest::SecretSet { value_len, .. } = &request {
-            if *value_len as usize > MAX_SECRET_BYTES {
-                AdminResponse::Error {
-                    error: AdminError::bad_request(format!(
-                        "secret payload exceeds {MAX_SECRET_BYTES} bytes"
-                    )),
+        let mut close_after = false;
+        let response = match &request {
+            AdminRequest::SecretSet { value_len, .. } => {
+                if *value_len as usize > MAX_SECRET_BYTES {
+                    close_after = true;
+                    AdminResponse::Error {
+                        error: AdminError::bad_request(format!(
+                            "secret payload exceeds {MAX_SECRET_BYTES} bytes"
+                        )),
+                    }
+                } else {
+                    // Raw secret bytes follow the JSON line on the same
+                    // connection. They are consumed here so framing stays
+                    // intact, zeroed immediately, and never logged or included
+                    // in errors.
+                    let mut payload = vec![0u8; *value_len as usize];
+                    if let Err(err) = reader.read_exact(&mut payload).await {
+                        return Err(err).context("failed to read secret payload");
+                    }
+                    let response = handle_request(request, &node, Some(payload)).await;
+                    // handle_request zeroes secret payloads; keep a defensive
+                    // zeroing of the local buffer's allocation impossible here
+                    // because it was moved, so the handler owns zeroization.
+                    response
                 }
-            } else {
-                // Raw secret bytes follow the JSON line on the same
-                // connection. They are consumed here so framing stays intact,
-                // zeroed immediately, and never logged or included in errors.
-                let mut payload = vec![0u8; *value_len as usize];
-                if let Err(err) = reader.read_exact(&mut payload).await {
-                    return Err(err).context("failed to read secret payload");
-                }
-                payload.fill(0);
-                handle_request(request, &node)
             }
-        } else {
-            handle_request(request, &node)
+            AdminRequest::PutBlob { size_bytes, .. } => {
+                if *size_bytes > MAX_ARTIFACT_BYTES {
+                    close_after = true;
+                    AdminResponse::Error {
+                        error: AdminError::bad_request(format!(
+                            "artifact payload exceeds {MAX_ARTIFACT_BYTES} bytes"
+                        )),
+                    }
+                } else {
+                    let mut payload = vec![0u8; *size_bytes as usize];
+                    if let Err(err) = reader.read_exact(&mut payload).await {
+                        return Err(err).context("failed to read artifact payload");
+                    }
+                    handle_request(request, &node, Some(payload)).await
+                }
+            }
+            _ => handle_request(request, &node, None).await,
         };
 
         write_half
@@ -383,10 +449,42 @@ async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
             .flush()
             .await
             .context("failed to flush control response")?;
+        if close_after {
+            // Unread oversized raw payload bytes would desynchronize framing.
+            return Ok(());
+        }
     }
 }
 
-fn handle_request(request: AdminRequest, node: &Node) -> AdminResponse {
+fn node_error(err: NodeError) -> AdminError {
+    let code = match &err {
+        NodeError::ApprovalRequired => "approval_required",
+        NodeError::FingerprintMismatch => "fingerprint_mismatch",
+        NodeError::InvalidApproval(_) => "invalid_approval",
+        NodeError::NotFound(_) => "not_found",
+        NodeError::Conflict(_) => "conflict",
+        NodeError::Manifest(_) => "invalid_manifest",
+        NodeError::Artifact(_) => "artifact_error",
+        NodeError::TriggerFailed(_) => "trigger_failed",
+        NodeError::Io(_) | NodeError::Store(_) | NodeError::Runtime(_) => "internal",
+        NodeError::NodeIdMismatch { .. } | NodeError::NodeTypeMismatch { .. } => "internal",
+        NodeError::Control(_) => "control_unavailable",
+        NodeError::Serialization(_) => "internal",
+    };
+    AdminError::new(code, err.to_string())
+}
+
+fn error_response(err: NodeError) -> AdminResponse {
+    AdminResponse::Error {
+        error: node_error(err),
+    }
+}
+
+async fn handle_request(
+    request: AdminRequest,
+    node: &Arc<Node>,
+    mut raw_payload: Option<Vec<u8>>,
+) -> AdminResponse {
     match request {
         AdminRequest::Ping => AdminResponse::Pong {
             protocol_version: ADMIN_PROTOCOL_VERSION,
@@ -394,44 +492,134 @@ fn handle_request(request: AdminRequest, node: &Node) -> AdminResponse {
         AdminRequest::NodeStatus => AdminResponse::NodeStatus {
             status: node.status(),
         },
-        AdminRequest::InstancePs => AdminResponse::InstanceList {
-            instances: Vec::new(),
+        AdminRequest::InstancePs => match node.list_instances() {
+            Ok(instances) => AdminResponse::InstanceList { instances },
+            Err(err) => error_response(err),
         },
-        AdminRequest::PlanInstance { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("plan-instance"),
+        AdminRequest::PlanInstance { toml } => match node.plan_instance(&toml) {
+            Ok(plan) => AdminResponse::InstancePlan { plan },
+            Err(err) => error_response(err),
         },
-        AdminRequest::ApplyInstance { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("apply-instance"),
+        AdminRequest::ApplyInstance { toml, approval } => {
+            match node.apply_instance(&toml, approval).await {
+                Ok(plan) => AdminResponse::Ack {
+                    message: format!(
+                        "applied instance `{}` (capability {})",
+                        plan.instance_id, plan.capability_fingerprint
+                    ),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        AdminRequest::PublishApp {
+            manifest_toml,
+            revision_id,
+            wasm,
+            assets,
+        } => match node.publish_app(&manifest_toml, revision_id, wasm, assets) {
+            Ok(()) => AdminResponse::Ack {
+                message: "app revision published".to_owned(),
+            },
+            Err(err) => error_response(err),
         },
-        AdminRequest::PublishApp { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("publish-app"),
+        AdminRequest::RunTrigger { instance, trigger } => {
+            match node.run_oneshot(&instance, &trigger).await {
+                Ok(summary) => AdminResponse::Ack {
+                    message: format!(
+                        "trigger `{trigger}` completed (checkpoints={})",
+                        summary.checkpoints
+                    ),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        AdminRequest::HandoffInstance { instance, .. } => {
+            if let Err(err) = node.resolve_stored_instance(&instance) {
+                return error_response(err);
+            }
+            AdminResponse::Error {
+                error: AdminError::new(
+                    "not_supported",
+                    "graceful handoff requires a multi-node cluster (Phase 3); this node is stand-alone",
+                ),
+            }
+        }
+        AdminRequest::StopInstance { instance } => {
+            if let Err(err) = node.resolve_stored_instance(&instance) {
+                return error_response(err);
+            }
+            match node.stop_instance(&instance).await {
+                Ok(()) => AdminResponse::Ack {
+                    message: format!("instance `{instance}` stopped"),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        AdminRequest::InstanceLogs { instance, tail } => {
+            match node.instance_logs(&instance, tail) {
+                Ok(entries) => AdminResponse::LogEntries {
+                    entries: entries
+                        .into_iter()
+                        .map(|entry| systemw_protocol::admin::LogEntry {
+                            timestamp_micros: entry.timestamp_micros,
+                            level: entry.level,
+                            message: entry.message,
+                        })
+                        .collect(),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        AdminRequest::KvListKeys {
+            instance,
+            cursor,
+            limit,
+        } => match node.kv_list_keys(&instance, cursor, limit) {
+            Ok((keys, cursor)) => AdminResponse::KvKeys { keys, cursor },
+            Err(err) => error_response(err),
         },
-        AdminRequest::RunTrigger { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("run-trigger"),
+        AdminRequest::KvGet { instance, key } => match node.kv_get(&instance, &key) {
+            Ok(value) => AdminResponse::KvValue { key, value },
+            Err(err) => error_response(err),
         },
-        AdminRequest::HandoffInstance { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("handoff-instance"),
+        AdminRequest::PutBlob { digest, .. } => match raw_payload.take() {
+            Some(bytes) => match node.put_blob(&digest, &bytes) {
+                Ok(()) => AdminResponse::Ack {
+                    message: format!("blob {digest} staged"),
+                },
+                Err(err) => error_response(err),
+            },
+            None => AdminResponse::Error {
+                error: AdminError::bad_request("missing artifact payload"),
+            },
         },
-        AdminRequest::StopInstance { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("stop-instance"),
+        AdminRequest::SecretSet { name, .. } => match raw_payload.take() {
+            Some(mut bytes) => {
+                let result = node.secret_set(&name, &bytes);
+                bytes.fill(0);
+                match result {
+                    Ok(()) => AdminResponse::Ack {
+                        message: format!("secret `{name}` stored"),
+                    },
+                    Err(err) => error_response(err),
+                }
+            }
+            None => AdminResponse::Error {
+                error: AdminError::bad_request("missing secret payload"),
+            },
         },
-        AdminRequest::InstanceLogs { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("instance-logs"),
+        AdminRequest::SecretList => match node.secret_list() {
+            Ok(names) => AdminResponse::SecretNames { names },
+            Err(err) => error_response(err),
         },
-        AdminRequest::KvListKeys { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("kv-list-keys"),
-        },
-        AdminRequest::KvGet { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("kv-get"),
-        },
-        AdminRequest::SecretSet { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("secret-set"),
-        },
-        AdminRequest::SecretList => AdminResponse::Error {
-            error: AdminError::not_implemented("secret-list"),
-        },
-        AdminRequest::SecretRemove { .. } => AdminResponse::Error {
-            error: AdminError::not_implemented("secret-remove"),
+        AdminRequest::SecretRemove { name } => match node.secret_remove(&name) {
+            Ok(true) => AdminResponse::Ack {
+                message: format!("secret `{name}` removed"),
+            },
+            Ok(false) => AdminResponse::Error {
+                error: AdminError::new("not_found", format!("secret `{name}` not found")),
+            },
+            Err(err) => error_response(err),
         },
     }
 }
@@ -523,7 +711,7 @@ mod tests {
         reader.read_until(b'\n', &mut line).await.unwrap();
         let response = decode_response_frame(&line).unwrap();
         match response {
-            AdminResponse::Error { error } => assert_eq!(error.code, "not_implemented"),
+            AdminResponse::Ack { .. } => {}
             other => panic!("unexpected response: {other:?}"),
         }
 

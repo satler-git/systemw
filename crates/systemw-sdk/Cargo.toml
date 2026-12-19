@@ -10,10 +10,11 @@ publish.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+systemw-sdk-macros = { path = "../systemw-sdk-macros" }
 thiserror = { workspace = true }
 
-# Guest-only (wasm32-wasip3) bindings must be target-gated, e.g.:
-# [target.'cfg(target_arch = "wasm32")'.dependencies]
-# wit-bindgen = { workspace = true }
+# Guest-only (wasm32-wasip3) WIT bindings. Host builds skip this dependency.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true }
 # Build guests per package (`cargo build -p systemw-sdk --target wasm32-wasip3`),
 # never with `--workspace --target wasm32-*` (host crates are in this workspace).

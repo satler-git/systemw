@@ -16,6 +16,6 @@ pub mod migrations;
 pub mod store;
 
 pub use store::{
-    AppRevisionRecord, CapabilityApprovalRecord, InstanceRecord, KvMeta, LATEST_SCHEMA_VERSION,
-    Store, StoreError,
+    AppRevisionRecord, CapabilityApprovalRecord, InstanceCapabilitiesRecord, InstanceRecord,
+    KvMeta, LATEST_SCHEMA_VERSION, Store, StoreError, StoredLog,
 };

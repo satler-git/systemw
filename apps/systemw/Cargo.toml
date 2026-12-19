@@ -14,7 +14,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+libc = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 systemw-client = { workspace = true }
+systemw-domain = { workspace = true }
+systemw-node = { workspace = true }
 systemw-protocol = { workspace = true }
+systemw-runtime = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

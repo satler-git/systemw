@@ -17,7 +17,7 @@ pub mod wit;
 pub use capability::{
     ApprovalDiff, CapabilityEntry, EffectiveCapabilities, SecretHeaderCapability,
 };
-pub use digest::{BlobId, ContentDigest, DigestError};
+pub use digest::{BlobId, ContentDigest, DigestError, compute_revision_id};
 pub use manifest::{
     AppManifest, InstanceManifest, ManifestError, ValidationError, parse_app_manifest,
     parse_instance_manifest, validate_instance_against_app,

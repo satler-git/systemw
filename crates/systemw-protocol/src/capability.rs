@@ -103,7 +103,7 @@ impl ApprovalDiff {
 }
 
 /// Canonical effective capabilities of an Instance under an App revision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EffectiveCapabilities {
     /// Effective outgoing HTTP allowlist (Instance override or App value).
     pub http_outgoing: BTreeSet<HttpUrlPattern>,

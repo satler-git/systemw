@@ -8,12 +8,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 systemw-cluster = { workspace = true }
 systemw-domain = { workspace = true }
 systemw-protocol = { workspace = true }
 systemw-runtime = { workspace = true }
 systemw-store = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

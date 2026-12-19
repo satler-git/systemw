@@ -1,7 +1,8 @@
 # Harmion 同期フロンティア API 要件（systemw `ext-harmion` 用）
 
-更新日: 2026-12-19
-状態: **提案（Harmion 側実装前）**
+更新日: 2026-12-20
+状態: **Harmion 側実装済み（Harmion `ad37357`）**。Harmion 側の正本は `harmion/docs/core/frontier-api.md`。
+本書は systemw の `ext-harmion` が利用する要件・エラー契約として保持し、Phase 3 の移管フックで使う。
 
 `systemw` の `ext-harmion` が `strict` ハンドオフ時に「移管先ノードのローカル Harmion が、移管元ノードの Harmion 状態に追いついたか」を確認するための、非管理アプリ向け App API 契約。
 

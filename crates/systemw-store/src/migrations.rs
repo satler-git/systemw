@@ -91,4 +91,24 @@ CREATE TABLE capability_approvals (
 
 ALTER TABLE instances DROP COLUMN approvals_json;
 "#,
+    r#"
+-- v3: baseline effective capability set per instance (used for approval
+-- diffs) and bounded instance log storage.
+CREATE TABLE instance_capabilities (
+    instance_id       TEXT PRIMARY KEY NOT NULL,
+    fingerprint       TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE TABLE logs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    instance_id      TEXT NOT NULL,
+    timestamp_micros INTEGER NOT NULL,
+    level            TEXT NOT NULL,
+    message          TEXT NOT NULL
+);
+
+CREATE INDEX logs_by_instance ON logs(instance_id, id);
+"#,
 ];

@@ -1,11 +1,14 @@
 //! Node startup and the shared service handle.
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use systemw_cluster::{ControlPlane, StandaloneControlPlane};
-use systemw_domain::{NodeId, NodeType};
+use systemw_cluster::{ClusterError, ControlPlane, StandaloneControlPlane};
+use systemw_domain::{InstanceId, NodeId, NodeType};
 use systemw_protocol::admin::{ADMIN_PROTOCOL_VERSION, NodeStatus};
-use systemw_runtime::{Extension, Runtime};
+use systemw_runtime::{CompiledComponent, ComponentInterfaces, Extension, Runtime};
 use systemw_store::{Store, StoreError};
 
 use crate::config::NodeConfig;
@@ -45,6 +48,42 @@ pub enum NodeError {
         /// Configured node type.
         configured: String,
     },
+    /// Manifest parsing or cross-validation failed.
+    #[error("manifest error: {0}")]
+    Manifest(String),
+    /// Referenced object does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Requested operation conflicts with current state.
+    #[error("conflict: {0}")]
+    Conflict(String),
+    /// Artifact staging or verification failed.
+    #[error("artifact error: {0}")]
+    Artifact(String),
+    /// Capability expansion requires owner approval.
+    #[error("owner approval is required for the requested capabilities")]
+    ApprovalRequired,
+    /// The supplied approval does not match the candidate fingerprint.
+    #[error("approval fingerprint does not match the candidate capability fingerprint")]
+    FingerprintMismatch,
+    /// Approval record is malformed (for example missing approver).
+    #[error("invalid approval: {0}")]
+    InvalidApproval(String),
+    /// Component execution trapped or failed.
+    #[error("trigger failed: {0}")]
+    TriggerFailed(String),
+    /// Control-plane operation failed.
+    #[error("control plane error: {0}")]
+    Control(String),
+    /// JSON serialization of internal records failed.
+    #[error("serialization error: {0}")]
+    Serialization(String),
+}
+
+impl From<ClusterError> for NodeError {
+    fn from(err: ClusterError) -> Self {
+        Self::Control(err.to_string())
+    }
 }
 
 /// Running node service skeleton.
@@ -53,12 +92,28 @@ pub enum NodeError {
 /// control-plane handle. Extension crates (Phase 2) register themselves via
 /// [`Node::register_extension`]; core crates never depend on them.
 pub struct Node {
-    node_id: NodeId,
-    node_type: NodeType,
-    store: Mutex<Store>,
-    runtime: Runtime,
-    control: Arc<dyn ControlPlane>,
-    extensions: Vec<Arc<dyn Extension>>,
+    pub(crate) node_id: NodeId,
+    pub(crate) node_type: NodeType,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) store: Arc<Mutex<Store>>,
+    pub(crate) runtime: Runtime,
+    pub(crate) control: Arc<dyn ControlPlane>,
+    pub(crate) extensions: Vec<Arc<dyn Extension>>,
+    pub(crate) compiled: Mutex<HashMap<String, Arc<CompiledComponent>>>,
+    pub(crate) inspected: Mutex<HashMap<String, ComponentInterfaces>>,
+    pub(crate) instance_locks: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) residents:
+        Mutex<HashMap<InstanceId, (Arc<AtomicBool>, tokio::task::JoinHandle<()>)>>,
+    pub(crate) stopped: Mutex<HashSet<InstanceId>>,
+    pub(crate) schedule_last_fired: Mutex<HashMap<(InstanceId, String), i64>>,
+    pub(crate) alarm_backoff: Mutex<HashMap<InstanceId, AlarmBackoffState>>,
+}
+
+/// Retry state for a failed alarm handler invocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AlarmBackoffState {
+    pub(crate) attempts: u32,
+    pub(crate) next_attempt_micros: Option<i64>,
 }
 
 impl Node {
@@ -116,10 +171,18 @@ impl Node {
         Ok(Self {
             node_id: config.node_id,
             node_type: config.node_type,
-            store: Mutex::new(store),
+            data_dir: config.data_dir,
+            store: Arc::new(Mutex::new(store)),
             runtime,
             control,
             extensions: Vec::new(),
+            compiled: Mutex::new(HashMap::new()),
+            inspected: Mutex::new(HashMap::new()),
+            instance_locks: Mutex::new(HashMap::new()),
+            residents: Mutex::new(HashMap::new()),
+            stopped: Mutex::new(HashSet::new()),
+            schedule_last_fired: Mutex::new(HashMap::new()),
+            alarm_backoff: Mutex::new(HashMap::new()),
         })
     }
 

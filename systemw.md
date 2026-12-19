@@ -628,11 +628,11 @@ StateBundle {
 
 ### 8.1 基本構成と権限
 
-`systemw` 自体は Harmion から管理権限（`Manage*`）を除く広範なデータ権限を事前に受け取り、`ext-harmion` がインスタンスごとに `kind` や属性名前空間単位で権限を絞り込んで提供する。
+`systemw` 自体は Harmion から管理権限（`Manage*`）を除くデータ権限（Phase 2 では `read:all` / `write:all`）を事前に受け取り、`ext-harmion` がインスタンスごとに `kind` や属性名前空間単位で権限を絞り込んで提供する。
 
-- **Capability Provider**: `harmion:content`（Query / Read / Write）、`harmion:subscribe`、`harmion:interpreter` を提供。ローカル `harmiond` への loopback HTTPS / OAuth 資格情報管理を隠蔽する。
-- **事前権限とノードローカル資格情報**: Harmion の grant と OAuth 資格情報はノードローカルで同期しない。各ノードで所有者承認により広範な権限を事前取得し、資格情報はそのノードの Secret Store に暗号化保管する。`ext-harmion` の Provisioning Hook がノード追加・移管 `Prepare` 時に有効性を確認する。
-- **OAuth 資格情報の期限**: Harmion の refresh token family は初回認可から30日で失効し、ノードごとに所有者の再認可が必要になる。現行方針は再認可方式とし、詳細と将来の改善案は [Harmion OAuth 調査メモ](docs/harmion-oauth-token-lifecycle.md) を参照する。
+- **Capability Provider**: `harmion:content`（Query / Get / Save / Delete / 競合 / Search / `save-batch` / 画像原本を含む）、`harmion:subscribe`（当面はホスト管理の TriggerSource）を提供。ローカル `harmiond` への loopback HTTPS / OAuth 資格情報管理を隠蔽する。`harmion:interpreter` は将来の設計変更のため Phase 2 では保留し、`call` / `provide` grant も要求しない。
+- **事前権限とノードローカル資格情報**: Harmion の grant と OAuth 資格情報はノードローカルで同期しない。各ノードで所有者承認により広範な権限を事前取得し、資格情報はそのノードの Secret Store に暗号化保管する。`ext-harmion` の Provisioning Hook がノード追加・移管 `Prepare` 時に有効性を確認する。権限追加（将来の Interpreter の `call` / `provide` 等）は grant 変更となり、既存 credential が失効してノードごとの再認可が必要になる。
+- **OAuth 資格情報の期限**: Harmion の refresh token family は初回認可から30日で失効し、ノードごとに所有者の再認可が必要になる。現行方針は再認可方式とし、詳細と将来の改善案は [Harmion OAuth 調査メモ](docs/harmion-oauth-token-lifecycle.md) を参照する。Access token の通常 refresh は自動で行うが、**再認可（`connect-start`）は自動では開始しない**。失効検知時は unhealthy にして再認可を案内し、所有者の明示的操作で `connect-start` → 所有者承認（`connect-approve`）→ `connect-complete` を進める。`connect-approve` を systemw が代行することはない。
 - **Android**: Kotlin ホストが Harmion SDK / Bound Service 経由で接続情報と認証を扱い、Rust 側へ受け渡す。Harmion App API は動的ポートの loopback HTTPS＋ピン留め証明書で、接続先・トークンは Bound Service から得る。
 
 ### 8.2 Handoff Hook（同期ギャップ対策）
@@ -657,7 +657,16 @@ StateBundle {
 
 ### 8.5 SDK 取り込み方針
 
-`harmion-client` は Harmion workspace 内の `publish = false` クレートで、`harmion-protocol` / `harmion-local` への path 依存を含む。Phase 1 では依存しない。Phase 2 で Harmion と monorepo 統合するか、固定リビジョンの path / git 参照で取り込むかを決める。
+`harmion-client` は Harmion workspace 内の `publish = false` クレートで、`harmion-protocol` / `harmion-local` への path 依存を含む。Phase 2 では**固定 rev の git 依存**として `systemw-ext-harmion` だけが取り込む（コアは依存しない）。Harmion 側で進行中の frontier ラッパー・構造化エラー・型付きビュー整備に合わせて固定 rev を更新する。
+
+### 8.6 実行不能時の health と移管
+
+`ext-harmion` は接続不能・トークン失効・grant 不足などを理由付きの health として返し、配置判定と `Prepare` で unhealthy ノードを拒否する。移管先選定や移管の実行は systemw のノード／クラスタ側の責務であり、`ext-harmion` は持たない。
+
+- Phase 2（単体ノード）: unhealthy の間、稼働中インスタンスは停止せず、Harmion を呼ぶトリガー実行だけを typed error で失敗させる。自動移管・自動再認可は行わない。
+- Phase 3（マルチノード）: health 悪化を契機に、そのインスタンスの新規トリガー受付を止めてドレインし、有効な Harmion 資格情報と同期可能なローカル Harmion を持つ healthy な別ノードへ通常の Graceful Handoff で移す（`strict` では frontier 待機を含む）。healthy な移管先がなければ unhealthy のまま停止する。Harmion 自体を移すのではなく、systemw インスタンスの実行権を移す。移管先 B にもノードローカルな grant / 資格情報が必要で、全ノードで grant が失効している場合は再認可なしに解決しない。
+
+Phase 2 の契約詳細（WIT の型・編集トークン V2・購読のメモリ保持・health 移管の分担など）は [Harmion Extension 契約メモ](docs/harmion-ext-contract.md) を参照。
 
 ---
 
@@ -708,7 +717,7 @@ StateBundle {
 
 ## 12. 残る未決定事項・確認項目
 
-- **Wasmtime p3 の本統合**: 基本 spike（0.3.2 ゲストと 0.3.0 ホストのリンク、独自 `wasi:keyvalue` / `wasi:config` / `wasi:logging`、async `checkpoint`、rollback、epoch interruption、HTTP フック、`wasm32-wasip3` ビルド）は通過済み。残りは `systemw-runtime` への統合、実 HTTP transport と URL allowlist/SSRF 検査、alarm 時刻駆動、`systemw-sdk` の async トリガー対応。
+- **Wasmtime p3 の本統合**: Phase 1 で `systemw-runtime` への統合、実 HTTP transport と URL allowlist/SSRF 検査・Secret 注入、alarm 時刻駆動、`systemw-sdk` の async トリガー対応・属性マクロまで実装・受入済み。
 - **Android 実機 spike**: Cranelift JIT と Pulley（`pulley64`）のどちらが安定して動くか。
 - **`wasi:keyvalue` / `wasi:config` / `wasi:logging` の WIT**: `wit/deps/` に `wasi:keyvalue/store@0.2.0-draft`、`wasi:config/store@0.2.0-rc.1`、`wasi:logging/logging`（unversioned）を vendor 済み。残りはホスト実装と、実コンポーネントの WIT メタデータ抽出器（`systemw-protocol::wit` の `WitContract` を生成）の接続。
 - **Raft / Iroh ワイヤプロトコル詳細**: OpenRaft のストレージ実装とログ／スナップショット設計、State Bundle 転送・HTTP プロキシのメッセージ型とフレーミング、`strict` 複製 ACK の集め方、故障時のレプリカ選択と `ext_state` 複製、除名ノード復帰テスト。

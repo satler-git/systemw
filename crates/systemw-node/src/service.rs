@@ -1,0 +1,1183 @@
+//! Node service layer: artifact staging, publish/plan/apply orchestration,
+//! approval enforcement, trigger execution, and management API operations.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+use systemw_domain::{AppId, Epoch, InstanceId, NodeType, TriggerName, UnixMicros};
+use systemw_protocol::admin::{ArtifactRef, CapabilityApproval, InstancePlan, InstanceSummary};
+use systemw_protocol::capability::EffectiveCapabilities;
+use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
+use systemw_protocol::manifest::{
+    AppManifest, Ingress, InstanceManifest, parse_app_manifest, parse_instance_manifest,
+    validate_instance_against_app,
+};
+use systemw_protocol::wit::{WitContract, WitInterfaceRef, WitPolicy, validate_component_wit};
+use systemw_runtime::{
+    CheckpointSink, CompiledComponent, ComponentInterfaces, HttpEvent, HttpRequestData,
+    HttpResponseData, HttpTimeouts, LeaseFence, LogRecord, OutgoingHttpPolicy, RunConfig,
+    RunOutcome, SecretHeaderRule, TriggerInvocation,
+};
+use systemw_store::{
+    AppRevisionRecord, CapabilityApprovalRecord, InstanceCapabilitiesRecord, InstanceRecord,
+    StoredLog,
+};
+
+use crate::node::{Node, NodeError};
+
+/// Summary returned after a node-triggered invocation.
+#[derive(Debug, Clone)]
+pub struct NodeRunSummary {
+    /// Captured log entries (also appended to the store).
+    pub logs: Vec<StoredLog>,
+    /// Number of checkpoints committed during the invocation.
+    pub checkpoints: u32,
+    /// Outgoing HTTP audit events.
+    pub http_events: Vec<HttpEvent>,
+    /// Response for HTTP invocations.
+    pub http_response: Option<HttpResponseData>,
+}
+
+/// Resolved instance definition together with its App revision, WIT contract
+/// metadata, effective capabilities, and compiled component.
+#[derive(Clone)]
+pub struct ResolvedInstance {
+    /// Parsed instance manifest.
+    pub instance: InstanceManifest,
+    /// Parsed App manifest of the selected revision.
+    pub app: AppManifest,
+    /// Selected App revision record.
+    pub revision: AppRevisionRecord,
+    /// WIT contract extracted from the component.
+    pub contract: WitContract,
+    /// Effective capability set (approval-grade).
+    pub capabilities: EffectiveCapabilities,
+    /// Fingerprint of the effective capability set.
+    pub fingerprint: ContentDigest,
+    /// Compiled component ready for invocation.
+    pub compiled: Arc<CompiledComponent>,
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn sha256_digest(bytes: &[u8]) -> ContentDigest {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    ContentDigest::parse(format!("sha256:{hex}")).expect("sha256 digest is canonical")
+}
+
+fn contract_from_interfaces(interfaces: &ComponentInterfaces) -> Result<WitContract, NodeError> {
+    let parse = |names: &[String]| -> Result<Vec<WitInterfaceRef>, NodeError> {
+        names
+            .iter()
+            .map(|name| {
+                WitInterfaceRef::parse(name).map_err(|err| {
+                    NodeError::Manifest(format!(
+                        "component declares an interface outside the allowlist: {err}"
+                    ))
+                })
+            })
+            .collect()
+    };
+    Ok(WitContract {
+        imports: parse(&interfaces.imports)?,
+        exports: parse(&interfaces.exports)?,
+    })
+}
+
+fn contract_has_export(
+    contract: &WitContract,
+    namespace: &str,
+    package: &str,
+    iface: &str,
+) -> bool {
+    contract
+        .exports
+        .iter()
+        .any(|i| i.namespace() == namespace && i.package() == package && i.interface() == iface)
+}
+
+pub(crate) fn instance_exports_trigger(contract: &WitContract, kind: &str) -> bool {
+    match kind {
+        "http" => contract_has_export(contract, "wasi", "http", "handler"),
+        other => contract_has_export(contract, "systemw", "trigger", other),
+    }
+}
+
+pub(crate) fn node_type_allowed(node_type: NodeType, allowed: &Option<Vec<NodeType>>) -> bool {
+    match allowed {
+        None => true,
+        Some(list) => list.contains(&node_type),
+    }
+}
+
+fn validate_trigger_exports(
+    instance: &InstanceManifest,
+    contract: &WitContract,
+) -> Result<(), NodeError> {
+    let has = |kind: &str| instance_exports_trigger(contract, kind);
+    if instance.triggers.http.is_some() && !has("http") {
+        return Err(NodeError::Manifest(
+            "`[triggers.http]` is configured but the component does not export `wasi:http/handler`"
+                .to_owned(),
+        ));
+    }
+    if !instance.triggers.scheduled.is_empty() && !has("scheduled") {
+        return Err(NodeError::Manifest(
+            "scheduled triggers are configured but the component does not export `systemw:trigger/scheduled`"
+                .to_owned(),
+        ));
+    }
+    if !instance.triggers.oneshot.is_empty() && !has("oneshot") {
+        return Err(NodeError::Manifest(
+            "oneshot triggers are configured but the component does not export `systemw:trigger/oneshot`"
+                .to_owned(),
+        ));
+    }
+    if instance.triggers.simple.is_some() && !has("simple") {
+        return Err(NodeError::Manifest(
+            "`[triggers.simple]` is configured but the component does not export `systemw:trigger/simple`"
+                .to_owned(),
+        ));
+    }
+    if instance.triggers.alarm.is_some() && !has("alarm") {
+        return Err(NodeError::Manifest(
+            "`[triggers.alarm]` is configured but the component does not export `systemw:trigger/alarm`"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+struct StoreCheckpointSink {
+    store: Arc<Mutex<systemw_store::Store>>,
+    node_id: systemw_domain::NodeId,
+}
+
+impl CheckpointSink for StoreCheckpointSink {
+    fn persist(
+        &self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        delta: &systemw_domain::KvDelta,
+        alarm: Option<systemw_domain::AlarmUpdate>,
+    ) -> Result<(), String> {
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Self-fencing: only the committed owner may checkpoint, and only
+        // while its local clock is inside the committed lease.
+        let Some(control) = store.load_control(instance_id).map_err(|e| e.to_string())? else {
+            return Err("no committed control record for instance".to_owned());
+        };
+        if control.owner != self.node_id {
+            return Err(format!(
+                "node `{}` is not the committed owner (owner: `{}`)",
+                self.node_id, control.owner
+            ));
+        }
+        if control.epoch != epoch {
+            return Err(format!(
+                "control epoch changed from {:?} to {:?}",
+                epoch, control.epoch
+            ));
+        }
+        let now = UnixMicros::new(now_micros() as u64);
+        if now >= control.lease_until {
+            return Err("ownership lease has expired".to_owned());
+        }
+        let current = store
+            .load_kv_meta(instance_id)
+            .map_err(|e| e.to_string())?
+            .map(|meta| meta.kv_seq)
+            .unwrap_or(0);
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| "kv_seq overflow".to_owned())?;
+        store
+            .apply_checkpoint(instance_id, epoch, next, delta, alarm)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Node {
+    fn cas_dir(&self) -> PathBuf {
+        self.data_dir.join("cas")
+    }
+
+    fn cas_path(&self, blob: &str) -> Result<PathBuf, NodeError> {
+        let parsed = BlobId::parse(blob)
+            .map_err(|e| NodeError::Artifact(format!("invalid blob id: {e}")))?;
+        Ok(self.cas_dir().join(parsed.as_str()))
+    }
+
+    /// Writes an artifact into the node-local content-addressed store after
+    /// verifying its SHA-256 digest.
+    pub fn put_blob(&self, digest: &ContentDigest, bytes: &[u8]) -> Result<(), NodeError> {
+        let actual = sha256_digest(bytes);
+        if &actual != digest {
+            return Err(NodeError::Artifact(format!(
+                "artifact digest mismatch: declared {digest}, computed {actual}"
+            )));
+        }
+        let dir = self.cas_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| NodeError::Artifact(format!("failed to create CAS directory: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(digest.as_str());
+        if path.exists() {
+            let existing = std::fs::read(&path)
+                .map_err(|e| NodeError::Artifact(format!("failed to read existing blob: {e}")))?;
+            if sha256_digest(&existing) == *digest {
+                return Ok(());
+            }
+            return Err(NodeError::Artifact(format!(
+                "CAS blob `{digest}` exists with different content"
+            )));
+        }
+        let tmp = dir.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&tmp)
+                .map_err(|e| NodeError::Artifact(format!("failed to create temp blob: {e}")))?;
+            file.write_all(bytes)
+                .map_err(|e| NodeError::Artifact(format!("failed to write blob: {e}")))?;
+            file.sync_all()
+                .map_err(|e| NodeError::Artifact(format!("failed to sync blob: {e}")))?;
+        }
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| NodeError::Artifact(format!("failed to commit blob: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads a blob from the node-local CAS by its blob identifier.
+    pub fn load_blob(&self, blob: &str) -> Result<Vec<u8>, NodeError> {
+        let path = self.cas_path(blob)?;
+        std::fs::read(&path)
+            .map_err(|e| NodeError::Artifact(format!("blob `{blob}` is not staged: {e}")))
+    }
+
+    fn compiled_for(
+        &self,
+        digest: &ContentDigest,
+        blob: &str,
+    ) -> Result<Arc<CompiledComponent>, NodeError> {
+        if let Some(found) = self
+            .compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(digest.as_str())
+            .cloned()
+        {
+            return Ok(found);
+        }
+        let bytes = self.load_blob(blob)?;
+        if sha256_digest(&bytes) != *digest {
+            return Err(NodeError::Artifact(format!(
+                "staged artifact `{blob}` does not match digest {digest}"
+            )));
+        }
+        let compiled = Arc::new(
+            self.runtime
+                .compile_component(&bytes)
+                .map_err(|e| NodeError::Artifact(e.to_string()))?,
+        );
+        self.compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(digest.as_str().to_owned(), Arc::clone(&compiled));
+        Ok(compiled)
+    }
+
+    fn interfaces_for(
+        &self,
+        digest: &ContentDigest,
+        compiled: &CompiledComponent,
+    ) -> ComponentInterfaces {
+        let mut cache = self
+            .inspected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = cache.get(digest.as_str()) {
+            return found.clone();
+        }
+        let interfaces = self.runtime.inspect_compiled(compiled);
+        cache.insert(digest.as_str().to_owned(), interfaces.clone());
+        interfaces
+    }
+
+    fn load_app_revision(
+        &self,
+        instance: &InstanceManifest,
+    ) -> Result<AppRevisionRecord, NodeError> {
+        let app_id = &instance.instance.app;
+        let pinned = instance.instance.app_revision.as_deref();
+        self.with_store(|store| match pinned {
+            Some(revision) => store.load_app_revision(app_id, revision),
+            None => store.load_latest_app_revision(app_id),
+        })
+        .map_err(NodeError::Store)?
+        .ok_or_else(|| {
+            NodeError::NotFound(format!(
+                "App `{app_id}`{} has not been published",
+                pinned.map(|r| format!(" revision {r}")).unwrap_or_default()
+            ))
+        })
+    }
+
+    /// Resolves an `instance.toml` against the stored App revision, staged
+    /// component metadata, and WIT allowlist.
+    pub fn resolve_instance(&self, instance_toml: &str) -> Result<ResolvedInstance, NodeError> {
+        let instance = parse_instance_manifest(instance_toml)
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+        let revision = self.load_app_revision(&instance)?;
+        let app = parse_app_manifest(&revision.manifest_toml)
+            .map_err(|e| NodeError::Manifest(format!("stored App manifest: {e}")))?;
+        validate_instance_against_app(&instance, &app)
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+
+        let wasm_digest = ContentDigest::parse(revision.wasm_digest.clone())
+            .map_err(|e| NodeError::Artifact(format!("stored wasm digest: {e}")))?;
+        let compiled = self.compiled_for(&wasm_digest, &revision.wasm_path)?;
+        let interfaces = self.interfaces_for(&wasm_digest, &compiled);
+        let contract = contract_from_interfaces(&interfaces)?;
+        let policy = WitPolicy {
+            http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
+            ..WitPolicy::default()
+        };
+        validate_component_wit(&contract, &policy)
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+        validate_trigger_exports(&instance, &contract)?;
+
+        let capabilities = EffectiveCapabilities::from_manifests(&instance, &app, Some(&contract))
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+        let fingerprint = capabilities.fingerprint();
+        Ok(ResolvedInstance {
+            instance,
+            app,
+            revision,
+            contract,
+            capabilities,
+            fingerprint,
+            compiled,
+        })
+    }
+
+    fn plan_from_resolved(&self, resolved: &ResolvedInstance) -> Result<InstancePlan, NodeError> {
+        let instance_id = &resolved.instance.instance.id;
+        let (exists, baseline) = self.with_store(|store| {
+            let exists = store.load_instance(instance_id)?.is_some();
+            let baseline = store.load_instance_capabilities(instance_id)?;
+            Ok::<_, systemw_store::StoreError>((exists, baseline))
+        })?;
+        let previous = if exists {
+            match baseline {
+                Some(record) => {
+                    serde_json::from_str::<EffectiveCapabilities>(&record.capabilities_json)
+                        .map_err(|e| {
+                            NodeError::Serialization(format!("stored capability baseline: {e}"))
+                        })?
+                }
+                None => EffectiveCapabilities::default(),
+            }
+        } else {
+            EffectiveCapabilities::default()
+        };
+        let capability_diff = resolved.capabilities.diff_against(&previous);
+        Ok(InstancePlan {
+            instance_id: resolved.instance.instance.id.clone(),
+            app_id: resolved.instance.instance.app.clone(),
+            app_revision_id: Some(
+                ContentDigest::parse(resolved.revision.revision_id.clone()).map_err(|e| {
+                    NodeError::Store(systemw_store::StoreError::InvalidData(e.to_string()))
+                })?,
+            ),
+            consistency: resolved.instance.instance.consistency,
+            requires_approval: capability_diff.requires_approval(),
+            capability_diff,
+            capability_fingerprint: resolved.fingerprint.clone(),
+        })
+    }
+
+    /// Dry-runs an Instance manifest and computes the capability diff.
+    pub fn plan_instance(&self, instance_toml: &str) -> Result<InstancePlan, NodeError> {
+        let resolved = self.resolve_instance(instance_toml)?;
+        self.plan_from_resolved(&resolved)
+    }
+
+    /// Stages and publishes an App revision. Artifacts must already be in the
+    /// node-local CAS (see [`Node::put_blob`]).
+    pub fn publish_app(
+        &self,
+        manifest_toml: &str,
+        revision_id: ContentDigest,
+        wasm: ArtifactRef,
+        assets: Option<ArtifactRef>,
+    ) -> Result<(), NodeError> {
+        let app =
+            parse_app_manifest(manifest_toml).map_err(|e| NodeError::Manifest(e.to_string()))?;
+        if app.app.assets.is_some() != assets.is_some() {
+            return Err(NodeError::Artifact(
+                "assets artifact must be present exactly when the App manifest declares `app.assets`"
+                    .to_owned(),
+            ));
+        }
+        if wasm.blob.as_str() != wasm.digest.as_str() {
+            return Err(NodeError::Artifact(
+                "wasm blob id must equal its content digest".to_owned(),
+            ));
+        }
+        let expected_revision = compute_revision_id(
+            manifest_toml,
+            &wasm.digest,
+            assets.as_ref().map(|artifact| &artifact.digest),
+        );
+        if revision_id != expected_revision {
+            return Err(NodeError::Artifact(format!(
+                "revision id {revision_id} does not match the content-addressed revision {expected_revision}"
+            )));
+        }
+        let wasm_bytes = self.load_blob(wasm.blob.as_str())?;
+        if wasm_bytes.len() as u64 != wasm.size_bytes {
+            return Err(NodeError::Artifact(format!(
+                "wasm size mismatch: declared {}, staged {}",
+                wasm.size_bytes,
+                wasm_bytes.len()
+            )));
+        }
+        if sha256_digest(&wasm_bytes) != wasm.digest {
+            return Err(NodeError::Artifact(
+                "staged wasm bytes do not match the declared digest".to_owned(),
+            ));
+        }
+        let compiled = self
+            .runtime
+            .compile_component(&wasm_bytes)
+            .map_err(|e| NodeError::Manifest(format!("failed to compile component: {e}")))?;
+        let interfaces = self.runtime.inspect_compiled(&compiled);
+        let contract = contract_from_interfaces(&interfaces)?;
+        let policy = WitPolicy {
+            http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
+            ..WitPolicy::default()
+        };
+        validate_component_wit(&contract, &policy)
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+
+        if let Some(assets) = &assets {
+            if assets.blob.as_str() != assets.digest.as_str() {
+                return Err(NodeError::Artifact(
+                    "assets blob id must equal its content digest".to_owned(),
+                ));
+            }
+            let bytes = self.load_blob(assets.blob.as_str())?;
+            if bytes.len() as u64 != assets.size_bytes || sha256_digest(&bytes) != assets.digest {
+                return Err(NodeError::Artifact(
+                    "staged assets do not match the declared digest/size".to_owned(),
+                ));
+            }
+        }
+
+        let record = AppRevisionRecord {
+            app_id: app.app.id.clone(),
+            revision_id: revision_id.to_string(),
+            manifest_toml: manifest_toml.to_owned(),
+            wasm_path: wasm.blob.to_string(),
+            wasm_digest: wasm.digest.to_string(),
+            assets_digest: assets.map(|a| a.digest.to_string()),
+            created_at_micros: now_micros(),
+        };
+        self.with_store(|store| store.upsert_app_revision(&record))?;
+        Ok(())
+    }
+
+    /// Validates approval and applies an Instance manifest plus its ownership
+    /// epoch-1 control record.
+    pub async fn apply_instance(
+        &self,
+        instance_toml: &str,
+        approval: Option<CapabilityApproval>,
+    ) -> Result<InstancePlan, NodeError> {
+        let resolved = self.resolve_instance(instance_toml)?;
+        let plan = self.plan_from_resolved(&resolved)?;
+        if let Some(approval) = &approval {
+            if approval.fingerprint != plan.capability_fingerprint {
+                return Err(NodeError::FingerprintMismatch);
+            }
+            if approval.approved_by.trim().is_empty() {
+                return Err(NodeError::InvalidApproval(
+                    "approved_by must not be empty".to_owned(),
+                ));
+            }
+        }
+        if plan.requires_approval && approval.is_none() {
+            return Err(NodeError::ApprovalRequired);
+        }
+        let now = now_micros();
+        let instance_id = resolved.instance.instance.id.clone();
+        let committed_control = self
+            .control
+            .ensure_initial_owner(&instance_id, &self.node_id, UnixMicros::new(now as u64))
+            .await?;
+        let record = InstanceRecord {
+            instance_id: instance_id.clone(),
+            app_id: resolved.instance.instance.app.clone(),
+            app_revision_id: resolved.instance.instance.app_revision.clone(),
+            manifest_toml: instance_toml.to_owned(),
+            consistency: resolved.instance.instance.consistency,
+            applied_at_micros: now,
+        };
+        let baseline = InstanceCapabilitiesRecord {
+            instance_id: instance_id.clone(),
+            fingerprint: resolved.fingerprint.to_string(),
+            capabilities_json: serde_json::to_string(&resolved.capabilities)
+                .map_err(|e| NodeError::Serialization(e.to_string()))?,
+            updated_at_micros: now,
+        };
+        let approval_record = approval.as_ref().map(|approval| CapabilityApprovalRecord {
+            instance_id: instance_id.clone(),
+            app_id: resolved.instance.instance.app.clone(),
+            app_revision_id: resolved.instance.instance.app_revision.clone(),
+            capability_fingerprint: approval.fingerprint.to_string(),
+            approved_by: approval.approved_by.clone(),
+            approved_at_micros: approval.approved_at_micros,
+        });
+        self.with_store(|store| {
+            store.upsert_instance(&record)?;
+            store.commit_control(&instance_id, &committed_control)?;
+            store.save_instance_capabilities(&baseline)?;
+            if let Some(approval_record) = &approval_record {
+                store.record_capability_approval(approval_record)?;
+            }
+            Ok::<_, systemw_store::StoreError>(())
+        })?;
+        // Re-applying replaces any resident (`simple`) execution of the old
+        // manifest before the daemon reconciles the new revision.
+        let resident = self
+            .residents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        if let Some((drain, mut task)) = resident {
+            drain.store(true, std::sync::atomic::Ordering::SeqCst);
+            let wait = self.runtime.config().drain_timeout + std::time::Duration::from_secs(2);
+            if tokio::time::timeout(wait, &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        self.stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        self.alarm_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        Ok(plan)
+    }
+
+    /// Lists instances with basic summary information.
+    pub fn list_instances(&self) -> Result<Vec<InstanceSummary>, NodeError> {
+        let records = self.with_store(|store| store.list_instances())?;
+        Ok(records
+            .into_iter()
+            .map(|record| InstanceSummary {
+                instance_id: record.instance_id,
+                app_id: record.app_id,
+                consistency: record.consistency,
+            })
+            .collect())
+    }
+
+    /// Returns recent logs for an instance.
+    pub fn instance_logs(
+        &self,
+        instance_id: &InstanceId,
+        tail: Option<u32>,
+    ) -> Result<Vec<StoredLog>, NodeError> {
+        let tail = tail.unwrap_or(100).min(10_000) as usize;
+        Ok(self.with_store(|store| store.load_logs(instance_id, tail))?)
+    }
+
+    /// Lists committed KV keys (optionally paginated).
+    pub fn kv_list_keys(
+        &self,
+        instance_id: &InstanceId,
+        cursor: Option<u64>,
+        limit: Option<u32>,
+    ) -> Result<(Vec<String>, Option<u64>), NodeError> {
+        let map = self.with_store(|store| store.load_kv(instance_id))?;
+        let all: Vec<String> = map.into_keys().collect();
+        let start = cursor.unwrap_or(0).min(all.len() as u64) as usize;
+        let take = limit.unwrap_or(u32::MAX).min((all.len() - start) as u32) as usize;
+        let end = start + take;
+        let cursor = if take > 0 && end < all.len() {
+            Some(end as u64)
+        } else {
+            None
+        };
+        Ok((all[start..end].to_vec(), cursor))
+    }
+
+    /// Reads a committed KV value.
+    pub fn kv_get(
+        &self,
+        instance_id: &InstanceId,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, NodeError> {
+        let map = self.with_store(|store| store.load_kv(instance_id))?;
+        Ok(map.get(key).cloned())
+    }
+
+    /// Sets or rotates a node-local Secret.
+    pub fn secret_set(&self, name: &str, value: &[u8]) -> Result<(), NodeError> {
+        self.with_store(|store| store.secret_set(name, value))?;
+        Ok(())
+    }
+
+    /// Lists node-local Secret names.
+    pub fn secret_list(&self) -> Result<Vec<String>, NodeError> {
+        Ok(self.with_store(|store| store.secret_list())?)
+    }
+
+    /// Removes a node-local Secret.
+    pub fn secret_remove(&self, name: &str) -> Result<bool, NodeError> {
+        Ok(self.with_store(|store| store.secret_remove(name))?)
+    }
+
+    fn runtime_http_policy(
+        &self,
+        resolved: &ResolvedInstance,
+    ) -> Result<OutgoingHttpPolicy, NodeError> {
+        let patterns: Vec<String> = resolved
+            .capabilities
+            .http_outgoing
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut rules = Vec::new();
+        for header in &resolved.capabilities.secret_headers {
+            let Some(secret_ref) = resolved.instance.secrets.get(&header.secret) else {
+                return Err(NodeError::Conflict(format!(
+                    "secret slot `{}` referenced by injection rule `{}` is not mapped",
+                    header.secret, header.header
+                )));
+            };
+            let value = self.with_store(|store| store.secret_get(secret_ref))?;
+            let Some(value) = value else {
+                return Err(NodeError::Conflict(format!(
+                    "secret slot `{}` (node-local reference `{}`) is not registered on this node",
+                    header.secret, secret_ref
+                )));
+            };
+            let Ok(secret_value) = String::from_utf8(value) else {
+                return Err(NodeError::Conflict(format!(
+                    "secret slot `{}` is not valid UTF-8 for header injection",
+                    header.secret
+                )));
+            };
+            rules.push(SecretHeaderRule {
+                secret_value,
+                header: header.header.clone(),
+                template: header.template.clone(),
+                hosts: header.hosts.clone(),
+            });
+        }
+        let invocation_timeout = self
+            .runtime
+            .config()
+            .invocation_timeout
+            .max(std::time::Duration::from_millis(1));
+        OutgoingHttpPolicy::new(patterns, rules)
+            .map_err(NodeError::Manifest)
+            .map(|policy| {
+                policy.with_timeouts(HttpTimeouts {
+                    connect: invocation_timeout.min(std::time::Duration::from_secs(10)),
+                    total: invocation_timeout,
+                })
+            })
+    }
+
+    /// Continuously renews the ownership lease while an invocation runs and
+    /// updates both the durable control row and the shared HTTP lease fence.
+    fn spawn_lease_keeper(
+        &self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        fence: Arc<LeaseFence>,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let control = Arc::clone(&self.control);
+        let store = Arc::clone(&self.store);
+        let node_id = self.node_id.clone();
+        let instance_id = instance_id.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let now = UnixMicros::new(now_micros().max(0) as u64);
+                let Ok(renewed) = control
+                    .renew_lease(&instance_id, &node_id, epoch, now)
+                    .await
+                else {
+                    break;
+                };
+                fence.update(renewed.lease_until);
+                let committed = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .commit_control(&instance_id, &renewed)
+                    .is_ok();
+                if !committed {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn append_logs(
+        &self,
+        instance_id: &InstanceId,
+        entries: &[StoredLog],
+    ) -> Result<(), NodeError> {
+        self.with_store(|store| store.append_logs(instance_id, entries))?;
+        Ok(())
+    }
+
+    fn outcome_logs(outcome: &RunOutcome) -> Vec<StoredLog> {
+        let mut logs: Vec<StoredLog> = outcome
+            .logs
+            .iter()
+            .map(|record: &LogRecord| StoredLog {
+                timestamp_micros: record.timestamp_micros,
+                level: record.level.clone(),
+                message: record.message.clone(),
+            })
+            .collect();
+        let now = now_micros();
+        for event in &outcome.http_events {
+            let message = match (event.allowed, event.status, &event.reason) {
+                (true, Some(status), _) => format!("outgoing HTTP {} -> {status}", event.url),
+                (true, None, Some(reason)) => {
+                    format!("outgoing HTTP {} failed: {reason}", event.url)
+                }
+                (false, _, Some(reason)) => format!("outgoing HTTP {} denied: {reason}", event.url),
+                _ => format!("outgoing HTTP {} event", event.url),
+            };
+            logs.push(StoredLog {
+                timestamp_micros: now,
+                level: if event.allowed {
+                    "info".to_owned()
+                } else {
+                    "warn".to_owned()
+                },
+                message,
+            });
+        }
+        logs
+    }
+
+    async fn current_epoch(&self, instance_id: &InstanceId) -> Result<Epoch, NodeError> {
+        let now = UnixMicros::new(now_micros() as u64);
+        let control = match self.control.read_control(instance_id).await? {
+            Some(control) => control,
+            None => {
+                self.control
+                    .ensure_initial_owner(instance_id, &self.node_id, now)
+                    .await?
+            }
+        };
+        if control.owner != self.node_id {
+            return Err(NodeError::Control(format!(
+                "node `{}` is not the committed owner of `{instance_id}` (owner: `{}`)",
+                self.node_id, control.owner
+            )));
+        }
+        // Renew before execution when the lease is expired or about to
+        // expire; the control plane remains authoritative for ownership.
+        let refreshed = if control.lease_until <= now.saturating_add(1_000_000) {
+            let renewed = self
+                .control
+                .renew_lease(instance_id, &self.node_id, control.epoch, now)
+                .await?;
+            self.with_store(|store| store.commit_control(instance_id, &renewed))?;
+            renewed
+        } else {
+            self.with_store(|store| store.commit_control(instance_id, &control))?;
+            control
+        };
+        Ok(refreshed.epoch)
+    }
+
+    pub(crate) fn ensure_capabilities_covered(
+        &self,
+        resolved: &ResolvedInstance,
+    ) -> Result<(), NodeError> {
+        let instance_id = &resolved.instance.instance.id;
+        let baseline = self.with_store(|store| store.load_instance_capabilities(instance_id))?;
+        let previous = match baseline {
+            Some(record) => serde_json::from_str::<EffectiveCapabilities>(
+                &record.capabilities_json,
+            )
+            .map_err(|e| NodeError::Serialization(format!("stored capability baseline: {e}")))?,
+            None => EffectiveCapabilities::default(),
+        };
+        let diff = resolved.capabilities.diff_against(&previous);
+        if diff.requires_approval() {
+            return Err(NodeError::ApprovalRequired);
+        }
+        Ok(())
+    }
+
+    async fn execute_invocation(
+        &self,
+        resolved: &ResolvedInstance,
+        invocation: TriggerInvocation,
+    ) -> Result<NodeRunSummary, NodeError> {
+        self.execute_invocation_with_drain(resolved, invocation, None)
+            .await
+    }
+
+    pub(crate) async fn execute_invocation_with_drain(
+        &self,
+        resolved: &ResolvedInstance,
+        invocation: TriggerInvocation,
+        drain: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<NodeRunSummary, NodeError> {
+        self.ensure_capabilities_covered(resolved)?;
+        let instance_id = resolved.instance.instance.id.clone();
+        let lock = {
+            let mut locks = self
+                .instance_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                locks
+                    .entry(instance_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = lock.lock().await;
+        let epoch = self.current_epoch(&instance_id).await?;
+        let lease_until = self
+            .with_store(|store| store.load_control(&instance_id))?
+            .map(|control| control.lease_until)
+            .ok_or_else(|| {
+                NodeError::Control("no committed control lease for instance".to_owned())
+            })?;
+        let lease_fence = Arc::new(LeaseFence::new(lease_until));
+        let (kv_committed, committed_alarm) = self.with_store(|store| {
+            let kv = store.load_kv(&instance_id)?;
+            let alarm = store.load_alarm(&instance_id)?;
+            Ok::<_, systemw_store::StoreError>((kv, alarm))
+        })?;
+        let http_policy = self
+            .runtime_http_policy(resolved)?
+            .with_lease_fence(Arc::clone(&lease_fence));
+        let remaining = lease_until.get().saturating_sub(now_micros().max(0) as u64);
+        let renew_interval =
+            std::time::Duration::from_micros((remaining / 3).clamp(20_000, 5_000_000));
+        let lease_keeper =
+            self.spawn_lease_keeper(&instance_id, epoch, lease_fence, renew_interval);
+        let runtime_config = self.runtime.config().clone();
+        let mut config = RunConfig::new(
+            instance_id.clone(),
+            epoch,
+            Arc::new(StoreCheckpointSink {
+                store: Arc::clone(&self.store),
+                node_id: self.node_id.clone(),
+            }),
+        );
+        config.kv_committed = kv_committed;
+        config.committed_alarm = committed_alarm;
+        config.config = resolved.instance.config.clone();
+        config.http_policy = http_policy;
+        if let Some(drain) = drain {
+            config.drain_requested = drain;
+        }
+        config.max_memory_bytes = runtime_config.max_memory_bytes;
+        config.fuel_per_call = runtime_config.fuel_per_call;
+        config.drain_timeout = runtime_config.drain_timeout;
+        config.invocation_timeout = runtime_config.invocation_timeout;
+        let outcome = self
+            .runtime
+            .run_trigger(&resolved.compiled, config, invocation)
+            .await
+            .map_err(|e| NodeError::TriggerFailed(e.to_string()))?;
+        lease_keeper.abort();
+        let mut logs = Self::outcome_logs(&outcome);
+        if let Some(trap) = &outcome.trap {
+            logs.push(StoredLog {
+                timestamp_micros: now_micros(),
+                level: "error".to_owned(),
+                message: format!("trigger failed: {trap}"),
+            });
+        }
+        if let Some(Err(message)) = &outcome.simple_result {
+            logs.push(StoredLog {
+                timestamp_micros: now_micros(),
+                level: "error".to_owned(),
+                message: format!("simple handler exited with error: {message}"),
+            });
+        }
+        if outcome.drain_timeout {
+            logs.push(StoredLog {
+                timestamp_micros: now_micros(),
+                level: "warn".to_owned(),
+                message: "simple drain timeout: forced epoch interruption; last committed checkpoint kept".to_owned(),
+            });
+        }
+        self.append_logs(&instance_id, &logs)?;
+        if let Some(trap) = outcome.trap {
+            return Err(NodeError::TriggerFailed(trap));
+        }
+        Ok(NodeRunSummary {
+            logs,
+            checkpoints: outcome.checkpoints,
+            http_events: outcome.http_events,
+            http_response: outcome.http_response,
+        })
+    }
+
+    /// Executes a configured named oneshot trigger.
+    pub async fn run_oneshot(
+        &self,
+        instance_id: &InstanceId,
+        trigger: &TriggerName,
+    ) -> Result<NodeRunSummary, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let record = self
+            .with_store(|store| store.load_instance(instance_id))?
+            .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
+        let resolved = self.resolve_instance(&record.manifest_toml)?;
+        let Some(config) = resolved.instance.triggers.oneshot.get(trigger.as_str()) else {
+            return Err(NodeError::NotFound(format!(
+                "oneshot trigger `{trigger}` on instance `{instance_id}`"
+            )));
+        };
+        if !config.enabled {
+            return Err(NodeError::Conflict(format!(
+                "oneshot trigger `{trigger}` is disabled"
+            )));
+        }
+        if !node_type_allowed(self.node_type, &config.node_types) {
+            return Err(NodeError::Conflict(format!(
+                "oneshot trigger `{trigger}` is not allowed on node type `{}`",
+                self.node_type.as_str()
+            )));
+        }
+        if !instance_exports_trigger(&resolved.contract, "oneshot") {
+            return Err(NodeError::Conflict(
+                "component does not export `systemw:trigger/oneshot`".to_owned(),
+            ));
+        }
+        let summary = self
+            .execute_invocation(
+                &resolved,
+                TriggerInvocation::Oneshot {
+                    trigger: trigger.to_string(),
+                },
+            )
+            .await?;
+        Ok(summary)
+    }
+
+    /// Executes a configured named scheduled trigger once.
+    pub async fn run_scheduled(
+        &self,
+        instance_id: &InstanceId,
+        trigger: &TriggerName,
+    ) -> Result<NodeRunSummary, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let record = self
+            .with_store(|store| store.load_instance(instance_id))?
+            .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
+        let resolved = self.resolve_instance(&record.manifest_toml)?;
+        let Some(config) = resolved.instance.triggers.scheduled.get(trigger.as_str()) else {
+            return Err(NodeError::NotFound(format!(
+                "scheduled trigger `{trigger}` on instance `{instance_id}`"
+            )));
+        };
+        if !config.enabled {
+            return Err(NodeError::Conflict(format!(
+                "scheduled trigger `{trigger}` is disabled"
+            )));
+        }
+        if !node_type_allowed(self.node_type, &config.node_types) {
+            return Err(NodeError::Conflict(format!(
+                "scheduled trigger `{trigger}` is not allowed on node type `{}`",
+                self.node_type.as_str()
+            )));
+        }
+        self.execute_invocation(
+            &resolved,
+            TriggerInvocation::Scheduled {
+                trigger: trigger.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Executes the dynamic alarm handler for a committed firing time,
+    /// enforcing trigger enablement, node-type placement, and export checks.
+    pub async fn run_alarm_firing(
+        &self,
+        instance_id: &InstanceId,
+        at: UnixMicros,
+    ) -> Result<NodeRunSummary, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let resolved = self.resolve_stored_instance(instance_id)?;
+        if !instance_exports_trigger(&resolved.contract, "alarm") {
+            return Err(NodeError::Conflict(
+                "component does not export `systemw:trigger/alarm`".to_owned(),
+            ));
+        }
+        if let Some(config) = &resolved.instance.triggers.alarm {
+            if !config.enabled {
+                return Err(NodeError::Conflict("alarm trigger is disabled".to_owned()));
+            }
+            if !node_type_allowed(self.node_type, &config.node_types) {
+                return Err(NodeError::Conflict(format!(
+                    "alarm trigger is not allowed on node type `{}`",
+                    self.node_type.as_str()
+                )));
+            }
+        }
+        self.execute_invocation(&resolved, TriggerInvocation::Alarm { at })
+            .await
+    }
+
+    /// Handles an incoming HTTP request for an instance's exported
+    /// `wasi:http/handler`.
+    pub async fn handle_http(
+        &self,
+        instance_id: &InstanceId,
+        request: HttpRequestData,
+    ) -> Result<NodeRunSummary, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let record = self
+            .with_store(|store| store.load_instance(instance_id))?
+            .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
+        let resolved = self.resolve_instance(&record.manifest_toml)?;
+        let Some(http_config) = &resolved.instance.triggers.http else {
+            return Err(NodeError::Conflict(
+                "HTTP trigger is not configured (`[triggers.http]` is absent)".to_owned(),
+            ));
+        };
+        if !http_config.enabled {
+            return Err(NodeError::Conflict("HTTP trigger is disabled".to_owned()));
+        }
+        if !node_type_allowed(self.node_type, &http_config.node_types) {
+            return Err(NodeError::Conflict(format!(
+                "HTTP trigger is not allowed on node type `{}`",
+                self.node_type.as_str()
+            )));
+        }
+        if !instance_exports_trigger(&resolved.contract, "http") {
+            return Err(NodeError::Conflict(
+                "component does not export `wasi:http/handler`".to_owned(),
+            ));
+        }
+        self.execute_invocation(&resolved, TriggerInvocation::Http(request))
+            .await
+    }
+
+    pub(crate) fn is_stopped(&self, instance_id: &InstanceId) -> bool {
+        self.stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(instance_id)
+    }
+
+    /// Resolves an instance only when its local Surface ingress is explicitly
+    /// enabled (`[triggers.http].ingress = "local"`) and it is not stopped.
+    pub fn surface_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<ResolvedInstance, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let resolved = self.resolve_stored_instance(instance_id)?;
+        let exposed = resolved
+            .instance
+            .triggers
+            .http
+            .as_ref()
+            .is_some_and(|http| http.enabled && http.ingress == Ingress::Local)
+            && instance_exports_trigger(&resolved.contract, "http");
+        if !exposed {
+            return Err(NodeError::NotFound(format!(
+                "instance `{instance_id}` does not expose a local Surface"
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves an instance from its stored record.
+    pub fn resolve_stored_instance(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<ResolvedInstance, NodeError> {
+        let record = self
+            .with_store(|store| store.load_instance(instance_id))?
+            .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
+        self.resolve_instance(&record.manifest_toml)
+    }
+
+    /// Enumerates resolved instances whose stored manifest references the App.
+    pub fn instances_for_app(&self, app_id: &AppId) -> Result<Vec<InstanceRecord>, NodeError> {
+        Ok(self
+            .with_store(|store| store.list_instances())?
+            .into_iter()
+            .filter(|record| &record.app_id == app_id)
+            .collect())
+    }
+}

@@ -6,8 +6,10 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Allowed URL schemes for outgoing HTTP patterns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HttpScheme {
     /// Plain HTTP, only allowed for `*.systemw.internal` destinations.
     Http,
@@ -60,7 +62,7 @@ fn err(pattern: &str, reason: impl Into<String>) -> PatternError {
 ///   empty segments (`//`), no percent-encoding or backslash; allowed path
 ///   bytes are RFC 3986 `pchar` without `%` plus `/`
 /// - `*` is allowed only as the complete final path segment (`/*`)
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct HttpUrlPattern {
     scheme: HttpScheme,
     host: String,
@@ -282,6 +284,9 @@ pub fn validate_hostname(host: &str) -> Result<(), String> {
     }
     if host.ends_with('.') {
         return Err("host must not end with a trailing dot".to_owned());
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err("IP literals are not valid DNS hosts".to_owned());
     }
     for label in host.split('.') {
         if label.is_empty() {

@@ -17,7 +17,8 @@ clap = { workspace = true }
 systemw-domain = { workspace = true }
 systemw-node = { workspace = true }
 systemw-protocol = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "signal"] }
+systemw-runtime = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

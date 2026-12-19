@@ -8,8 +8,11 @@
 
 pub mod config;
 pub mod node;
+pub mod runtime_manager;
+pub mod service;
 pub mod trigger;
 
 pub use config::{NodeConfig, host_node_type};
 pub use node::{Node, NodeError, SQLITE_FILE_NAME};
+pub use service::{NodeRunSummary, ResolvedInstance};
 pub use trigger::TriggerKind;

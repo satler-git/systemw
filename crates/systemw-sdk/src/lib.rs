@@ -63,6 +63,11 @@ pub trait KvStore {
     fn set(&mut self, key: &str, value: &[u8]) -> Result<(), SdkError>;
     /// Deletes a key (missing keys are ignored).
     fn delete(&mut self, key: &str) -> Result<(), SdkError>;
+    /// Lists keys visible to the caller. The default implementation returns an
+    /// empty list for minimal test doubles that do not need enumeration.
+    fn list_keys(&self) -> Result<Vec<String>, SdkError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Reads and JSON-decodes a value. Returns `None` when the key is absent.
@@ -123,6 +128,195 @@ impl KvStore for MemoryKv {
         self.entries.remove(key);
         Ok(())
     }
+
+    fn list_keys(&self) -> Result<Vec<String>, SdkError> {
+        Ok(self.entries.keys().cloned().collect())
+    }
+}
+
+pub use systemw_sdk_macros::{alarm, http, oneshot, scheduled, simple};
+
+/// Minimal configuration backend for typed config helpers and host tests.
+pub trait ConfigProvider {
+    /// Returns the raw configuration value for `key`.
+    fn get_config(&self, key: &str) -> Option<String>;
+}
+
+/// In-memory config mock for unit tests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MemoryConfig {
+    values: BTreeMap<String, String>,
+}
+
+impl MemoryConfig {
+    /// Creates an empty config map.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a config value.
+    pub fn insert(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.values.insert(key.into(), value.into());
+    }
+}
+
+impl ConfigProvider for MemoryConfig {
+    fn get_config(&self, key: &str) -> Option<String> {
+        self.values.get(key).cloned()
+    }
+}
+
+/// Reads and JSON-decodes a typed config value. Missing or invalid values are
+/// reported as `SdkError`; use [`ConfigProvider::get_config`] directly when
+/// optional semantics are wanted.
+pub fn get_config_json<T: DeserializeOwned>(
+    config: &dyn ConfigProvider,
+    key: &str,
+) -> Result<T, SdkError> {
+    let Some(raw) = config.get_config(key) else {
+        return Err(SdkError::Backend(format!(
+            "missing configuration key `{key}`"
+        )));
+    };
+    serde_json::from_str(&raw).map_err(|source| SdkError::Deserialize {
+        key: key.to_owned(),
+        source,
+    })
+}
+
+/// Lists visible KV keys in deterministic order.
+pub fn get_all_keys(kv: &dyn KvStore) -> Result<Vec<String>, SdkError> {
+    let mut keys = kv.list_keys()?;
+    keys.sort();
+    Ok(keys)
+}
+
+/// Guest-side bindings and thin helpers for `wasm32-wasip3` components.
+#[cfg(target_arch = "wasm32")]
+pub mod wasm {
+    use super::{KvStore, SdkError};
+
+    mod bindings {
+        wit_bindgen::generate!({
+            path: "../../wit",
+            inline: r#"
+                package systemw:sdk-guest@0.1.0;
+
+                world sdk-core {
+                    import systemw:state/state@0.1.0;
+                    import systemw:alarm/alarm@0.1.0;
+                    import wasi:keyvalue/store@0.2.0-draft;
+                    import wasi:config/store@0.2.0-rc.1;
+                    import wasi:logging/logging;
+                }
+            "#,
+            world: "sdk-core",
+            with: {
+                "systemw:state/state@0.1.0": generate,
+                "systemw:alarm/alarm@0.1.0": generate,
+                "wasi:keyvalue/store@0.2.0-draft": generate,
+                "wasi:config/store@0.2.0-rc.1": generate,
+                "wasi:logging/logging": generate,
+            },
+        });
+    }
+
+    pub use bindings::systemw::alarm::alarm;
+    pub use bindings::systemw::state::state;
+    pub use bindings::wasi::config::store as config;
+    pub use bindings::wasi::keyvalue::store as keyvalue;
+    pub use bindings::wasi::logging::logging;
+
+    /// Awaits a guest `systemw:state.checkpoint()` call.
+    pub async fn checkpoint() -> Result<(), String> {
+        state::checkpoint().await.map_err(|e| format!("{e:?}"))
+    }
+
+    /// Calls `systemw:state.rollback()`.
+    pub fn rollback() -> Result<(), String> {
+        state::rollback().map_err(|e| format!("{e:?}"))
+    }
+
+    /// True when the host requested drain of a resident `simple` handler.
+    pub fn drain_requested() -> bool {
+        state::drain_requested()
+    }
+
+    /// Sets the instance's dynamic alarm (Unix microseconds).
+    pub fn set_alarm(at_micros: u64) -> Result<(), String> {
+        alarm::set_alarm(at_micros).map_err(|e| format!("{e:?}"))
+    }
+
+    /// Clears the dynamic alarm.
+    pub fn clear_alarm() -> Result<(), String> {
+        alarm::clear_alarm().map_err(|e| format!("{e:?}"))
+    }
+
+    /// Returns the visible dynamic alarm reservation.
+    pub fn get_alarm() -> Option<u64> {
+        alarm::get_alarm()
+    }
+
+    /// Reads a config value (`wasi:config/store`).
+    pub fn config_get(key: &str) -> Option<String> {
+        config::get(key).ok().flatten()
+    }
+
+    /// Emits a log line through `wasi:logging/logging`.
+    pub fn log(level: logging::Level, context: &str, message: &str) {
+        logging::log(level, context, message);
+    }
+
+    /// `wasi:keyvalue` bucket adapter implementing the SDK [`KvStore`] trait.
+    pub struct WasmKv {
+        bucket: keyvalue::Bucket,
+    }
+
+    impl WasmKv {
+        /// Opens the per-instance `default` bucket.
+        pub fn open_default() -> Result<Self, SdkError> {
+            let bucket = keyvalue::open("default")
+                .map_err(|e| SdkError::Backend(format!("open default bucket: {e:?}")))?;
+            Ok(Self { bucket })
+        }
+    }
+
+    impl KvStore for WasmKv {
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, SdkError> {
+            self.bucket
+                .get(key)
+                .map_err(|e| SdkError::Backend(format!("kv get: {e:?}")))
+        }
+
+        fn set(&mut self, key: &str, value: &[u8]) -> Result<(), SdkError> {
+            self.bucket
+                .set(key, value)
+                .map_err(|e| SdkError::Backend(format!("kv set: {e:?}")))
+        }
+
+        fn delete(&mut self, key: &str) -> Result<(), SdkError> {
+            self.bucket
+                .delete(key)
+                .map_err(|e| SdkError::Backend(format!("kv delete: {e:?}")))
+        }
+
+        fn list_keys(&self) -> Result<Vec<String>, SdkError> {
+            let mut keys = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .bucket
+                    .list_keys(cursor)
+                    .map_err(|e| SdkError::Backend(format!("kv list-keys: {e:?}")))?;
+                keys.extend(page.keys);
+                match page.cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            Ok(keys)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +342,17 @@ mod tests {
         set_json(&mut kv, "note", &note).unwrap();
         assert_eq!(get_json::<Note>(&kv, "note").unwrap(), Some(note));
         assert!(kv.entries().contains_key("note"));
+    }
+
+    #[test]
+    fn config_and_mocks_roundtrip_serialized_values() {
+        let mut config = MemoryConfig::new();
+        assert!(config.get_config("missing").is_none());
+        config.insert("settings", r#"{"title":"hello","count":3}"#);
+        let note: Note = get_config_json(&config, "settings").unwrap();
+        assert_eq!(note.title, "hello");
+        assert_eq!(note.count, 3);
+        assert!(get_config_json::<Note>(&config, "missing").is_err());
     }
 
     #[test]
