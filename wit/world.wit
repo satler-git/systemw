@@ -1,0 +1,32 @@
+// systemw guest world template.
+// アプリは必要な import / export だけを残して自身の world を定義する。
+// この world は許可インターフェースの一覧を兼ねるテンプレート。
+
+package systemw:app@0.1.0;
+
+world app {
+  // --- systemw ---
+  import systemw:state/state@0.1.0;
+  import systemw:alarm/alarm@0.1.0;
+
+  // --- WASI / systemw capabilities ---
+  import wasi:keyvalue/store@0.2.0-draft;
+  import wasi:config/store@0.2.0-rc.1;
+  import wasi:logging/logging;
+
+  import wasi:clocks/types@0.3.0;
+  import wasi:clocks/monotonic-clock@0.3.0;
+  import wasi:clocks/system-clock@0.3.0;
+  import wasi:random/random@0.3.0;
+
+  // HTTP outgoing を使う場合のみ残す。
+  import wasi:http/types@0.3.0;
+  import wasi:http/client@0.3.0;
+
+  // --- triggers ---
+  export wasi:http/handler@0.3.0;
+  export systemw:trigger/scheduled@0.1.0;
+  export systemw:trigger/oneshot@0.1.0;
+  export systemw:trigger/simple@0.1.0;
+  export systemw:trigger/alarm@0.1.0;
+}

@@ -1,0 +1,10 @@
+# The repository's Nix devShell uses Nix's GCC wrapper. Override any user-level
+# linker/rustflags settings (for example a host clang+mold setup) so native
+# build scripts and host binaries link reproducibly.
+[target.x86_64-unknown-linux-gnu]
+linker = "cc"
+rustflags = []
+
+[target.aarch64-unknown-linux-gnu]
+linker = "cc"
+rustflags = []

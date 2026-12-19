@@ -1,0 +1,16 @@
+package systemw:state@0.1.0;
+
+interface state {
+  enum error {
+    unavailable,
+    io,
+    rejected,
+  }
+
+  // 未確定バッファを確定する。strict では複製 ACK 待ちを含むため async。
+  checkpoint: async func() -> result<_, error>;
+  rollback: func() -> result<_, error>;
+
+  // Drain 要求中なら true。simple のループが停止判断に使う。
+  drain-requested: func() -> bool;
+}

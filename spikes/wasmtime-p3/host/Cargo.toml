@@ -1,0 +1,13 @@
+[package]
+name = "spike-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmtime = "=51.0.2"
+wasmtime-wasi = "=51.0.2"
+wasmtime-wasi-http = { version = "=51.0.2", default-features = false, features = ["p3"] }
+http = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

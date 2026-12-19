@@ -1,0 +1,19 @@
+package systemw:trigger@0.1.0;
+
+interface scheduled {
+  // TOML の [triggers.scheduled.<name>] の name が渡される
+  handle: async func(trigger: string);
+}
+
+interface oneshot {
+  handle: async func(trigger: string);
+}
+
+interface simple {
+  run: async func() -> result<_, string>;
+}
+
+interface alarm {
+  use systemw:alarm/alarm@0.1.0.{unix-micros};
+  handle: async func(at: unix-micros);
+}

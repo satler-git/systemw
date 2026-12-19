@@ -1,0 +1,14 @@
+package systemw:alarm@0.1.0;
+
+interface alarm {
+  type unix-micros = u64;
+
+  enum error {
+    invalid-time,
+    unavailable,
+  }
+
+  set-alarm: func(at: unix-micros) -> result<_, error>;
+  clear-alarm: func() -> result<_, error>;
+  get-alarm: func() -> option<unix-micros>;
+}

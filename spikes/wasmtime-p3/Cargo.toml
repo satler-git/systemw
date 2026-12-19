@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "host",
+    "guest-app",
+    "guest-simple",
+    "guest-wasip3",
+]
+resolver = "3"
