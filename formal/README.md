@@ -22,9 +22,9 @@ nix develop --command tlc -config formal/systemw_control.cfg -workers auto forma
   - 構成変更は旧 Active 集合と新 Active 集合の両方の過半数が到達可能な場合のみ実行できる（joint consensus）
 - モデル化する操作:
   - Graceful Handoff: `Running -> Draining -> Frozen -> staged -> Commit -> Activate`
-  - Commit 前の中止と、線形化読み出しで所有権・epoch を確認してからの再開
+  - Commit 前の中止と、線形化読み出しで所有権・epoch・リースを確認してからの再開
   - 所有権リースの更新と失効、時計ズレ許容（`Skew`）を用いた自己フェンシング
-  - リース失効後の引き継ぎ（`epoch + 1` のコミット、新オーナーの線形化読み出し後の起動）
+  - リース失効後の引き継ぎ（`epoch + 1` のコミット、線形化読み出し後の新オーナー起動 `StartOwner`）
   - ノードのクラッシュ・分離・復帰、時刻経過
   - Active Membership の追加・正常離脱（離脱ノードはオンラインかつ非オーナー）
 - 検証する不変条件（`systemw_control.cfg`）:
@@ -37,17 +37,43 @@ nix develop --command tlc -config formal/systemw_control.cfg -workers auto forma
 
 ## モデルの前提と限界
 
-- 時刻は有界の離散時刻（`MaxTime`）で、各ノードのローカル時計と制御プレーン時刻のずれは `Skew` 以内と仮定する。モデルでは保守的に、旧オーナーは `lease + Skew` まで実行可能、新オーナーは自身の時計が `lease + 2*Skew` を超えた後に引き継ぎをコミットできる。
-- `MaxTime` / `MaxEpoch` / `LeaseLen` を有界にした**有界モデル検査**。設定は `systemw_control.cfg`。
+### 時計スキューと `now` の意味
+
+モデルの `now` は**制御プレーン時刻**である。各ノードのローカル時計は制御プレーン時刻から
+`±Skew` の範囲でずれ得るが、ノードは自分のローカル時計だけで判断する:
+
+- 旧オーナーが実行できるのは `local_clock < lease_until` の間だけ。
+  ローカル時計が最大 `-Skew` 遅れ得るため、制御時刻では `now < lease_until + Skew` まで
+  実行可能であり得る。モデルの `LeaseValid(n)`（`now < vLease[n] + Skew`）はこの
+  **保守的な実行エンベロープ**（実際より広く実行を許す過大近似）である。
+- 新オーナーが takeover できるのは自分のローカル時計が `lease_until + 2*Skew` 以上のとき。
+  ローカル時計が最大 `+Skew` 進み得るため、制御時刻では `now >= lease_until + Skew` から
+  可能であり得る。モデルの `Takeover` ガード（`now >= lease + Skew`）はこの**保守的な
+  takeover エンベロープ**（実際より広く takeover を許す過大近似）である。
+
+両エンベロープは制御時刻 `lease_until + Skew` を境に重ならない（実行は `<`、takeover は `>=`）。
+したがって、このモデルで `AtMostOneExecutable` が成り立てば、`±Skew` の任意の独立した
+ローカル時計配置に対して安全である。
+
+`lease_until` は制御プレーン時刻を基準に発行し（`renew_lease` / `commit_handoff` /
+`takeover` の `control_now`）、ノードのローカル時刻を混ぜない。Rust の `systemw-domain`
+は `local_now` と `control_now` を別引数として要求し、ノード操作には線形化読み出しの
+観測値（`observed`）を必須とする。
+
+### その他の前提と限界
+
+- 時刻は有界の離散時刻（`MaxTime`）で、**有界モデル検査**。設定は `systemw_control.cfg`。
 - データプレーン（KV スナップショットの複製 ACK、`strict` 故障時のレプリカ選択、alarm の再試行）はこのモデルに含まない。制御プレーンと移管の安全性を対象とする。
 - OpenRaft の実装やネットワーク層は検証対象外。実装側は OpenRaft を exact pin し、分離・クラッシュ・再構成の統合テストで補完する。
+- `wasi:http` の SSRF・URL 正規化、Secret 注入は別領域（`systemw-protocol` / `systemw-runtime` の単体・結合テストと runtime 実装）で扱う。
 
 ## 現在の結果
 
 `formal/systemw_control.cfg`（`Nodes = {n1, n2, n3}`, `MaxTime = 4`, `MaxEpoch = 3`,
-`LeaseLen = 2`, `Skew = 1`）で TLC を実行し、エラーなしで全到達状態を探索した。
+`LeaseLen = 2`, `Skew = 1`）で TLC を実行し、エラーなしで全到達状態を探索した
+（2026-12-19、TLC 2.19 / TLA+ 1.7.4）。
 
-- 生成状態数: 25,863,573
-- 固有状態数: 4,502,844
+- 生成状態数: 26,921,687
+- 固有状態数: 4,688,226
 - 完了状態グラフ深さ: 33
-- 実行時間: 約 32 秒（16 workers）
+- 実行時間: 約 27 秒（16 workers）

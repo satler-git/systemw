@@ -1,0 +1,15 @@
+[package]
+name = "systemw-domain"
+description = "Pure, I/O-free domain model and state machines for systemw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

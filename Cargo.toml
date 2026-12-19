@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/systemw-domain",
+    "crates/systemw-protocol",
+    "crates/systemw-store",
+    "crates/systemw-runtime",
+    "crates/systemw-cluster",
+    "crates/systemw-node",
+    "crates/systemw-ext-harmion",
+    "crates/systemw-client",
+    "crates/systemw-sdk",
+    "crates/systemw-harmion-sdk",
+    "crates/systemw-android-ffi",
+    "apps/systemwd",
+    "apps/systemw",
+]
+default-members = [
+    "crates/systemw-domain",
+    "crates/systemw-protocol",
+    "crates/systemw-store",
+    "crates/systemw-runtime",
+    "crates/systemw-cluster",
+    "crates/systemw-node",
+    "crates/systemw-client",
+    "crates/systemw-sdk",
+    "crates/systemw-ext-harmion",
+    "crates/systemw-harmion-sdk",
+    "crates/systemw-android-ffi",
+    "apps/systemwd",
+    "apps/systemw",
+]
+exclude = ["spikes/wasmtime-p3"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal crates. Dependency direction is one-way; see docs/architecture.md.
+systemw-domain = { path = "crates/systemw-domain" }
+systemw-protocol = { path = "crates/systemw-protocol" }
+systemw-store = { path = "crates/systemw-store" }
+systemw-runtime = { path = "crates/systemw-runtime" }
+systemw-cluster = { path = "crates/systemw-cluster" }
+systemw-node = { path = "crates/systemw-node" }
+systemw-client = { path = "crates/systemw-client" }
+
+# WASM runtime. Wasmtime and guests are pinned exactly; keep Wasmtime confined
+# to systemw-runtime so monthly p3 updates stay localized.
+wasmtime = "=51.0.2"
+# Added when the consuming crate lands in Step 2/3/5:
+# wasmtime-wasi = "=51.0.2"
+# wasmtime-wasi-http = { version = "=51.0.2", default-features = false, features = ["p3"] }
+# wit-bindgen = "=0.64.1"
+# wasip3 = "=0.12.0"
+# Control plane (Phase 3, isolated inside systemw-cluster):
+# openraft = "=0.10.2"
+
+# Shared infrastructure.
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+chrono-tz = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = "1"
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+tempfile = "3"

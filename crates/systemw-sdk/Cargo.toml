@@ -1,0 +1,19 @@
+[package]
+name = "systemw-sdk"
+description = "Guest core SDK for systemw (typed KV helpers and test mocks)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+# Guest-only (wasm32-wasip3) bindings must be target-gated, e.g.:
+# [target.'cfg(target_arch = "wasm32")'.dependencies]
+# wit-bindgen = { workspace = true }
+# Build guests per package (`cargo build -p systemw-sdk --target wasm32-wasip3`),
+# never with `--workspace --target wasm32-*` (host crates are in this workspace).

@@ -19,11 +19,20 @@
     set AND majority of the new Active set must be reachable.
 
   Clock abstraction:
-  Committed lease deadlines are expressed in the control-plane logical time.
-  A node's local clock is within +/- Skew of that time. Hence the old owner may
-  still consider itself valid until lease + Skew, and a new owner only starts a
-  takeover after its own clock is past lease + 2*Skew. This model makes the
-  conservative guards explicit instead of modeling every local clock value.
+  `now` is the control-plane time. Every node's local clock is within +/- Skew
+  of `now`, but each node acts only on its own local clock:
+    * an owner executes only while local_clock < lease_until. This is possible
+      for control-plane times `now < lease_until + Skew` (slow local clock),
+      which the model uses as its conservative execution envelope; and
+    * a takeover requires the target's local clock >= lease_until + 2*Skew.
+      The earliest such instant is control-plane time `now >= lease_until + Skew`
+      (fast local clock), which the model uses as its conservative takeover
+      envelope.
+  Therefore the execution envelope ends strictly before the takeover envelope
+  begins (both at control-plane time boundary `lease_until + Skew`). The
+  model over-approximates node actions (it assumes the slowest old clock and
+  fastest new clock), so safety checked here covers every local clock offset
+  within +/- Skew.
 *)
 
 EXTENDS Naturals, FiniteSets, TLC
@@ -61,6 +70,8 @@ QuorumAvailable(S) ==
   2 * Cardinality(S \cap Up) > Cardinality(S)
 
 LeaseValid(n) ==
+  (* Conservative control-plane envelope for `local_clock[n] < lease_until`:
+     the slowest local clock is `now - Skew`. *)
   vLease[n] > 0 /\ now < vLease[n] + Skew
 
 CanExecute(n) ==
@@ -266,13 +277,33 @@ Takeover(n) ==
   /\ vOwner[n] = owner
   /\ vEpoch[n] = epoch
   /\ vLease[n] = lease
-  /\ now >= lease + 2 * Skew
+  (* Earliest control-plane instant at which a fast target clock (+Skew) can
+     satisfy local_clock >= lease + 2*Skew. *)
+  /\ now >= lease + Skew
   /\ epoch < MaxEpoch
   /\ owner' = n
   /\ epoch' = epoch + 1
   /\ lease' = now + LeaseLen
   /\ UNCHANGED <<now, crashed, isolated, active, vOwner, vEpoch, vLease,
                  st, staged, handoffFrom, handoffTo>>
+
+(* A node that observed committed ownership - including after a failure
+   takeover - through a linearizable read may start executing once its view
+   matches the committed owner/epoch/lease and the lease is still valid. *)
+StartOwner(n) ==
+  /\ handoffFrom = NoNode
+  /\ n \in active
+  /\ n \notin crashed
+  /\ n \notin isolated
+  /\ owner = n
+  /\ vOwner[n] = n
+  /\ vEpoch[n] = epoch
+  /\ vLease[n] = lease
+  /\ LeaseValid(n)
+  /\ st[n] # "Running"
+  /\ st' = [st EXCEPT ![n] = "Running"]
+  /\ UNCHANGED <<now, crashed, isolated, active, owner, epoch, lease,
+                 vOwner, vEpoch, vLease, staged, handoffFrom, handoffTo>>
 
 (* Active Membership changes (joint consensus). A graceful leave must be online
    and must not own the instance; the leaving node is removed only after its
@@ -314,6 +345,7 @@ Next ==
   \/ \E b \in Nodes : StageBundle(b)
   \/ \E a, b \in Nodes : CommitHandoff(a, b)
   \/ \E b \in Nodes : Activate(b)
+  \/ \E n \in active : StartOwner(n)
   \/ \E a \in Nodes : ResumeAfterAbort(a)
   \/ \E n \in Nodes : ReleaseStale(n)
   \/ \E n \in active : Takeover(n)

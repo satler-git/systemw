@@ -128,13 +128,14 @@ hosts = ["api.openai.com"]
 
 バリデーション規則:
 
+- `schema_version`: 省略時は `1`。現在の対応値は `1` のみで、それ以外は拒否する
 - `app.id`: `[a-z][a-z0-9-]{0,62}`
 - `wasm`, `assets`: TOML からの相対パス。ハッシュは `app build` / `publish` 時に計算してリビジョンに保存し、TOML には書かない
 - `[config] required`: インスタンスの `[config]` に必須のキー一覧
-- `capabilities.http_outgoing`: URL パターン（`scheme://host[:port]/path`、`*` はパス末尾のみ許可）。内部通信も `http://llm-gateway.systemw.internal/*` のように明示する
+- `capabilities.http_outgoing`: URL パターン（`scheme://host[:port]/path`、小文字 DNS host、userinfo / query / fragment 禁止、`*` は末尾の完全なパスセグメント `/*` のみ許可）。パスは正規形のみ受理し、`.` / `..` セグメント、空セグメント `//`、percent-encoding、バックスラッシュ、非 ASCII を拒否する（RFC 3986 pchar から `%` を除いた文字と `/`）。外部は `https`、`http` は `*.systemw.internal` のみ。内部通信も `http://llm-gateway.systemw.internal/*` のように明示する
 - `capabilities.secrets`: Secret スロット名一覧。インスタンスは全スロットを `[secrets]` で対応付ける
-- `secret_headers`: `secret` は `secrets` に含まれること、`hosts` は `http_outgoing` の許可対象内であること。**HTTPS リクエストにのみ注入し、平文 HTTP には注入しない**。Secret 値に CR/LF を含む場合は登録を拒否する
-- WIT の許可 import / export は 4.8 の allowlist に従い、未知の import・export を拒否する。`wasi:filesystem` / 生の `wasi:sockets` / `wasi:cli` を含むコンポーネントは拒否
+- `secret_headers`: `secret` は `secrets` に含まれること、`hosts` は `http_outgoing` の許可対象内であること。**HTTPS リクエストにのみ注入し、平文 HTTP には注入しない**。Secret 値に CR/LF/NUL を含む場合は登録を拒否する。`template` は `{secret}` をちょうど 1 回含み制御文字を持たないこと、`header` は RFC 7230 token で `Host` / `Content-Length` / `Transfer-Encoding` / hop-by-hop / proxy 認証等の予約ヘッダでないこと、同じ `(header 小文字, host)` が複数ルールで重複しないこと、`hosts` 内に重複がないことを必須とする
+- `wasi:filesystem` / 生の `wasi:sockets` / `wasi:cli/run`（import・export とも）や、4.8 の許可 import / export にない interface を含むコンポーネントは拒否する
 - `wasi:http/client` を import するのに `http_outgoing` が空なら拒否
 - Secret 注入ヘッダのテンプレート・ヘッダ名・ホスト制約は 5.7 で静的検証する
 - Extension の要求は WIT import から判定し、App TOML には書かない（インスタンス側の `[ext.<id>]` で設定する）
@@ -200,6 +201,7 @@ node_types = ["linux"]
 
 バリデーション規則:
 
+- `schema_version`: 省略時は `1`。現在の対応値は `1` のみで、それ以外は拒否する
 - `instance.id`: `[a-z][a-z0-9-]{0,62}`（内部ドメイン `<instance>.systemw.internal` に使う）
 - `app`: App ID。`app_revision` 省略時は最新追従、指定時は固定
 - `consistency`: `strict` / `bounded-lease` / `optimistic`（省略時は `bounded-lease`）
@@ -222,6 +224,7 @@ node_types = ["linux"]
 
 - App の新リビジョンを `publish` すると、追従設定のインスタンスが更新対象になる。
 - 構成定義（要求）と承認状態（許可・ノードローカルまたは所有者署名）を分離し、**要求 Capability が増えていなければ再承認なしで自動更新**、新規権限が追加された場合のみ停止して所有者の承認を求める。
+- 承認対象の実効 Capability は、正規化済み `http_outgoing` パターン、Secret スロット、有効な Secret ヘッダ注入ルール、非ベースラインの WIT import、有効なトリガー端点、有効な `[ext.<id>]` 設定（正規化 TOML）を含む。差分はパターンの包含関係と Secret ヘッダの host 部分集合で判定し、追加・拡大のみ承認を要求する。承認レコードには実効 Capability 集合の SHA-256 フィンガープリント、承認者、時刻を残す。
 
 ### 3.6 CLI・開発フロー
 
@@ -229,7 +232,7 @@ node_types = ["linux"]
 |---|---|
 | `systemw dev [--instance <path>]` | ローカル単体ランタイムで即座に起動（インメモリ KV、ホットリロード、クラスタ不要）。テスト用の `instance.toml` を外から差し込んで動作確認する。 |
 | `systemw app build` | `systemw-app.toml` の `[build].command` を実行し、生成された `.wasm` の WIT メタデータ（import / export）と TOML 宣言の整合性を静的検証する。 |
-| `systemw app publish` | ビルド・検証後、`.wasm` と静的アセットをローカルノードの `iroh-blobs` へ登録し、`systemwd` 管理 API へ新リビジョンを送信する。 |
+| `systemw app publish` | CLI がビルド・検証後、`.wasm` と静的アセットをノードのコンテンツアドレス blob ストア（Phase 1 はローカル CAS、Phase 3 は `iroh-blobs`）へステージし、`systemwd` 管理 API の `PublishApp` へ manifest、リビジョン digest、成果物参照（digest / blob id / size）を送信する。daemon はビルドコマンドを実行しない。 |
 | `systemw instance apply <path>` | `instance.toml` を反映する。要求 Capability の差分を表示し、権限増加がある場合のみその場で所有者承認を取る。 |
 | `systemw instance <ps\|logs\|handoff\|stop\|kv>` | 稼働ノード確認、ログ追従、手動移管、停止、KV のダンプ・操作。 |
 | `systemw instance run <instance> --trigger <name>` | 名前付き oneshot トリガーを手動実行する。 |
@@ -401,6 +404,7 @@ WIT の正本は `wit/` に置く。`wit/world.wit` は App 用の world テン�
 - `wasi:logging/logging`（unversioned proposal）
 - `wasi:clocks/{types,monotonic-clock,system-clock}@0.3.x`（`timezone` は `clocks-timezone` 機能を有効にした場合のみ）
 - `wasi:random/random@0.3.x`（`insecure` / `insecure-seed` は不許可）
+- `wasi:cli/{environment,exit,types,stdin,stdout,stderr,terminal-input,terminal-output,terminal-stdin,terminal-stdout,terminal-stderr}@0.3.x`（Rust `std` 向け。ホストは空の環境変数・引数・cwd、端末なし、stdin は EOF、stdout/stderr はノードログへ上限付きで取り込む。`wasi:cli/run` は import・export とも不許可）
 - `wasi:http/types@0.3.x` と `wasi:http/client@0.3.x`（`http_outgoing` が空なら import 自体を拒否）
 - Extension WIT（有効な Extension かつ `[ext.<id>]` がある場合のみ）
 
@@ -410,7 +414,7 @@ WIT の正本は `wit/` に置く。`wit/world.wit` は App 用の world テン�
 - `systemw:trigger/{scheduled,oneshot,simple,alarm}@0.1.0`
 - Extension トリガー（有効な Extension の場合のみ）
 
-未知の import / export、`wasi:filesystem/*`、`wasi:sockets/*`、`wasi:cli/*`（`wasi:cli/run` を含む）、未許可バージョンは `app build` / `publish` で拒否する。Wasmtime 51 のホスト WIT は `wasi:*@0.3.0`、ゲストの `wasip3` 0.3.2 とは semver 互換（0.3.x）でリンクする。`wasi:keyvalue/store@0.2.0-draft` は `list-keys` 等の標準シグネチャを vendor し、`systemw` が KV サイズ上限をホスト側で強制する。
+未知の import / export、`wasi:filesystem/*`、`wasi:sockets/*`、`wasi:cli/run`、許可外の `wasi:cli/*` interface、未許可バージョンは `app build` / `publish` で拒否する。Wasmtime 51 のホスト WIT は `wasi:*@0.3.0`、ゲストの `wasip3` 0.3.2 とは semver 互換（0.3.x）でリンクし、`wasi:clocks` / `wasi:random` / `wasi:cli` / `wasi:http` は `0.3.x` の patch 差を許可する（pre-release / build suffix は不許可）。`wasi:keyvalue/store@0.2.0-draft` は `list-keys` 等の標準シグネチャを vendor し、`systemw` が KV サイズ上限をホスト側で強制する。
 
 world テンプレート（`wit/world.wit`）:
 
@@ -432,6 +436,19 @@ world app {
   import wasi:clocks/system-clock@0.3.0;
   import wasi:random/random@0.3.0;
 
+  // Rust std が使う WASI CLI（ホストは空環境・stdio sink を提供）
+  import wasi:cli/environment@0.3.0;
+  import wasi:cli/exit@0.3.0;
+  import wasi:cli/types@0.3.0;
+  import wasi:cli/stdin@0.3.0;
+  import wasi:cli/stdout@0.3.0;
+  import wasi:cli/stderr@0.3.0;
+  import wasi:cli/terminal-input@0.3.0;
+  import wasi:cli/terminal-output@0.3.0;
+  import wasi:cli/terminal-stdin@0.3.0;
+  import wasi:cli/terminal-stdout@0.3.0;
+  import wasi:cli/terminal-stderr@0.3.0;
+
   // http_outgoing を使う場合のみ残す
   import wasi:http/types@0.3.0;
   import wasi:http/client@0.3.0;
@@ -445,7 +462,7 @@ world app {
 }
 ```
 
-- ゲストの `std` が自動的に import する WASI 0.3 インターフェース（`wasi:cli` / `wasi:clocks` / `wasi:random` 等）は、リンク時にホストが標準実装を提供する。`wasi:cli/run` を App が export することは許可しない
+- ゲストの `std` が自動的に import する上記 `wasi:cli` / `wasi:clocks` / `wasi:random` 等は、リンク時にホストが標準実装を提供する。環境変数・引数・cwd は空、stdin は EOF、stdout/stderr はログへ取り込み、端末は提供しない。`wasi:cli/run` は import も export も許可しない
 - `systemw:trigger/simple` は他のトリガーや Extension トリガーと同時に export できない（§4.5）
 - `wasi:http/handler@0.3.x` は `[triggers.http]` がある場合のみ、Extension トリガーは Extension が有効な場合のみ有効
 
@@ -559,7 +576,7 @@ WASI Component Model に基づき **Deny by default** とする。
   - 除名済みノードからの Raft RPC はクラスタ層で拒否する。
   - Active 2 台の過半数は 2/2 なので、片方の突然死で `strict` は停止する（仕様どおり）。可用性を上げるには Active 3 台以上が必要。
 - KV 本体は Raft ログに載せない。`strict` のチェックポイント複製 ACK は別経路で集め、Raft で確定した所有権・epoch と整合させる。
-- **所有権リースと自己フェンシング**: 確定済み制御状態は `owner`・`epoch`・`lease_until` を持つ。オーナーは Raft にリース更新をコミットできている間だけ実行を続け、届かなくなったらローカル時計で `lease_until`（＋時計ズレ許容）を過ぎた時点でトリガー受付・外部 I/O・checkpoint を停止する（自己フェンシング）。他ノードは旧リース失効＋時計ズレ許容後に限り `epoch + 1` の引き継ぎを Raft にコミットできる。新オーナーは線形化読み出しで所有権・epoch・リースを確認してから実行を開始する。Graceful Handoff の Commit は旧オーナーが Frozen で実行を止めていることを前提に `epoch + 1` と新リースをコミットする。
+- **所有権リースと自己フェンシング**: 確定済み制御状態は `owner`・`epoch`・`lease_until` を持つ。`lease_until` は制御プレーンの権威時刻（Raft がコミットした時刻）を基準にした UTC マイクロ秒で、各ノードのローカル時計とは区別する。オーナーは Raft にリース更新をコミットできている間だけ実行を続け、届かなくなったら**自分のローカル時計が `lease_until` に達した時点**（`local_now < lease_until` の間のみ実行可）でトリガー受付・外部 I/O・checkpoint を停止する（自己フェンシング）。各ノードのローカル時計が制御プレーン時刻から最大 `S` ずれるとすると、旧オーナーは制御時刻で最大 `lease_until + S` まで実行し得る。他ノードは**自分のローカル時計が `lease_until + 2S` 以上**になるまで（制御時刻で最大 `lease_until + S` 早くても）`epoch + 1` の引き継ぎを Raft にコミットしてはならない。これにより旧オーナーの実行可能期間（制御時刻 `< lease_until + S`）と新オーナーの開始可能期間（`>= lease_until + S`）は重ならない。リース更新・移管 Commit・takeover の新しい `lease_until` はノードのローカル時刻ではなく制御プレーン時刻で計算する。新オーナーは線形化読み出しで所有権・epoch・リースを確認してから実行を開始する。Graceful Handoff の Commit は旧オーナーが Frozen で実行を止めていることを前提に `epoch + 1` と新リースをコミットする。
 
 ### 7.2 State Bundle
 
@@ -580,7 +597,7 @@ StateBundle {
 | ポリシー | リース獲得条件 | KV 複製条件 | 突然死・分断時の挙動 |
 |---|---|---|---|
 | **`strict`** | Raft で確定したアクティブ集合の過半数承認が必須 | 他アクティブノードへの同期複製後に確定 | 孤立ノードでは起動しない（停止許容） |
-| **`bounded-lease`** | 正常時はハンドオフ。通信断は TTL＋時計ズレ猶予後に引き継ぎ | 非同期複製 | 直前数秒の KV 欠損を許容（冪等キーで吸収） |
+| **`bounded-lease`** | 正常時はハンドオフ。通信断は新オーナーのローカル時計で `lease_until + 2×時計ズレ許容` 到達後に引き継ぎ | 非同期複製 | 直前数秒の KV 欠損を許容（冪等キーで吸収） |
 | **`optimistic`** | 孤立状態でもローカル最新 KV で即起動可 | 非同期複製 | オフライン単体ノードでも即座に応答 |
 
 ### 7.4 移管プロトコル（Graceful Handoff）
@@ -648,6 +665,7 @@ StateBundle {
 
 - **DB ロック中のネットワーク待機禁止**: `checkpoint()` 実行時は、まず書き込みバッファの差分スナップショットを切り出してローカル永続化（またはステージング）を完了させてから、Iroh による他ノード複製を行う。`strict` ポリシー時の複製 ACK 待ちでローカル DB を長時間ロックしない。
 - **`simple` サービスの `checkpoint()` 忘れ検知**: 常駐サービスで `wasi:keyvalue` への書き込みが発生したにもかかわらず、一定時間（例: 30 秒）または一定件数以上 `checkpoint()` が呼ばれない場合、ホスト側で警告ログを出力する。
+- **リース時刻と線形化読み出しの契約**: 制御プレーンが発行する `lease_until` / リース更新時刻は権威時刻のみを使い、ノードのローカル時刻を混ぜない。所有権・epoch・リースを変更するノード操作は、クラスタ層が取得した線形化読み出しの観測値（owner・epoch・lease_until）が確定状態と一致する場合にのみ受理する（`systemw-domain` の `observed` 引数）。古い観測値による再開・activate・takeover は拒否する。
 - **Wasmtime p3 の隔離**: p3 API は experimental のため、`systemw-runtime` の境界を薄く保ち、Wasmtime 更新を月次で行えるようにする。p3 の互換性・Sync/Async import の組み合わせは初期 spike で確認する。
 - **OpenRaft の隔離**: pre-1.0 のため、制御プレーン adapter の内側に閉じ込めてバージョンを exact pin する。除名ノードの復帰・分断・1台→2台→1台の構成変更をテストする。
 - **Secret Store**: ノードローカル暗号化。鍵の保護先（Linux / Android）とローテーション手順は実装時に定める。
@@ -692,7 +710,7 @@ StateBundle {
 
 - **Wasmtime p3 の本統合**: 基本 spike（0.3.2 ゲストと 0.3.0 ホストのリンク、独自 `wasi:keyvalue` / `wasi:config` / `wasi:logging`、async `checkpoint`、rollback、epoch interruption、HTTP フック、`wasm32-wasip3` ビルド）は通過済み。残りは `systemw-runtime` への統合、実 HTTP transport と URL allowlist/SSRF 検査、alarm 時刻駆動、`systemw-sdk` の async トリガー対応。
 - **Android 実機 spike**: Cranelift JIT と Pulley（`pulley64`）のどちらが安定して動くか。
-- **`wasi:keyvalue` / `wasi:config` / `wasi:logging` の WIT 確定**: 標準 proposal のどのバージョンを vendor するか、必要なインターフェース範囲。
+- **`wasi:keyvalue` / `wasi:config` / `wasi:logging` の WIT**: `wit/deps/` に `wasi:keyvalue/store@0.2.0-draft`、`wasi:config/store@0.2.0-rc.1`、`wasi:logging/logging`（unversioned）を vendor 済み。残りはホスト実装と、実コンポーネントの WIT メタデータ抽出器（`systemw-protocol::wit` の `WitContract` を生成）の接続。
 - **Raft / Iroh ワイヤプロトコル詳細**: OpenRaft のストレージ実装とログ／スナップショット設計、State Bundle 転送・HTTP プロキシのメッセージ型とフレーミング、`strict` 複製 ACK の集め方、故障時のレプリカ選択と `ext_state` 複製、除名ノード復帰テスト。
 - **Secret Store の暗号化・鍵保護詳細**: ノードローカル暗号化方式、鍵の保護先（Linux / Android）、登録・ローテーション手順。
 - **Harmion frontier / frontier-wait API の実装**: Harmion 側への追加（[docs/harmion-frontier-api.md](docs/harmion-frontier-api.md) が要件）。

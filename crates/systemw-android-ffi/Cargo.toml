@@ -1,0 +1,13 @@
+[package]
+name = "systemw-android-ffi"
+description = "Android FFI layer and thin Kotlin host bridge for systemw (Phase 4 scaffold)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
