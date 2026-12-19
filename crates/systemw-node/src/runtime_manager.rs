@@ -9,7 +9,7 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use systemw_domain::{InstanceId, TriggerName};
 
-use crate::node::{AlarmBackoffState, Node, NodeError};
+use crate::node::{AlarmBackoffState, Node, NodeError, stopped_setting_key};
 use crate::service::{instance_exports_trigger, node_type_allowed};
 
 /// Maximum consecutive alarm failures before the host stops retrying until
@@ -62,6 +62,7 @@ impl Node {
                     &task_resolved,
                     systemw_runtime::TriggerInvocation::Simple,
                     Some(task_drain),
+                    Arc::new(std::collections::BTreeSet::new()),
                 )
                 .await
             {
@@ -108,10 +109,15 @@ impl Node {
         {
             return Err(NodeError::NotFound(format!("instance `{instance_id}`")));
         }
+        self.with_store(|store| {
+            store.set_setting(&stopped_setting_key(instance_id), "1")?;
+            Ok::<_, systemw_store::StoreError>(())
+        })?;
         self.stopped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(instance_id.clone());
+        self.stop_extension_triggers(instance_id);
         let handle = self
             .residents
             .lock()
@@ -134,6 +140,7 @@ impl Node {
 
     /// Stops all resident tasks during daemon shutdown after requesting drain.
     pub async fn stop_all_residents(&self) {
+        self.stop_all_extension_triggers().await;
         let handles: Vec<_> = {
             let mut residents = self
                 .residents

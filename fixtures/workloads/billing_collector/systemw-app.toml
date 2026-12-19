@@ -1,0 +1,19 @@
+# Production-shaped Billing Collector manifest.
+# The Worker URL is instance configuration; both /emails and /ack share this
+# host and are covered by the allowlist.
+[app]
+id = "billing-collector"
+wasm = "billing_collector.wasm"
+
+[config]
+required = ["billing_worker_url"]
+
+[capabilities]
+http_outgoing = ["https://billing-worker.example.com/*"]
+secrets = ["BILLING_WORKER_TOKEN"]
+
+[[capabilities.secret_headers]]
+secret = "BILLING_WORKER_TOKEN"
+header = "Authorization"
+template = "Bearer {secret}"
+hosts = ["billing-worker.example.com"]

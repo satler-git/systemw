@@ -24,6 +24,8 @@
 use async_trait::async_trait;
 use systemw_domain::{ConsistencyPolicy, ExtId, InstanceId};
 
+use crate::content::{ContentProvider, SubscribeEvent};
+
 /// Raw, core-opaque TOML body of `[ext.<id>]` for one instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionConfig(String);
@@ -70,21 +72,59 @@ impl ExtensionContext {
     }
 }
 
+/// Machine-readable extension health reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthReason {
+    /// Stable code (for example `reauth_required`, `token_invalid`,
+    /// `grant_missing`, `harmion_unreachable`, `connection_mismatch`).
+    pub code: String,
+    /// Human-readable detail that never contains secrets or tokens.
+    pub message: String,
+}
+
+impl HealthReason {
+    /// Creates a health reason.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// Result of a placement/health probe for an Extension on a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthStatus {
     /// Extension is ready to serve instances.
     Ready,
     /// Extension is reachable but degraded; placement should avoid it if possible.
-    Degraded(String),
+    Degraded(HealthReason),
     /// Extension cannot serve instances on this node.
-    Unavailable(String),
+    Unavailable(HealthReason),
 }
 
 impl HealthStatus {
     /// True only for [`HealthStatus::Ready`].
     pub fn is_ready(&self) -> bool {
         matches!(self, Self::Ready)
+    }
+
+    /// Machine-readable reason when not ready.
+    pub fn reason(&self) -> Option<&HealthReason> {
+        match self {
+            Self::Ready => None,
+            Self::Degraded(reason) | Self::Unavailable(reason) => Some(reason),
+        }
+    }
+
+    /// Creates an unavailable status from a stable code and message.
+    pub fn unavailable(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Unavailable(HealthReason::new(code, message))
+    }
+
+    /// Creates a degraded status from a stable code and message.
+    pub fn degraded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Degraded(HealthReason::new(code, message))
     }
 }
 
@@ -104,16 +144,23 @@ impl ExtensionError {
 /// (hook 1).
 ///
 /// Extensions register through this abstraction and never reference Wasmtime
-/// `Linker` types. The typed registration methods are added by the runtime's
-/// WIT host-binding module in Step 2; the trait is intentionally opaque until
-/// `harmion:*` host interfaces are bound.
-pub trait CapabilityRegistry: Send {}
+/// `Linker` types.
+pub trait CapabilityRegistry: Send {
+    /// Registers the provider backing `harmion:content/content@0.1.0`.
+    fn register_content_provider(&mut self, _provider: std::sync::Arc<dyn ContentProvider>) {}
+}
 
 /// External trigger event delivered by an extension trigger source (hook 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TriggerEvent {
-    /// Trigger endpoint name passed to the component's Extension export.
-    pub trigger: String,
+pub enum TriggerEvent {
+    /// Named trigger endpoint passed to a future generic extension export.
+    Named {
+        /// Trigger endpoint name.
+        trigger: String,
+    },
+    /// Host-managed Harmion Subscribe event for
+    /// `harmion:subscribe/trigger@0.1.0`.
+    Subscribe(SubscribeEvent),
 }
 
 /// Extension-provided trigger source for one instance (hook 2).
@@ -125,6 +172,13 @@ pub trait TriggerSource: Send + Sync {
     /// Waits for the next external event. `None` closes the source (for
     /// example during drain or shutdown).
     async fn next_event(&mut self) -> Option<TriggerEvent>;
+
+    /// Called after the node finished handling the event returned by the
+    /// last [`Self::next_event`] call. Sources that advance a durable cursor
+    /// or queue must only commit it when `success` is true. Returning
+    /// `success = false` means the host failed or trapped while handling the
+    /// event, so the source should keep or retry it rather than lose it.
+    async fn acknowledge(&mut self, _success: bool) {}
 }
 
 /// Runtime-neutral extension hooks.
@@ -137,6 +191,35 @@ pub trait TriggerSource: Send + Sync {
 pub trait Extension: Send + Sync {
     /// Stable extension identifier (matches `[ext.<id>]` in `instance.toml`).
     fn id(&self) -> &ExtId;
+
+    /// WIT interfaces this extension can provide as host imports when the
+    /// extension is enabled for an instance.
+    fn wit_imports(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// WIT interfaces this extension can consume as guest exports when the
+    /// extension is enabled for an instance.
+    fn wit_exports(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Validates the opaque `[ext.<id>]` table for one instance. Called while
+    /// resolving an instance manifest, before capability calculation.
+    fn validate_config(&self, _ctx: &ExtensionContext) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+
+    /// Cross-checks the validated config against the component's WIT imports
+    /// and exports. Called by the node after WIT metadata extraction.
+    fn validate_instance_contract(
+        &self,
+        _ctx: &ExtensionContext,
+        _component_imports: &[String],
+        _component_exports: &[String],
+    ) -> Result<(), ExtensionError> {
+        Ok(())
+    }
 
     /// Hook 1: register WIT capability imports for an instance through the
     /// runtime-owned registry.
@@ -160,6 +243,10 @@ pub trait Extension: Send + Sync {
     fn health(&self) -> HealthStatus {
         HealthStatus::Ready
     }
+
+    /// Refreshes cached health (for example by probing the external system).
+    /// The daemon calls this periodically; the default keeps cached state.
+    async fn refresh_health(&self) {}
 
     /// Hook 5: node provisioning check performed during handoff `Prepare` and
     /// node join. Must not mutate remote state or expose Secret values.

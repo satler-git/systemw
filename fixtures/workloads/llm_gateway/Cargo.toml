@@ -1,0 +1,16 @@
+[package]
+name = "llm-gateway"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+reference-guest-common = { path = "../common" }
+serde_json = "1"
+systemw-sdk = { path = "../../../crates/systemw-sdk" }
+wit-bindgen = { version = "=0.64.1", features = ["async-spawn"] }

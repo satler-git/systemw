@@ -36,10 +36,14 @@ world app {
   import wasi:http/types@0.3.0;
   import wasi:http/client@0.3.0;
 
+  // Harmion 連携を使う場合のみ残す（[ext.harmion] が必要）。
+  // import harmion:content/content@0.1.0;
+
   // --- triggers ---
   export wasi:http/handler@0.3.0;
   export systemw:trigger/scheduled@0.1.0;
   export systemw:trigger/oneshot@0.1.0;
   export systemw:trigger/simple@0.1.0;
   export systemw:trigger/alarm@0.1.0;
+  // export harmion:subscribe/trigger@0.1.0;
 }

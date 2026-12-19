@@ -19,9 +19,10 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 systemw-client = { workspace = true }
 systemw-domain = { workspace = true }
+systemw-ext-harmion = { workspace = true }
 systemw-node = { workspace = true }
 systemw-protocol = { workspace = true }
 systemw-runtime = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

@@ -5,4 +5,3 @@ target/
 
 # Guest fixture build outputs (built by scripts/acceptance-phase1.sh or nix develop)
 fixtures/guests/*/target/
-fixtures/guests/*/Cargo.lock

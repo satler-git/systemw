@@ -1,0 +1,14 @@
+[instance]
+id = "mote-router"
+app = "mote-router"
+consistency = "bounded-lease"
+
+[config]
+llm_gateway_url = "http://llm-gateway.systemw.internal/v1/interpret"
+
+[ext.harmion]
+read_kinds = ["mote", "mote-summary", "attachment", "wiki"]
+write_kinds = ["mote-summary"]
+
+[ext.harmion.subscribe]
+condition_json = '{"type":"kind","name":"mote"}'

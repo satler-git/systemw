@@ -10,5 +10,15 @@
 //! - Provisioning Hook verifying node-local Harmion grants and OAuth
 //!   credentials (never synchronized between nodes, never returned to guests)
 
+pub mod condition;
+pub mod config;
+pub mod convert;
+pub mod credentials;
+pub mod extension;
+pub mod health;
+pub mod manager;
+pub mod provider;
+pub mod subscribe;
+
 /// Extension identifier used in `[ext.<id>]` and `ext_state`.
 pub const EXTENSION_ID: &str = "harmion";

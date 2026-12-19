@@ -1,0 +1,212 @@
+//! Optional `ext-harmion` Extension implementation and its node-local
+//! credential store adapter.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use harmion_client::protocol::frontier::{Frontier, MAX_TIMEOUT_MS};
+use systemw_domain::ExtId;
+use systemw_node::Node;
+use systemw_runtime::{
+    CapabilityRegistry, Extension, ExtensionContext, ExtensionError, HealthStatus, TriggerSource,
+};
+
+use crate::EXTENSION_ID;
+use crate::config::{CONTENT_INTERFACE, HarmionConfig, SUBSCRIBE_TRIGGER_INTERFACE};
+use crate::credentials::CredentialStore;
+use crate::manager::{HarmionManager, ManagerError};
+use crate::provider::HarmionContentProvider;
+use crate::subscribe::SubscribeTriggerSource;
+
+/// Frontier wait budget used on handoff resume.
+const FRONTIER_WAIT_TIMEOUT_MS: u64 = 5_000;
+
+struct NodeCredentialStore {
+    node: Arc<Node>,
+}
+
+impl CredentialStore for NodeCredentialStore {
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        self.node.secret_get(name).map_err(|err| err.to_string())
+    }
+
+    fn set(&self, name: &str, value: &[u8]) -> Result<(), String> {
+        self.node
+            .secret_set(name, value)
+            .map_err(|err| err.to_string())
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.node
+            .secret_remove(name)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Node-local Harmion integration extension.
+pub struct HarmionExtension {
+    id: ExtId,
+    manager: HarmionManager,
+}
+
+impl HarmionExtension {
+    /// Creates the extension bound to the node's encrypted Secret Store.
+    pub fn new(node: Arc<Node>) -> Self {
+        let store = Arc::new(NodeCredentialStore { node });
+        let manager = HarmionManager::new(store);
+        let id = ExtId::parse(EXTENSION_ID).expect("harmion is a valid extension id");
+        Self { id, manager }
+    }
+
+    /// Shared credential manager/health handle used by daemon admin commands.
+    pub fn manager(&self) -> HarmionManager {
+        self.manager.clone()
+    }
+
+    fn parse_config(&self, ctx: &ExtensionContext) -> Result<HarmionConfig, ExtensionError> {
+        HarmionConfig::from_extension_config(ctx.config.as_ref())
+    }
+}
+
+fn map_manager(err: ManagerError) -> ExtensionError {
+    ExtensionError::new(err.to_string())
+}
+
+#[async_trait]
+impl Extension for HarmionExtension {
+    fn id(&self) -> &ExtId {
+        &self.id
+    }
+
+    fn wit_imports(&self) -> Vec<String> {
+        vec![CONTENT_INTERFACE.to_owned()]
+    }
+
+    fn wit_exports(&self) -> Vec<String> {
+        vec![SUBSCRIBE_TRIGGER_INTERFACE.to_owned()]
+    }
+
+    fn validate_config(&self, ctx: &ExtensionContext) -> Result<(), ExtensionError> {
+        self.parse_config(ctx).map(|_| ())
+    }
+
+    fn validate_instance_contract(
+        &self,
+        ctx: &ExtensionContext,
+        _component_imports: &[String],
+        component_exports: &[String],
+    ) -> Result<(), ExtensionError> {
+        let config = self.parse_config(ctx)?;
+        let exports_subscribe = component_exports
+            .iter()
+            .any(|interface| interface == SUBSCRIBE_TRIGGER_INTERFACE);
+        match (&config.subscribe, exports_subscribe) {
+            (Some(_), false) => Err(ExtensionError::new(format!(
+                "`[ext.harmion.subscribe]` requires exporting `{SUBSCRIBE_TRIGGER_INTERFACE}`"
+            ))),
+            (None, true) => Err(ExtensionError::new(format!(
+                "exporting `{SUBSCRIBE_TRIGGER_INTERFACE}` requires `[ext.harmion.subscribe]`"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    fn register_capabilities(
+        &self,
+        ctx: &ExtensionContext,
+        registry: &mut dyn CapabilityRegistry,
+    ) -> Result<(), ExtensionError> {
+        let config = self.parse_config(ctx)?;
+        registry.register_content_provider(Arc::new(HarmionContentProvider::new(
+            self.manager.clone(),
+            config,
+        )));
+        Ok(())
+    }
+
+    fn trigger_sources(
+        &self,
+        ctx: &ExtensionContext,
+    ) -> Result<Vec<Box<dyn TriggerSource>>, ExtensionError> {
+        let config = self.parse_config(ctx)?;
+        let Some(subscribe) = &config.subscribe else {
+            return Ok(Vec::new());
+        };
+        let source = SubscribeTriggerSource::new(
+            self.manager.clone(),
+            &subscribe.condition_json,
+            config.clone(),
+        )?;
+        Ok(vec![Box::new(source)])
+    }
+
+    fn health(&self) -> HealthStatus {
+        self.manager.health().get()
+    }
+
+    async fn refresh_health(&self) {
+        self.manager.refresh_health().await;
+    }
+
+    async fn check_provisioned(&self, ctx: &ExtensionContext) -> Result<(), ExtensionError> {
+        self.parse_config(ctx)?;
+        self.manager.verify_provisioning().await;
+        let health = self.manager.health().get();
+        if let Some(reason) = health.reason() {
+            return Err(ExtensionError::new(format!(
+                "{}: {}",
+                reason.code, reason.message
+            )));
+        }
+        Ok(())
+    }
+
+    async fn on_freeze(&self, ctx: &ExtensionContext) -> Result<Option<Vec<u8>>, ExtensionError> {
+        self.parse_config(ctx)?;
+        let frontier = self
+            .manager
+            .run_read_only(|client| async move { client.frontier().await })
+            .await
+            .map_err(map_manager)?;
+        let hex = frontier.encode_hex();
+        let bytes = harmion_client::protocol::unhex::<72>(&hex)
+            .map_err(|_| ExtensionError::new("invalid Harmion frontier encoding"))?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    async fn on_before_resume(
+        &self,
+        ctx: &ExtensionContext,
+        state: Option<&[u8]>,
+    ) -> Result<(), ExtensionError> {
+        self.parse_config(ctx)?;
+        let state = state.ok_or_else(|| {
+            ExtensionError::new("missing Harmion frontier in `ext_state`; refusing resume")
+        })?;
+        if state.len() != 72 {
+            return Err(ExtensionError::new(
+                "invalid Harmion frontier length in `ext_state`; refusing resume",
+            ));
+        }
+        let hex = harmion_client::protocol::hex(state);
+        let frontier = Frontier::parse_hex(&hex)
+            .map_err(|_| ExtensionError::new("invalid Harmion frontier in `ext_state`"))?;
+        let wait = self
+            .manager
+            .run_read_only(move |client| async move {
+                client
+                    .frontier_wait(&frontier, Some(FRONTIER_WAIT_TIMEOUT_MS))
+                    .await
+            })
+            .await
+            .map_err(map_manager)?;
+        if wait.accepted && !wait.timed_out {
+            Ok(())
+        } else {
+            Err(ExtensionError::new(format!(
+                "Harmion frontier wait did not complete within {FRONTIER_WAIT_TIMEOUT_MS} ms (max {MAX_TIMEOUT_MS} ms)"
+            )))
+        }
+    }
+}

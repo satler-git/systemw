@@ -51,6 +51,13 @@ pub enum CapabilityEntry {
         /// Secret slot name.
         slot: String,
     },
+    /// Node-local Secret binding for an App Secret slot.
+    SecretBinding {
+        /// Secret slot name.
+        slot: String,
+        /// Node-local Secret reference bound to the slot.
+        reference: String,
+    },
     /// Host-injected Secret header rule.
     SecretHeader {
         /// Secret slot name.
@@ -109,6 +116,9 @@ pub struct EffectiveCapabilities {
     pub http_outgoing: BTreeSet<HttpUrlPattern>,
     /// Secret slots required by the App.
     pub secrets: BTreeSet<String>,
+    /// Node-local Secret references bound to each app Secret slot.
+    #[serde(default)]
+    pub secret_references: BTreeMap<String, String>,
     /// Secret header rules active under the effective HTTP allowlist.
     pub secret_headers: BTreeSet<SecretHeaderCapability>,
     /// Non-baseline WIT imports declared by the component (if metadata was
@@ -143,6 +153,7 @@ impl EffectiveCapabilities {
         }
 
         let secrets: BTreeSet<String> = app.capabilities.secrets.iter().cloned().collect();
+        let secret_references: BTreeMap<String, String> = instance.secrets.clone();
 
         let mut secret_headers = BTreeSet::new();
         for spec in &app.capabilities.secret_headers {
@@ -198,6 +209,7 @@ impl EffectiveCapabilities {
         Ok(Self {
             http_outgoing,
             secrets,
+            secret_references,
             secret_headers,
             wit_imports,
             triggers,
@@ -219,6 +231,13 @@ impl EffectiveCapabilities {
 
         let secrets: Vec<String> = self.secrets.iter().cloned().collect();
         hash_section(&mut hasher, b"secrets", &secrets);
+
+        let secret_references: Vec<String> = self
+            .secret_references
+            .iter()
+            .map(|(slot, reference)| format!("{slot}={reference}"))
+            .collect();
+        hash_section(&mut hasher, b"secret_references", &secret_references);
 
         hash_section(&mut hasher, b"secret_headers_count", &[]);
         hasher.update((self.secret_headers.len() as u64).to_be_bytes());
@@ -295,6 +314,22 @@ impl EffectiveCapabilities {
         }
         for slot in previous.secrets.difference(&self.secrets) {
             removed.insert(CapabilityEntry::Secret { slot: slot.clone() });
+        }
+        for (slot, reference) in &self.secret_references {
+            if previous.secret_references.get(slot) != Some(reference) {
+                added.insert(CapabilityEntry::SecretBinding {
+                    slot: slot.clone(),
+                    reference: reference.clone(),
+                });
+            }
+        }
+        for (slot, reference) in &previous.secret_references {
+            if self.secret_references.get(slot) != Some(reference) {
+                removed.insert(CapabilityEntry::SecretBinding {
+                    slot: slot.clone(),
+                    reference: reference.clone(),
+                });
+            }
         }
 
         for header in &self.secret_headers {
@@ -593,6 +628,27 @@ read_kinds = ["mote"]
             e,
             CapabilityEntry::WitImport { interface } if interface.contains("clocks")
         )));
+
+        // Changing the node-local Secret bound to an approved slot requires
+        // fresh approval: the approval UI and fingerprint include the binding.
+        let rebound = INSTANCE.replace(
+            "OPENAI_API_KEY = \"personal\"",
+            "OPENAI_API_KEY = \"other-node-secret\"",
+        );
+        let diff = effective(&rebound, None).diff_against(&base);
+        assert!(diff.requires_approval(), "{diff:?}");
+        assert!(diff.added.iter().any(|entry| matches!(
+            entry,
+            CapabilityEntry::SecretBinding { slot, reference }
+                if slot == "OPENAI_API_KEY" && reference == "other-node-secret"
+        )));
+
+        // Extension-reserved Secret names cannot be bound to an app slot.
+        let reserved = INSTANCE.replace(
+            "OPENAI_API_KEY = \"personal\"",
+            "OPENAI_API_KEY = \"ext.harmion.oauth.tokens\"",
+        );
+        assert!(parse_instance_manifest(&reserved).is_err());
     }
 
     #[test]

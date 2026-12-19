@@ -157,3 +157,32 @@ pub(crate) mod http {
         exports: { default: async | store },
     });
 }
+
+pub(crate) mod harmion_content {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        inline: r#"
+            package systemw:host@0.1.0;
+
+            world host-harmion-content {
+                import harmion:content/content@0.1.0;
+            }
+        "#,
+        world: "host-harmion-content",
+    });
+}
+
+pub(crate) mod harmion_subscribe {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        inline: r#"
+            package systemw:host@0.1.0;
+
+            world host-harmion-subscribe {
+                export harmion:subscribe/trigger@0.1.0;
+            }
+        "#,
+        world: "host-harmion-subscribe",
+        exports: { default: async | store },
+    });
+}

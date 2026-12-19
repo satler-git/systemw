@@ -26,6 +26,7 @@ use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpVi
 
 use crate::alarm::AlarmBuffer;
 use crate::bindings::base;
+use crate::content::ContentProvider;
 use crate::http_policy::OutgoingHttpPolicy;
 use crate::kv::{KvBuffer, KvLimits};
 use crate::run::{CheckpointSink, LogRecord};
@@ -155,6 +156,7 @@ pub(crate) struct HostState {
     pub(crate) checkpoints: u32,
     pub(crate) rollbacks: u32,
     pub(crate) drain: Arc<AtomicBool>,
+    pub(crate) content_provider: Option<Arc<dyn ContentProvider>>,
     sink: Arc<dyn CheckpointSink>,
     instance_id: InstanceId,
     epoch: Epoch,
@@ -174,6 +176,8 @@ impl HostState {
         sink: Arc<dyn CheckpointSink>,
         drain: Arc<AtomicBool>,
         http_policy: OutgoingHttpPolicy,
+        internal_http: Option<Arc<dyn crate::InternalHttpRouter>>,
+        content_provider: Option<Arc<dyn ContentProvider>>,
         limiter: StoreLimits,
     ) -> Result<Self, String> {
         let kv = KvBuffer::new(kv_committed, limits).map_err(|e| e.to_string())?;
@@ -198,7 +202,7 @@ impl HostState {
             wasi,
             table: ResourceTable::new(),
             http: WasiHttpCtx::new(),
-            hooks: OutgoingHooks::new(http_policy.clone(), Arc::clone(&http_events)),
+            hooks: OutgoingHooks::new(http_policy.clone(), Arc::clone(&http_events), internal_http),
             kv,
             alarm: AlarmBuffer::new(alarm),
             config,
@@ -206,6 +210,7 @@ impl HostState {
             checkpoints: 0,
             rollbacks: 0,
             drain,
+            content_provider,
             sink,
             instance_id,
             epoch,
@@ -294,14 +299,20 @@ impl WasiHttpView for HostState {
 pub(crate) struct OutgoingHooks {
     policy: OutgoingHttpPolicy,
     events: Arc<Mutex<Vec<crate::http_policy::HttpEvent>>>,
+    internal: Option<Arc<dyn crate::InternalHttpRouter>>,
 }
 
 impl OutgoingHooks {
     fn new(
         policy: OutgoingHttpPolicy,
         events: Arc<Mutex<Vec<crate::http_policy::HttpEvent>>>,
+        internal: Option<Arc<dyn crate::InternalHttpRouter>>,
     ) -> Self {
-        Self { policy, events }
+        Self {
+            policy,
+            events,
+            internal,
+        }
     }
 }
 
@@ -324,9 +335,10 @@ impl WasiHttpHooks for OutgoingHooks {
     > {
         let policy = self.policy.clone();
         let events = Arc::clone(&self.events);
-        Box::new(
-            async move { crate::http_policy::send_outgoing(request, fut, policy, events).await },
-        )
+        let internal = self.internal.clone();
+        Box::new(async move {
+            crate::http_policy::send_outgoing(request, fut, policy, events, internal).await
+        })
     }
 }
 

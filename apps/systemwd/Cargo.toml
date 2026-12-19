@@ -11,10 +11,16 @@ publish.workspace = true
 name = "systemwd"
 path = "src/main.rs"
 
+[features]
+default = ["ext-harmion"]
+ext-harmion = ["dep:systemw-ext-harmion"]
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+serde_json = { workspace = true }
 systemw-domain = { workspace = true }
+systemw-ext-harmion = { workspace = true, optional = true }
 systemw-node = { workspace = true }
 systemw-protocol = { workspace = true }
 systemw-runtime = { workspace = true }

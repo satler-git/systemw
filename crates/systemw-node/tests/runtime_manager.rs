@@ -163,6 +163,18 @@ async fn simple_resident_runs_persists_and_stops() {
     node.reconcile_instance(&id).await.unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     node.stop_instance(&id).await.unwrap();
+    // The stopped flag is persisted: a reopened node must not restart the
+    // resident task until the instance is re-applied.
+    let stopped_ticks = node.kv_get(&id, "ticks").unwrap();
+    drop(node);
+    let node = open_node(dir.path());
+    node.reconcile_instance(&id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        node.kv_get(&id, "ticks").unwrap(),
+        stopped_ticks,
+        "stopped resident must not restart after daemon reopen"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

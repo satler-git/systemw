@@ -50,6 +50,7 @@ systemw-runtime = { path = "crates/systemw-runtime" }
 systemw-cluster = { path = "crates/systemw-cluster" }
 systemw-node = { path = "crates/systemw-node" }
 systemw-client = { path = "crates/systemw-client" }
+systemw-ext-harmion = { path = "crates/systemw-ext-harmion" }
 
 # WASM runtime. Wasmtime and guests are pinned exactly; keep Wasmtime confined
 # to systemw-runtime so monthly p3 updates stay localized.
@@ -64,6 +65,7 @@ wit-bindgen = { version = "=0.64.1", features = ["async-spawn"] }
 # Shared infrastructure.
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 chrono-tz = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }

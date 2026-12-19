@@ -1,0 +1,261 @@
+// Harmion Content capability (systemw.md §8, docs/harmion-ext-contract.md §3).
+//
+// IDs are opaque 32-byte values represented as `list<u8>`. Timestamps are
+// signed Unix epoch microseconds. Edit tokens are variable-length opaque bytes;
+// callers must not assume a 32-byte token. Attribute values are carried as
+// canonical JSON text to preserve exact decimal numbers and arbitrary object
+// structure without a recursive WIT type.
+
+package harmion:content@0.1.0;
+
+interface content {
+  enum error {
+    unauthenticated,
+    reauth-required,
+    forbidden,
+    not-found,
+    invalid-request,
+    token-expired,
+    cursor-expired,
+    conflict,
+    response-too-large,
+    capacity,
+    unavailable,
+    timeout,
+    unsupported,
+  }
+
+  variant field {
+    body,
+    attribute(tuple<string, string>),
+    kind(string),
+  }
+
+  variant value {
+    body(string),
+    attribute(string),
+    absent,
+    kind(bool),
+  }
+
+  record attribute {
+    namespace: string,
+    key: string,
+    value-json: string,
+  }
+
+  record read-view {
+    id: list<u8>,
+    body: string,
+    attributes: list<attribute>,
+    kinds: list<string>,
+    edit-token: list<u8>,
+    created-at: s64,
+    updated-at: s64,
+    body-update-id: option<list<u8>>,
+    conflicts: list<field>,
+    deletion-conflict: bool,
+  }
+
+  record field-value {
+    field: field,
+    value: value,
+  }
+
+  record field-change {
+    field: field,
+    value: value,
+    replaces: list<list<u8>>,
+  }
+
+  record field-selection {
+    field: field,
+    version: list<u8>,
+    replaces: list<list<u8>>,
+  }
+
+  record field-version {
+    field: field,
+    version: list<u8>,
+  }
+
+  record edit-request {
+    token: list<u8>,
+    fields: list<field-value>,
+  }
+
+  record resolve-request {
+    token: list<u8>,
+    changes: list<field-change>,
+  }
+
+  record restore-request {
+    token: list<u8>,
+    fields: list<field-value>,
+  }
+
+  record select-request {
+    token: list<u8>,
+    selections: list<field-selection>,
+  }
+
+  record restore-from-request {
+    token: list<u8>,
+    body: string,
+    fields: list<field-version>,
+  }
+
+  variant save-command {
+    create(list<field-value>),
+    edit(edit-request),
+    resolve(resolve-request),
+    delete(list<u8>),
+    keep(list<u8>),
+    restore(restore-request),
+    select(select-request),
+    restore-from(restore-from-request),
+  }
+
+  record save-result {
+    update-id: list<u8>,
+    edit-token: list<u8>,
+    created-at: s64,
+    updated-at: s64,
+    conflicts: list<field>,
+    deletion-conflict: bool,
+    view: option<read-view>,
+    view-error: option<string>,
+    conflicts-omitted: bool,
+  }
+
+  record batch-operation {
+    content-id: list<u8>,
+    command: save-command,
+  }
+
+  record batch-item-result {
+    update-id: list<u8>,
+    edit-token: list<u8>,
+  }
+
+  record batch-result {
+    saved: bool,
+    results: list<batch-item-result>,
+  }
+
+  record query-page {
+    items: list<read-view>,
+    next: option<list<u8>>,
+  }
+
+  record conflict-candidate {
+    value: value,
+    versions: list<list<u8>>,
+  }
+
+  record field-candidates {
+    field: field,
+    candidates: list<conflict-candidate>,
+  }
+
+  record conflict-view {
+    view: read-view,
+    candidates: list<field-candidates>,
+    deleted: bool,
+  }
+
+  record search-item-field {
+    field: field,
+    matched: bool,
+    excerpt: option<string>,
+  }
+
+  record search-item {
+    id: list<u8>,
+    fields: list<search-item-field>,
+  }
+
+  enum search-source {
+    node,
+  }
+
+  enum search-coverage {
+    all,
+  }
+
+  enum search-semantic {
+    unavailable,
+    building,
+    ready,
+  }
+
+  record search-page {
+    items: list<search-item>,
+    next: option<list<u8>>,
+    source: search-source,
+    coverage: search-coverage,
+    semantic: search-semantic,
+  }
+
+  // Reads one Content. `edit-tokens = false` requests a display-only read
+  // whose `read-view.edit-token` is empty. `edit-tokens = true` requests V2
+  // edit tokens (with Harmion's 32-byte V1 fallback when the basis exceeds 125).
+  get: async func(id: list<u8>, edit-tokens: bool) -> result<read-view, error>;
+
+  // `condition-json` is the typed Query AST encoded as UTF-8 JSON. The schema
+  // is documented in docs/harmion-ext-contract.md §3.5 and implemented by
+  // `systemw-harmion-sdk`.
+  query: async func(
+    condition-json: string,
+    limit: u32,
+    edit-tokens: bool,
+  ) -> result<query-page, error>;
+  query-next: async func(
+    cursor: list<u8>,
+    limit: u32,
+    edit-tokens: bool,
+  ) -> result<query-page, error>;
+
+  search: async func(
+    text: string,
+    fields: option<list<field>>,
+    condition-json: string,
+    limit: u32,
+  ) -> result<search-page, error>;
+  search-next: async func(cursor: list<u8>, limit: u32) -> result<search-page, error>;
+
+  // `save` is idempotent per `request-id`; retry an uncertain request with the
+  // same identifier. `save-batch` accepts only create/edit/delete commands and
+  // commits all operations or none of them.
+  save: async func(
+    request-id: list<u8>,
+    content-id: list<u8>,
+    command: save-command,
+  ) -> result<save-result, error>;
+  save-batch: async func(
+    request-id: list<u8>,
+    operations: list<batch-operation>,
+  ) -> result<batch-result, error>;
+
+  get-conflicts: async func(
+    id: list<u8>,
+    edit-tokens: bool,
+  ) -> result<conflict-view, error>;
+
+  // Image originals. `original-prepare` uploads up to 10 MiB and returns an
+  // opaque descriptor; `original-commit` atomically publishes the prepared
+  // images and the page save; `original-open` returns the original bytes.
+  original-prepare: async func(
+    content-id: list<u8>,
+    file-name: string,
+    media-type: string,
+    bytes: list<u8>,
+  ) -> result<list<u8>, error>;
+  original-commit: async func(
+    request-id: list<u8>,
+    content-id: list<u8>,
+    descriptors: list<list<u8>>,
+    command: save-command,
+  ) -> result<save-result, error>;
+  original-open: async func(content-id: list<u8>) -> result<list<u8>, error>;
+}

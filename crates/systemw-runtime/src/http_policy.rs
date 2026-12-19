@@ -743,6 +743,7 @@ pub(crate) async fn send_outgoing(
     _fut: Box<dyn Future<Output = Result<(), HttpError>> + Send>,
     policy: OutgoingHttpPolicy,
     events: Arc<Mutex<Vec<HttpEvent>>>,
+    internal: Option<Arc<dyn crate::InternalHttpRouter>>,
 ) -> Result<
     (
         http::Response<WasiBody>,
@@ -795,17 +796,215 @@ pub(crate) async fn send_outgoing(
         return Err(HttpError::HttpRequestDenied);
     }
     if url.scheme == Scheme::Http {
+        const MAX_INTERNAL_BODY_BYTES: usize = 16 * 1024 * 1024;
+        let Some(router) = internal else {
+            record_event(
+                &events,
+                HttpEvent {
+                    url: canonical,
+                    allowed: false,
+                    injected_headers: vec![],
+                    status: None,
+                    reason: Some("internal mesh router is unavailable".to_owned()),
+                },
+            );
+            return Err(HttpError::DestinationNotFound);
+        };
+        let Some(instance_name) = url
+            .host
+            .strip_suffix(".systemw.internal")
+            .filter(|name| !name.is_empty())
+        else {
+            record_event(
+                &events,
+                HttpEvent {
+                    url: canonical,
+                    allowed: false,
+                    injected_headers: vec![],
+                    status: None,
+                    reason: Some("invalid internal mesh host".to_owned()),
+                },
+            );
+            return Err(HttpError::DestinationNotFound);
+        };
+        let Ok(instance_id) = systemw_domain::InstanceId::parse(instance_name) else {
+            record_event(
+                &events,
+                HttpEvent {
+                    url: canonical,
+                    allowed: false,
+                    injected_headers: vec![],
+                    status: None,
+                    reason: Some("invalid internal mesh instance".to_owned()),
+                },
+            );
+            return Err(HttpError::DestinationNotFound);
+        };
+        let path_with_query = match &url.query {
+            Some(query) => format!("{}?{query}", url.path),
+            None => url.path.clone(),
+        };
+        let (parts, body) = request.into_parts();
+        let headers = parts
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "keep-alive"
+                        | "proxy-connection"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                )
+            })
+            .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+            .collect();
+        let body = match collect_limited(body, MAX_INTERNAL_BODY_BYTES, || {
+            HttpError::HttpRequestBodySize(Some(MAX_INTERNAL_BODY_BYTES as u64))
+        })
+        .await
+        {
+            Ok(bytes) => bytes.to_vec(),
+            Err(err) => {
+                record_event(
+                    &events,
+                    HttpEvent {
+                        url: canonical,
+                        allowed: true,
+                        injected_headers: vec![],
+                        status: None,
+                        reason: Some("internal request body is too large".to_owned()),
+                    },
+                );
+                return Err(err);
+            }
+        };
+        if policy.lease_expired() {
+            record_event(
+                &events,
+                HttpEvent {
+                    url: canonical,
+                    allowed: true,
+                    injected_headers: vec![],
+                    status: None,
+                    reason: Some("ownership lease expired before send".to_owned()),
+                },
+            );
+            return Err(HttpError::HttpRequestDenied);
+        }
+        let response = match router
+            .route(crate::InternalHttpRequest {
+                instance_id,
+                method: parts.method.as_str().to_owned(),
+                path_with_query,
+                headers,
+                body,
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(reason) => {
+                record_event(
+                    &events,
+                    HttpEvent {
+                        url: canonical,
+                        allowed: true,
+                        injected_headers: vec![],
+                        status: None,
+                        reason: Some(reason),
+                    },
+                );
+                return Err(HttpError::DestinationNotFound);
+            }
+        };
+        if response.body.len() > MAX_INTERNAL_BODY_BYTES {
+            record_event(
+                &events,
+                HttpEvent {
+                    url: canonical,
+                    allowed: true,
+                    injected_headers: vec![],
+                    status: Some(response.status),
+                    reason: Some("internal response body exceeded the host limit".to_owned()),
+                },
+            );
+            return Err(HttpError::HttpResponseBodySize(Some(
+                MAX_INTERNAL_BODY_BYTES as u64,
+            )));
+        }
+        let status = match http::StatusCode::from_u16(response.status) {
+            Ok(status) => status,
+            Err(_) => {
+                record_event(
+                    &events,
+                    HttpEvent {
+                        url: canonical,
+                        allowed: true,
+                        injected_headers: vec![],
+                        status: None,
+                        reason: Some("internal response status is invalid".to_owned()),
+                    },
+                );
+                return Err(HttpError::HttpResponseIncomplete);
+            }
+        };
+        let mut response_headers = http::HeaderMap::new();
+        for (name, value) in response.headers {
+            let Ok(name) = http::HeaderName::from_bytes(name.as_bytes()) else {
+                record_event(
+                    &events,
+                    HttpEvent {
+                        url: canonical,
+                        allowed: true,
+                        injected_headers: vec![],
+                        status: Some(status.as_u16()),
+                        reason: Some("internal response header name is invalid".to_owned()),
+                    },
+                );
+                return Err(HttpError::HttpResponseIncomplete);
+            };
+            let Ok(value) = http::HeaderValue::from_bytes(&value) else {
+                record_event(
+                    &events,
+                    HttpEvent {
+                        url: canonical,
+                        allowed: true,
+                        injected_headers: vec![],
+                        status: Some(status.as_u16()),
+                        reason: Some("internal response header value is invalid".to_owned()),
+                    },
+                );
+                return Err(HttpError::HttpResponseIncomplete);
+            };
+            response_headers.append(name, value);
+        }
+        response_headers.remove(http::header::CONTENT_LENGTH);
+        response_headers.remove(http::header::TRANSFER_ENCODING);
+        let wasi_body = http_body_util::Full::new(Bytes::from(response.body))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let mut response_builder = http::Response::builder().status(status);
+        *response_builder.headers_mut().expect("valid builder") = response_headers;
+        let response = response_builder
+            .body(wasi_body)
+            .map_err(|_| HttpError::HttpResponseIncomplete)?;
         record_event(
             &events,
             HttpEvent {
                 url: canonical,
-                allowed: false,
+                allowed: true,
                 injected_headers: vec![],
-                status: None,
-                reason: Some("internal mesh routing is not available in Phase 1".to_owned()),
+                status: Some(status.as_u16()),
+                reason: None,
             },
         );
-        return Err(HttpError::DestinationNotFound);
+        let io: Box<dyn Future<Output = Result<(), HttpError>> + Send> = Box::new(async { Ok(()) });
+        return Ok((response, io));
     }
 
     // Resolve and validate every address before sending anything. DNS is
@@ -1316,6 +1515,7 @@ mod tests {
             Box::new(async { Ok(()) }),
             policy,
             Arc::clone(&events),
+            None,
         )
         .await
         .unwrap();

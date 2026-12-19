@@ -1,7 +1,7 @@
 # Harmion Extension (`ext-harmion`) 契約メモ
 
 更新日: 2026-12-20
-状態: Phase 2 着手前の契約確定版（実装の進捗に応じて更新）
+状態: Phase 2 実装・受入完了（詳細契約確定、実 Harmion で受入確認済み）
 対象: `systemw-ext-harmion` / `systemw-harmion-sdk` / `[ext.harmion]` / Phase 3 の health 駆動移管
 
 `systemw.md` §8 の実装契約と、設計判断の記録。Harmion 側 API の正本は Harmion リポジトリの
@@ -20,8 +20,8 @@
   - `harmion-client` は Harmion workspace 内の `publish = false` クレートで、workspace 内 path 依存を持つ。
     systemw から git 依存で解決できることを CI で確認し、固定 rev と `Cargo.lock` で再現性を保つ。
   - 破壊的変更は当面予定していないが、rev 更新時に `harmion-protocol` の型・API 差分を確認する。
-  - Harmion 側で `harmion-client` の frontier / frontier-wait ラッパー、構造化エラー、型付きビュー
-    アクセサを実装中。整備後に systemw 側の固定 rev を更新する。
+  - 現在の固定 rev は `536ae9df1341e88bf5ef9a6e273534f431f74052`。frontier / frontier-wait ラッパー、
+    構造化エラー、型付きビューアクセサを含む。上流 API 変更時に互換性を確認して更新する。
 - ゲスト SDK `systemw-harmion-sdk` は `harmion-client` に依存せず、systemw が定義する `harmion:*` WIT
   だけを扱う。
 
@@ -116,27 +116,119 @@
 - Harmion の上限（要求 1 MiB、応答 8 MiB、Content 1 MiB、原本 10 MiB 等）は
   事前検査と runtime 側上限に反映し、途中で切り捨てない。
 
----
+### 3.5 `harmion:content@0.1.0` WIT 詳細
 
-## 4. `harmion:subscribe`（TriggerSource）
+正本は `wit/deps/harmion-content.wit`。型の要点:
+
+- ID（Content ID、Update ID、編集トークン）は `list<u8>`。Content ID / Update ID は 32 バイト、
+  編集トークンは可変長（V2 は 32 バイト固定ではない）。空の編集トークンは表示専用の read view を表す。
+- 時刻は `s64`（Unix epoch マイクロ秒）。
+- 属性は `record attribute { namespace, key, value-json }` の列で返す。`value-json` は
+  Harmion の `AttributeValue` を JSON 化したもので、数値は正確な10進を保つ。WIT に再帰型を
+  持ち込まないための表現であり、SDK が `serde_json::Value` 相当へ変換する。
+- `read-view` は `id` / `body` / `attributes` / `kinds` / `edit-token` / `created-at` /
+  `updated-at` / `body-update-id` / `conflicts` / `deletion-conflict` を持つ。
+  `body-update-id` と保存結果の `update-id` は別物として明示する。
+- 保存コマンドは `save-command` variant（create / edit / resolve / delete / keep / restore /
+  select / restore-from）。`field-value`（edit/create 用）と `field-change`
+  （replaces 明示の resolve 用）を分ける。`save-batch` の操作は create / edit / delete のみで、
+  それ以外は `invalid-request`。一括結果は操作ごとの `update-id` と `edit-token` を返す。
+- 取得は `get` / `get-conflicts` / `query` / `query-next` / `search` / `search-next`。
+  `edit-tokens: bool` が `false` の読み取りは表示専用で、`edit-token` を空にする。
+  ホストは常に `x-harmion-edit-token-format: 2` を要求し、Harmion が basis > 125 で
+  32 バイト V1 にフォールバックしたトークンもそのまま返す。
+- 画像原本は `original-prepare`（最大 10 MiB を渡し、不透明な descriptor バイト列を得る）/
+  `original-commit`（descriptor 群 + ページの保存）/ `original-open`（原本バイト列）を提供する。
+- エラーは安定した `enum error`: `unauthenticated` / `reauth-required` / `forbidden` /
+  `not-found` / `invalid-request` / `token-expired` / `cursor-expired` / `conflict` /
+  `response-too-large` / `capacity` / `unavailable` / `timeout` / `unsupported`。
+  本文・編集トークン・Secret はエラーに含めない。ホストは詳細をノードログに残してよいが、
+  その場合も該当値を含めない。
+
+### 3.6 Query / Subscribe 条件 JSON（`condition-json`）
+
+WIT の `query` / `search` と `[ext.harmion.subscribe].condition_json` は、Harmion の
+`Condition` を次の UTF-8 JSON で表す。SDK の Query AST はこの形を生成・検証する。
+
+```json
+{"type":"and","items":[...]}
+{"type":"or","items":[...]}
+{"type":"not","item":{...}}
+{"type":"kind","name":"mote"}
+{"type":"last-edited-at","operator":"lt","utc-micros":1766155539000000}
+{"type":"attribute","namespace":"capture","key":"status","predicate":{...}}
+{"type":"conflicted"}
+```
+
+- `last-edited-at.operator` は `lt` / `lte` / `gt` / `gte`。
+- `attribute.predicate` は次のいずれか:
+  - `{"type":"exists"}`
+  - `{"type":"eq","value":<AttributeValue JSON>}`
+  - `{"type":"compare","operator":"lt|lte|gt|gte","value":{"kind":"number","decimal":"9007199254740993"}}`
+    または `{"kind":"string","value":"alpha"}`
+  - `{"type":"contains","value":<AttributeValue JSON>}`
+  - `{"type":"contains-any","values":[<AttributeValue>...]}` /
+    `{"type":"contains-all","values":[<AttributeValue>...]}`
+- 深さは最大 16、条件ノード総数は最大 128（Harmion の上限と同じ）。未知フィールド・未知の
+  `type`・上限超過・数値の不正は `invalid-request`。
+
+## 4. `harmion:subscribe@0.1.0`（TriggerSource）
 
 - 当面は **`instance.toml` の `[ext.harmion]` に静的に購読条件を書く**形で始める。
-  - 条件の具体的な TOML スキーマと、変更時にゲストを呼ぶ専用 trigger export の名前・バージョンは
-    WIT 詳細設計で提示する。
-  - ゲストが能動的に購読を開始・終了する WIT API は当面設けない（ホスト管理の TriggerSource のみ）。
-    ユースケース上必要になれば追加する。
-- ホストの TriggerSource が Harmion の `subscribe` / `resume` / `unsubscribe` を回す。
-  - 初期スナップショットは状態同期用。**副作用のある通常トリガーを初期スナップショット全件で発火させない**。
-    ゲストへ渡す場合は `snapshot` フラグ付きの同期イベントにする。
-  - 通常のトリガー発火は `changes` のみ。
-- 購読状態は**メモリのみ**（プロセス内）。`SubscriptionCache` は使わない。
-  - 再起動・ノード移管後は新規に `subscribe` して初期スナップショットからやり直す。
-  - ゲストは `body_update_id` などの版 ID を KV に記録して冪等化する。
-  - 初期スナップショットの再送で二重処理しないよう、`systemw-harmion-sdk` の冪等化ヘルパを提供する。
-- Harmion の `reset_required` / grant 変更 / 資格情報失効 / `idle` をホストで処理し、
-  再購読・unhealthy・再認可要求を適切に切り替える。
-- Harmion の購読上限（同時 16、購読あたり可視 Content 10 万、変更履歴 4096、無通信 5 分）を
-  超える場合の方針は実装時に明示エラー・再購読で扱う。
+  ゲストが能動的に購読を開始・終了する WIT API は当面設けない（ホスト管理の TriggerSource のみ）。
+  ユースケース上必要になれば追加する。
+- 正本は `wit/deps/harmion-subscribe.wit`。ゲストは `harmion:subscribe/trigger@0.1.0` の
+  `handle: async func(event: event)` を export する。
+- `event` は `snapshot: bool` / `snapshot-end: bool` / `reset: bool` /
+  `sequence: u64` / `cursor: list<u8>` / `upserts: list<read-view>` /
+  `removes: list<list<u8>>`。
+  - 初期スナップショットは最大32件ごとの chunk を `snapshot = true`, `sequence = 0`,
+    `removes = []` として渡す。通常の変更通知は `snapshot = false` で、`changes` の
+    upsert/remove と `sequence` をそのまま渡す。
+  - 初期スナップショットで通常の変更トリガーを発火させない。ゲストは snapshot イベントを
+    状態同期にだけ使う。
+  - スナップショットの最後に upsert が空でも `snapshot = true, snapshot-end = true` の
+    完了イベントを1回渡す。カーソル喪失や5分無通信・保持上限超過時は
+    `reset = true` のイベントを渡してから新規 `subscribe` を開始する。
+  - ホストはゲストの `handle` 成功時だけカーソルと配信済み ID 集合を確定する。
+    失敗・trap 時は同じイベントを再取得するよう `resume` を再試行し、
+    トークン/バックオフで失敗を繰り返す場合は新規スナップショットへ戻す。
+- 購読条件はインスタンスごとに1つで、`[ext.harmion.subscribe].condition_json` に書く。
+  購読状態（購読 ID・カーソル・キャッシュ）はホストのメモリだけに置き、永続化・移管しない。
+  `reset_required` / 資格情報失効 / grant 変更 / 5分無通信・保持上限超過では購読を破棄して
+  `reset = true` を通知し、新規 `subscribe` からやり直す。ゲストは `body_update_id` 等を
+  KV に記録して冪等化する。
+  Harmion の `idle` はホストで処理し、必要なら `resume` を続ける。
+- ゲストが能動的に購読を開始・終了する WIT API は設けない。`simple` は他のトリガーと併用できない
+  ため、`harmion:subscribe/trigger` export も `simple` との併用を拒否する。
+
+### 4.1 `[ext.harmion]` TOML スキーマ
+
+インスタンスの `[ext.harmion]` テーブル。未知キーは拒否する。
+
+```toml
+[ext.harmion]
+# 省略時は全 kind / 全属性名前空間。指定時はリストに含まれるものだけを許可する。
+read_kinds = ["mote"]
+write_kinds = ["srs"]
+read_namespaces = ["mote"]
+write_namespaces = ["srs"]
+
+[ext.harmion.subscribe]
+condition_json = '{"type":"kind","name":"mote"}'
+```
+
+- `read_kinds` / `write_kinds` / `read_namespaces` / `write_namespaces` は任意の文字列配列。
+  空配列はその方向の権限を一切許可しない。`read_namespaces` は read view から対象外の属性を
+  除外し、`write_namespaces` は対象外の属性への書き込みを拒否する。kind フィルタは Content の
+  kind 集合が許可リストの部分集合であることを要求する。
+- `subscribe` は任意。指定する場合は `condition_json` 必須で、コンポーネントは
+  `harmion:subscribe/trigger@0.1.0` を export しなければならない。逆に export だけがあって
+  `[ext.harmion.subscribe]` がないインスタンスは適用できない。
+- `harmion:content/content@0.1.0` を import するコンポーネントは `[ext.harmion]` が必須で、
+  ノードに `ext-harmion` が登録・healthy である必要がある。新規配置（`instance apply`）は
+  unhealthy 時は拒否するが、稼働中インスタンスのトリガーは止めず、Harmion 呼び出しを
+  typed error で失敗させる。
 
 ---
 
@@ -241,8 +333,57 @@ Harmion 側の `POST /app/v1/frontier` / `frontier-wait` は Harmion `ad37357` �
    health 状態をノード間でどう共有するか。移管先がないときのインスタンス状態。
 3. **Interpreter 将来契約**: `harmion:interpreter` WIT、`call` / `provide` grant、Provider 名とルーティング、
    Provider WS の再接続・タイムアウト・キャンセル。追加時の grant 再認可を許容する。
-4. **Harmion 側の進行待ち**: `harmion-client` の frontier ラッパー、構造化エラー
-   （`token_expired` / `frontier_epoch_mismatch` / `frontier_capacity` など）、型付き `ReadView` / `SaveResult`、
-   2 ノード同期・OAuth 短縮テスト環境。整備後に git 固定 rev を更新する。
+4. **Harmion 側の進行待ち**: 2 ノード同期・OAuth 短縮テスト環境。固定 rev は frontier ラッパー・
+   構造化エラー・型付き `ReadView` / `SaveResult` を含む版に更新済み。
 5. **任意改善**: OAuth family の残り期限を Harmion の connect-complete / refresh 応答へ追加するか
    （なくても systemw 側で初回認可時刻を記録できる）。
+
+---
+
+## 9. 実装・受入状況（2026-12-20）
+
+### 9.1 実装
+
+- `systemw-runtime`: `harmion:content` DTO と `ContentProvider`、`ContentError`、`Extension` の
+  WIT 検証・能力登録・健康理由・TriggerSource、`harmion_host` の WIT 変換、Subscribe トリガー実行、
+  単一ノード内部 HTTP ルーター（`InternalHttpRouter`、宛先 `<instance>.systemw.internal`、
+  呼び出しチェーンによるループ検出とホップ上限）。
+- `systemw-node`: Extension 登録、`[ext.*]` 解決と WIT ポリシー合成、`ContentProvider` の
+  トリガーへの受け渡し、配置時の health 拒否、Subscribe TriggerSource の調停・停止、
+  実行ごとの capability 登録（`register_capabilities`）、内部 HTTP のローカルインスタンスへのルーティング。
+- `systemw-ext-harmion`: App API クライアント、Secret Store 資格情報、PKCE/OAuth connect フロー、
+  access token の single-flight refresh、health 理由、`harmion:content` の主要操作と kind/namespace フィルタ、
+  `harmion:subscribe` の Raw プロトコル購読（メモリ状態、snapshot/changes、ack 連動 cursor、backoff、reset、
+  timeout 再購読）。
+- `systemw-protocol` / `systemwd` / `systemw`: `harmion` 管理 API（status / connect-start / poll / complete）、
+  Extension health の NodeStatus 表示、CLI `harmion status` / `harmion connect`（loopback callback と
+  所有者承認待ち）、`ext-harmion` 機能（既定有効）、再認可開始の明示操作。
+- `systemw-harmion-sdk`: 条件 JSON AST、編集トークンセッション、`VersionLedger` 冪等化、
+  wasm32 向け generated bindings と Query/Get/Save/Save-Batch/Search/Conflicts/原本ラッパー、
+  `is_not_found()`。
+- リファレンスワークロード: `fixtures/workloads/billing_collector`（`strict`、Worker pull →
+  Harmion email/payment 保存 → checkpoint → ACK、再配信冪等）、`fixtures/workloads/mote_router` +
+  `llm_gateway`（`bounded-lease`、Subscribe → 画像原本取得 → 内部 HTTP → `mote-summary` 書き戻し）。
+
+### 9.2 検証
+
+- `cargo test --workspace`。加えて実 Wasm ゲストを使う
+  `crates/systemw-runtime/tests/harmion_capability.rs`（WIT ABI、主要 Content API、Subscribe 配信と重複排除）、
+  `crates/systemw-node/tests/harmion_extension.rs`（health 理由による配置拒否、provider 配線、
+  TriggerSource 調停）、`crates/systemw-node/tests/internal_http.rs`（内部メッシュと監査イベント）。
+- `scripts/acceptance-phase2.sh`: 実 `harmiond`（0.3 系）を起動し、所有者 CLI 承認による
+  connect 完了、health `ok`、fixture ゲストの V2 編集トークン保存・取得・Query/Search/Conflicts/
+  Save-Batch/原本、Subscribe 変更配信、daemon 再起動後の初期 snapshot 重複排除、
+  Harmion 停止時の typed error と稼働中インスタンス継続を確認。
+- `scripts/acceptance-phase2-workloads.sh`: Billing Collector の初回保存・ACK と Worker リセット後の
+  再配信で重複なし、Mote の画像原本付き購読・内部 `llm-gateway` 呼び出し・`mote-summary` 書き戻し・
+  同一 source の新 version 更新（本文変更・画像解除・既存 summary の in-place 編集）・
+  再起動後 snapshot 重複排除を確認。
+- 制限: 実 Cloudflare Worker は外部依存のため、同一 HTTP 契約のローカル mock Worker で受入を実施。
+  LLM ゲートウェイは外部 API 資格情報なしで受入できる決定的ルール実装。access token の実時間満了に
+  よる自動 refresh の実サーバー長時間待機・実 OAuth エンドポイントの障害応答テストは未実施。
+  refresh 経路はコード上で single-flight・401 再試行・一時エラー分類を実装し、エラー分類と
+  health 遷移・connect の状態保護を unit テストで確認している（実 refresh 通信は未実行）。
+  `harmion_capability` の実 Wasm テストは fixture wasm 未ビルド時に skip するため、
+  検証を強制する環境では事前に fixtures をビルドすること。acceptance scripts は
+  `REQUIRE_HARMION=1` で Harmion バイナリ欠如時に fail する。

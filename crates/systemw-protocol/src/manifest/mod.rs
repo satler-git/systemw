@@ -156,5 +156,11 @@ pub(crate) fn validate_secret_reference(
             "secret reference may only contain ASCII letters, digits, '_', '-', and '.'",
         ));
     }
+    if value.starts_with("ext.") {
+        return Err(ValidationError::new(
+            field,
+            "secret reference uses the reserved extension namespace `ext.*`",
+        ));
+    }
     Ok(())
 }

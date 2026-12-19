@@ -278,6 +278,23 @@ pub enum AdminRequest {
         /// Secret name.
         name: String,
     },
+    /// Query node-local Harmion extension health and pending connection.
+    HarmionStatus,
+    /// Import a local Harmion connection and begin owner-approval connect flow.
+    HarmionConnectStart {
+        /// Harmion `connection.json` contents.
+        connection_json: String,
+        /// Optional OAuth root certificate in PEM form.
+        oauth_root_pem: Option<String>,
+        /// Loopback HTTP redirect URI for the connection offer.
+        redirect_uri: String,
+        /// Start a new request even when an unexpired pending request exists.
+        force_new: bool,
+    },
+    /// Poll the pending Harmion connection request.
+    HarmionConnectPoll,
+    /// Complete an approved Harmion connection and store tokens encrypted.
+    HarmionConnectComplete,
 }
 
 /// Summary of an instance for `ps` style listings.
@@ -333,6 +350,91 @@ pub struct NodeStatus {
     pub protocol_version: u32,
     /// Enabled Extension identifiers.
     pub extensions: Vec<String>,
+    /// Health of registered extensions.
+    #[serde(default)]
+    pub extension_health: Vec<ExtensionHealthStatus>,
+}
+
+/// Machine-readable health of one registered extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionHealthStatus {
+    /// Extension identifier.
+    pub extension: String,
+    /// `ready`, `degraded`, or `unavailable`.
+    pub status: String,
+    /// Stable health code (`ok`, `reauth_required`, ...).
+    pub code: String,
+    /// Human-readable detail (never contains secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Safe summary of a pending Harmion connect request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HarmionPendingSummary {
+    /// Harmion connection ID.
+    pub connection_id: String,
+    /// Loopback redirect URI used by the offer.
+    pub redirect_uri: String,
+    /// Connection expiry in Unix microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_micros: Option<i64>,
+    /// Optional verification URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+}
+
+/// Harmion extension status reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarmionStatus {
+    /// Whether `ext-harmion` is registered on this daemon.
+    pub registered: bool,
+    /// Health code (`ok`, `reauth_required`, ...).
+    pub health_code: String,
+    /// Health message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_message: Option<String>,
+    /// Pending connection, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<HarmionPendingSummary>,
+}
+
+/// Result of starting a Harmion connection request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarmionConnectStarted {
+    /// Harmion connection ID.
+    pub connection_id: String,
+    /// Loopback redirect URI.
+    pub redirect_uri: String,
+    /// Expiry in Unix microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_micros: Option<i64>,
+    /// Optional verification URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+}
+
+/// Result of polling a Harmion connection request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarmionConnectPoll {
+    /// `pending`, `approved`, `denied`, `completed`, or `expired`.
+    pub status: String,
+    /// Expiry in Unix microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_micros: Option<i64>,
+}
+
+/// Result of completing a Harmion connection request (no token values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarmionConnectComplete {
+    /// Completed connection ID.
+    pub connection_id: String,
+    /// OAuth client ID (not a secret).
+    pub client_id: String,
+    /// Granted scope string.
+    pub scope: String,
+    /// Health code after completion.
+    pub health_code: String,
 }
 
 /// Management API response.
@@ -382,6 +484,26 @@ pub enum AdminResponse {
     SecretNames {
         /// Secret names only; never values.
         names: Vec<String>,
+    },
+    /// Reply to `HarmionStatus`.
+    HarmionStatus {
+        /// Harmion extension status.
+        status: HarmionStatus,
+    },
+    /// Reply to `HarmionConnectStart`.
+    HarmionConnectStarted {
+        /// Started connection summary.
+        started: HarmionConnectStarted,
+    },
+    /// Reply to `HarmionConnectPoll`.
+    HarmionConnectPolled {
+        /// Polled connection status.
+        poll: HarmionConnectPoll,
+    },
+    /// Reply to `HarmionConnectComplete`.
+    HarmionConnected {
+        /// Completion summary.
+        complete: HarmionConnectComplete,
     },
     /// Successful mutating request.
     Ack {
@@ -607,6 +729,7 @@ mod tests {
                 node_id: NodeId::new("node-a").unwrap(),
                 protocol_version: ADMIN_PROTOCOL_VERSION,
                 extensions: vec![],
+                extension_health: vec![],
             },
         };
         let frame = encode_response_frame(&status).unwrap();

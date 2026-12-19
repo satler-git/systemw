@@ -43,6 +43,46 @@ use tracing_subscriber::EnvFilter;
 
 mod surface;
 
+#[derive(Clone, Default)]
+struct ExtensionHandles {
+    #[cfg(feature = "ext-harmion")]
+    harmion: Option<systemw_ext_harmion::manager::HarmionManager>,
+}
+
+#[cfg(feature = "ext-harmion")]
+fn register_extensions(node: &Arc<Node>) -> ExtensionHandles {
+    use systemw_ext_harmion::extension::HarmionExtension;
+    let extension = HarmionExtension::new(Arc::clone(node));
+    let manager = extension.manager();
+    node.register_extension(Arc::new(extension));
+    ExtensionHandles {
+        harmion: Some(manager),
+    }
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+fn register_extensions(_node: &Arc<Node>) -> ExtensionHandles {
+    ExtensionHandles::default()
+}
+
+#[cfg(feature = "ext-harmion")]
+fn spawn_health_refresh(handles: &ExtensionHandles) -> Option<tokio::task::JoinHandle<()>> {
+    let manager = handles.harmion.clone()?;
+    Some(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            manager.refresh_health().await;
+        }
+    }))
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+fn spawn_health_refresh(_handles: &ExtensionHandles) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "systemwd", version, about = "systemw node daemon (scaffold)")]
 struct Args {
@@ -249,6 +289,9 @@ async fn main() -> Result<()> {
     let config = NodeConfig::new(node_id, &data_dir)
         .with_drain_timeout(Duration::from_secs(args.drain_timeout_secs));
     let node = Arc::new(Node::open(config).context("failed to open systemw node")?);
+    node.bind_self();
+    let handles = register_extensions(&node);
+    let health_task = spawn_health_refresh(&handles);
     let listener = bind_control_socket(&socket_path)?;
     let daemon_uid = current_euid()?;
 
@@ -281,6 +324,7 @@ async fn main() -> Result<()> {
         }
     });
     node.reconcile_all_residents().await;
+    node.reconcile_all_extension_triggers().await;
 
     tracing::info!(
         node_id = %node.node_id(),
@@ -292,9 +336,12 @@ async fn main() -> Result<()> {
         "systemwd started"
     );
 
-    run_loop(listener, Arc::clone(&node), daemon_uid).await?;
+    run_loop(listener, Arc::clone(&node), daemon_uid, handles).await?;
     surface_task.abort();
     tick_task.abort();
+    if let Some(task) = health_task {
+        task.abort();
+    }
     node.stop_all_residents().await;
 
     if let Err(err) = std::fs::remove_file(&socket_path) {
@@ -303,7 +350,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(listener: UnixListener, node: Arc<Node>, daemon_uid: u32) -> Result<()> {
+async fn run_loop(
+    listener: UnixListener,
+    node: Arc<Node>,
+    daemon_uid: u32,
+    handles: ExtensionHandles,
+) -> Result<()> {
     let mut sigterm =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
     loop {
@@ -332,8 +384,11 @@ async fn run_loop(listener: UnixListener, node: Arc<Node>, daemon_uid: u32) -> R
                             }
                         }
                         let node = Arc::clone(&node);
+                        let handles = handles.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = serve_connection(stream, node).await {
+                            if let Err(err) =
+                                serve_connection_with_handles(stream, node, handles).await
+                            {
                                 tracing::debug!(error = %err, "admin connection ended");
                             }
                         });
@@ -347,7 +402,16 @@ async fn run_loop(listener: UnixListener, node: Arc<Node>, daemon_uid: u32) -> R
     }
 }
 
+#[cfg(test)]
 async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
+    serve_connection_with_handles(stream, node, ExtensionHandles::default()).await
+}
+
+async fn serve_connection_with_handles(
+    stream: UnixStream,
+    node: Arc<Node>,
+    handles: ExtensionHandles,
+) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = Vec::new();
@@ -415,7 +479,7 @@ async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
                     if let Err(err) = reader.read_exact(&mut payload).await {
                         return Err(err).context("failed to read secret payload");
                     }
-                    let response = handle_request(request, &node, Some(payload)).await;
+                    let response = handle_request(request, &node, Some(payload), &handles).await;
                     // handle_request zeroes secret payloads; keep a defensive
                     // zeroing of the local buffer's allocation impossible here
                     // because it was moved, so the handler owns zeroization.
@@ -435,10 +499,10 @@ async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
                     if let Err(err) = reader.read_exact(&mut payload).await {
                         return Err(err).context("failed to read artifact payload");
                     }
-                    handle_request(request, &node, Some(payload)).await
+                    handle_request(request, &node, Some(payload), &handles).await
                 }
             }
-            _ => handle_request(request, &node, None).await,
+            _ => handle_request(request, &node, None, &handles).await,
         };
 
         write_half
@@ -457,19 +521,32 @@ async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
 }
 
 fn node_error(err: NodeError) -> AdminError {
-    let code = match &err {
-        NodeError::ApprovalRequired => "approval_required",
-        NodeError::FingerprintMismatch => "fingerprint_mismatch",
-        NodeError::InvalidApproval(_) => "invalid_approval",
-        NodeError::NotFound(_) => "not_found",
-        NodeError::Conflict(_) => "conflict",
-        NodeError::Manifest(_) => "invalid_manifest",
-        NodeError::Artifact(_) => "artifact_error",
-        NodeError::TriggerFailed(_) => "trigger_failed",
-        NodeError::Io(_) | NodeError::Store(_) | NodeError::Runtime(_) => "internal",
-        NodeError::NodeIdMismatch { .. } | NodeError::NodeTypeMismatch { .. } => "internal",
-        NodeError::Control(_) => "control_unavailable",
-        NodeError::Serialization(_) => "internal",
+    let code: String = match &err {
+        NodeError::ApprovalRequired => "approval_required".to_owned(),
+        NodeError::FingerprintMismatch => "fingerprint_mismatch".to_owned(),
+        NodeError::InvalidApproval(_) => "invalid_approval".to_owned(),
+        NodeError::NotFound(_) => "not_found".to_owned(),
+        NodeError::Conflict(_) => "conflict".to_owned(),
+        NodeError::Manifest(_) => "invalid_manifest".to_owned(),
+        NodeError::Artifact(_) => "artifact_error".to_owned(),
+        NodeError::TriggerFailed(_) => "trigger_failed".to_owned(),
+        NodeError::Io(_) | NodeError::Store(_) | NodeError::Runtime(_) => "internal".to_owned(),
+        NodeError::NodeIdMismatch { .. } | NodeError::NodeTypeMismatch { .. } => {
+            "internal".to_owned()
+        }
+        NodeError::Control(_) => "control_unavailable".to_owned(),
+        NodeError::Serialization(_) => "internal".to_owned(),
+        NodeError::ExtensionUnavailable { reason, .. } => reason
+            .split_once(':')
+            .map(|(code, _)| code.trim())
+            .filter(|code| {
+                !code.is_empty()
+                    && code
+                        .chars()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+            })
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "extension_unavailable".to_owned()),
     };
     AdminError::new(code, err.to_string())
 }
@@ -484,6 +561,7 @@ async fn handle_request(
     request: AdminRequest,
     node: &Arc<Node>,
     mut raw_payload: Option<Vec<u8>>,
+    handles: &ExtensionHandles,
 ) -> AdminResponse {
     match request {
         AdminRequest::Ping => AdminResponse::Pong {
@@ -502,12 +580,21 @@ async fn handle_request(
         },
         AdminRequest::ApplyInstance { toml, approval } => {
             match node.apply_instance(&toml, approval).await {
-                Ok(plan) => AdminResponse::Ack {
-                    message: format!(
+                Ok(plan) => {
+                    let mut message = format!(
                         "applied instance `{}` (capability {})",
                         plan.instance_id, plan.capability_fingerprint
-                    ),
-                },
+                    );
+                    if let Err(err) = node.reconcile_extension_triggers(&plan.instance_id).await {
+                        tracing::warn!(
+                            instance = %plan.instance_id,
+                            error = %err,
+                            "extension trigger reconciliation failed after apply"
+                        );
+                        message.push_str(&format!("; extension trigger start failed: {err}"));
+                    }
+                    AdminResponse::Ack { message }
+                }
                 Err(err) => error_response(err),
             }
         }
@@ -621,6 +708,186 @@ async fn handle_request(
             },
             Err(err) => error_response(err),
         },
+        AdminRequest::HarmionStatus => harmion_status(handles).await,
+        AdminRequest::HarmionConnectStart {
+            connection_json,
+            oauth_root_pem,
+            redirect_uri,
+            force_new,
+        } => {
+            harmion_connect_start(
+                handles,
+                connection_json,
+                oauth_root_pem,
+                redirect_uri,
+                force_new,
+            )
+            .await
+        }
+        AdminRequest::HarmionConnectPoll => harmion_connect_poll(handles).await,
+        AdminRequest::HarmionConnectComplete => harmion_connect_complete(handles).await,
+    }
+}
+
+const HARMION_NOT_ENABLED: &str = "ext-harmion is not enabled on this node";
+
+#[cfg(feature = "ext-harmion")]
+fn harmion_unavailable() -> AdminResponse {
+    AdminResponse::Error {
+        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
+    }
+}
+
+#[cfg(feature = "ext-harmion")]
+fn harmion_manager_error(err: systemw_ext_harmion::manager::ManagerError) -> AdminResponse {
+    use systemw_ext_harmion::manager::ManagerError;
+    let code = match &err {
+        ManagerError::NotConnected
+        | ManagerError::ReauthRequired(_)
+        | ManagerError::ConnectionMismatch => "reauth_required",
+        ManagerError::Api { status: 401, .. } => "reauth_required",
+        ManagerError::Api { status: 403, .. } => "forbidden",
+        ManagerError::Api { .. } => "harmion_api_error",
+        ManagerError::Transport(_) => "harmion_unreachable",
+        ManagerError::Timeout => "harmion_timeout",
+        ManagerError::InvalidRequest(_) => "invalid_request",
+        ManagerError::InvalidResponse => "harmion_invalid_response",
+        ManagerError::Storage(_) => "storage_error",
+    };
+    AdminResponse::Error {
+        error: AdminError::new(code, err.to_string()),
+    }
+}
+
+#[cfg(feature = "ext-harmion")]
+async fn harmion_status(handles: &ExtensionHandles) -> AdminResponse {
+    let Some(manager) = &handles.harmion else {
+        return harmion_unavailable();
+    };
+    let health = manager.health().get();
+    let (health_code, health_message) = match &health {
+        systemw_runtime::HealthStatus::Ready => ("ok".to_owned(), None),
+        other => other
+            .reason()
+            .map(|reason| (reason.code.clone(), Some(reason.message.clone())))
+            .unwrap_or_else(|| ("ok".to_owned(), None)),
+    };
+    let pending = match manager.pending().await {
+        Ok(pending) => pending.map(|pending| systemw_protocol::admin::HarmionPendingSummary {
+            connection_id: pending.connection_id,
+            redirect_uri: pending.redirect_uri,
+            expires_at_micros: pending.expires_at_micros,
+            verification_url: pending.verification_url,
+        }),
+        Err(err) => return harmion_manager_error(err),
+    };
+    AdminResponse::HarmionStatus {
+        status: systemw_protocol::admin::HarmionStatus {
+            registered: true,
+            health_code,
+            health_message,
+            pending,
+        },
+    }
+}
+
+#[cfg(feature = "ext-harmion")]
+async fn harmion_connect_start(
+    handles: &ExtensionHandles,
+    connection_json: String,
+    oauth_root_pem: Option<String>,
+    redirect_uri: String,
+    force_new: bool,
+) -> AdminResponse {
+    let Some(manager) = &handles.harmion else {
+        return harmion_unavailable();
+    };
+    match manager
+        .connect_start_from_json(
+            &connection_json,
+            oauth_root_pem.as_deref(),
+            redirect_uri,
+            force_new,
+        )
+        .await
+    {
+        Ok(started) => AdminResponse::HarmionConnectStarted {
+            started: systemw_protocol::admin::HarmionConnectStarted {
+                connection_id: started.connection_id,
+                redirect_uri: started.redirect_uri,
+                expires_at_micros: started.expires_at_micros,
+                verification_url: started.verification_url,
+            },
+        },
+        Err(err) => harmion_manager_error(err),
+    }
+}
+
+#[cfg(feature = "ext-harmion")]
+async fn harmion_connect_poll(handles: &ExtensionHandles) -> AdminResponse {
+    let Some(manager) = &handles.harmion else {
+        return harmion_unavailable();
+    };
+    match manager.connect_poll().await {
+        Ok(poll) => AdminResponse::HarmionConnectPolled {
+            poll: systemw_protocol::admin::HarmionConnectPoll {
+                status: poll.status,
+                expires_at_micros: poll.expires_at_micros,
+            },
+        },
+        Err(err) => harmion_manager_error(err),
+    }
+}
+
+#[cfg(feature = "ext-harmion")]
+async fn harmion_connect_complete(handles: &ExtensionHandles) -> AdminResponse {
+    let Some(manager) = &handles.harmion else {
+        return harmion_unavailable();
+    };
+    match manager.connect_complete().await {
+        Ok(complete) => AdminResponse::HarmionConnected {
+            complete: systemw_protocol::admin::HarmionConnectComplete {
+                connection_id: complete.connection_id,
+                client_id: complete.client_id,
+                scope: complete.scope,
+                health_code: complete.health_code,
+            },
+        },
+        Err(err) => harmion_manager_error(err),
+    }
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+async fn harmion_status(_handles: &ExtensionHandles) -> AdminResponse {
+    AdminResponse::Error {
+        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
+    }
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+async fn harmion_connect_start(
+    _handles: &ExtensionHandles,
+    _connection_json: String,
+    _oauth_root_pem: Option<String>,
+    _redirect_uri: String,
+    _force_new: bool,
+) -> AdminResponse {
+    AdminResponse::Error {
+        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
+    }
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+async fn harmion_connect_poll(_handles: &ExtensionHandles) -> AdminResponse {
+    AdminResponse::Error {
+        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
+    }
+}
+
+#[cfg(not(feature = "ext-harmion"))]
+async fn harmion_connect_complete(_handles: &ExtensionHandles) -> AdminResponse {
+    AdminResponse::Error {
+        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
     }
 }
 

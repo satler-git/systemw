@@ -6,11 +6,13 @@
 //! return a clear "not implemented in this scaffold" error until the
 //! corresponding implementation steps land.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -79,6 +81,13 @@ enum Command {
         /// Secret subcommand.
         #[command(subcommand)]
         command: SecretCommand,
+    },
+
+    /// Manage the optional Harmion integration.
+    Harmion {
+        /// Harmion subcommand.
+        #[command(subcommand)]
+        command: HarmionCommand,
     },
 }
 
@@ -165,6 +174,24 @@ enum SecretCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum HarmionCommand {
+    /// Show Harmion extension health and any pending connection.
+    Status,
+    /// Start or resume the owner-approved Harmion connection flow.
+    Connect {
+        /// Harmion node directory containing `connection.json`.
+        #[arg(long)]
+        harmion_dir: Option<PathBuf>,
+        /// OAuth root certificate (PEM) for token refresh.
+        #[arg(long)]
+        oauth_root: Option<PathBuf>,
+        /// Start a new request instead of resuming a pending one.
+        #[arg(long)]
+        new: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -192,6 +219,7 @@ async fn main() -> Result<()> {
         },
         Command::Instance { command } => instance_command(cli.socket, command).await,
         Command::Secret { command } => secret_command(cli.socket, command).await,
+        Command::Harmion { command } => harmion_command(cli.socket, command).await,
     }
 }
 
@@ -248,8 +276,20 @@ fn validate_app_component(app: &AppManifest, wasm: &[u8]) -> Result<()> {
         imports: parse(&interfaces.imports)?,
         exports: parse(&interfaces.exports)?,
     };
+    let mut allowed_extension_imports = BTreeSet::new();
+    allowed_extension_imports.insert(
+        WitInterfaceRef::parse(systemw_ext_harmion::config::CONTENT_INTERFACE)
+            .map_err(|e| anyhow::anyhow!("invalid bundled Harmion WIT interface: {e}"))?,
+    );
+    let mut allowed_extension_exports = BTreeSet::new();
+    allowed_extension_exports.insert(
+        WitInterfaceRef::parse(systemw_ext_harmion::config::SUBSCRIBE_TRIGGER_INTERFACE)
+            .map_err(|e| anyhow::anyhow!("invalid bundled Harmion WIT interface: {e}"))?,
+    );
     let policy = WitPolicy {
         http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
+        allowed_extension_imports,
+        allowed_extension_exports,
         ..WitPolicy::default()
     };
     validate_component_wit(&contract, &policy)
@@ -654,6 +694,205 @@ async fn secret_command(socket: Option<PathBuf>, command: SecretCommand) -> Resu
                 .request_ok(&AdminRequest::SecretRemove { name })
                 .await?;
             print_response(response)
+        }
+    }
+}
+
+fn default_harmion_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("HARMION_NODE_DIR").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(root) = std::env::var_os("HARMION_NODE_ROOT").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(root).join("main"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("cannot locate Harmion node directory: pass --harmion-dir")
+        })?;
+    Ok(PathBuf::from(home).join(".local/share/harmion/main"))
+}
+
+fn read_file_limited(path: &Path, max: usize, what: &str) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read {what} at {}", path.display()))?;
+    if bytes.len() > max {
+        bail!("{what} at {} exceeds {max} bytes", path.display());
+    }
+    Ok(bytes)
+}
+
+fn find_oauth_root(
+    explicit: Option<&Path>,
+    harmion_dir: &Path,
+    required: bool,
+) -> Result<Option<String>> {
+    let candidate = if let Some(path) = explicit {
+        Some(path.to_path_buf())
+    } else if let Some(path) =
+        std::env::var_os("HARMION_OAUTH_ROOT").filter(|value| !value.is_empty())
+    {
+        Some(PathBuf::from(path))
+    } else {
+        let candidates = [
+            harmion_dir.join("oauth-root.pem"),
+            harmion_dir.join("harmion-oauth-root.pem"),
+            harmion_dir.join("../harmion-oauth-root.pem"),
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join("harmion-oauth-root.pem"))
+                .unwrap_or_default(),
+        ];
+        candidates.into_iter().find(|path| path.is_file())
+    };
+    let Some(path) = candidate else {
+        if required {
+            bail!(
+                "OAuth root certificate not found; pass --oauth-root PATH (generate it with `harmiond oauth-root {}`)",
+                harmion_dir.display()
+            );
+        }
+        return Ok(None);
+    };
+    let bytes = read_file_limited(&path, 128 * 1024, "OAuth root certificate")?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "OAuth root certificate at {} is not UTF-8 PEM",
+            path.display()
+        )
+    })?;
+    Ok(Some(text))
+}
+
+async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Result<()> {
+    match command {
+        HarmionCommand::Status => {
+            let mut client = connect_client(socket).await?;
+            match client.request_ok(&AdminRequest::HarmionStatus).await? {
+                AdminResponse::HarmionStatus { status } => {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                    Ok(())
+                }
+                AdminResponse::Error { error } => {
+                    bail!("harmion status failed ({}): {}", error.code, error.message)
+                }
+                other => bail!("unexpected harmion status response: {other:?}"),
+            }
+        }
+        HarmionCommand::Connect {
+            harmion_dir,
+            oauth_root,
+            new,
+        } => {
+            let harmion_dir = harmion_dir.unwrap_or(default_harmion_dir()?);
+            let connection_bytes = read_file_limited(
+                &harmion_dir.join("connection.json"),
+                150_000,
+                "Harmion connection.json",
+            )?;
+            let connection_json = String::from_utf8(connection_bytes)
+                .map_err(|_| anyhow::anyhow!("connection.json is not valid UTF-8"))?;
+            let parsed: serde_json::Value = serde_json::from_str(&connection_json)
+                .map_err(|_| anyhow::anyhow!("connection.json is not valid JSON"))?;
+            let oauth_configured = parsed
+                .get("oauth_origin")
+                .is_some_and(|value| !value.is_null());
+            let oauth_root_pem =
+                find_oauth_root(oauth_root.as_deref(), &harmion_dir, oauth_configured)?;
+
+            // Prepare a temporary loopback callback listener for this flow.
+            // The integrated connection flow is approved through Harmion's
+            // owner UI/CLI; the listener only reserves a valid callback URI.
+            let _callback_listener = TcpListener::bind("127.0.0.1:0")
+                .context("failed to bind loopback callback listener")?;
+            let redirect_uri = format!("http://{}/callback", _callback_listener.local_addr()?);
+
+            let mut client = connect_client(socket).await?;
+            let response = client
+                .request_ok(&AdminRequest::HarmionConnectStart {
+                    connection_json,
+                    oauth_root_pem,
+                    redirect_uri,
+                    force_new: new,
+                })
+                .await?;
+            let started = match response {
+                AdminResponse::HarmionConnectStarted { started } => started,
+                AdminResponse::Error { error } => {
+                    bail!(
+                        "harmion connect-start failed ({}): {}",
+                        error.code,
+                        error.message
+                    )
+                }
+                other => bail!("unexpected harmion connect-start response: {other:?}"),
+            };
+            println!("Harmion connection `{}` started.", started.connection_id);
+            if let Some(url) = &started.verification_url {
+                println!("Approve in the Harmion owner UI: {url}");
+            } else {
+                println!(
+                    "Ask the Harmion owner to approve connection `{}` (for example `harmion connect-approve {}`).",
+                    started.connection_id, started.connection_id
+                );
+            }
+            if let Some(expires) = started.expires_at_micros {
+                println!("Connection request expires at Unix microseconds {expires}.");
+            }
+            println!("Waiting for owner approval...");
+
+            let deadline = Instant::now() + Duration::from_secs(16 * 60);
+            loop {
+                if Instant::now() >= deadline {
+                    bail!("timed out waiting for Harmion owner approval");
+                }
+                let response = client.request_ok(&AdminRequest::HarmionConnectPoll).await?;
+                match response {
+                    AdminResponse::HarmionConnectPolled { poll } => match poll.status.as_str() {
+                        "pending" => {}
+                        "approved" => break,
+                        "denied" => bail!("Harmion owner denied the connection request"),
+                        "expired" => bail!(
+                            "Harmion connection request expired; run the command again with --new"
+                        ),
+                        // Harmion keeps the completed grant for a short
+                        // completion cache; proceed to `connect_complete` to
+                        // recover credentials after a lost response/restart.
+                        "completed" => break,
+                        other => bail!("unexpected Harmion connection status `{other}`"),
+                    },
+                    AdminResponse::Error { error } => {
+                        bail!(
+                            "harmion connect poll failed ({}): {}",
+                            error.code,
+                            error.message
+                        )
+                    }
+                    other => bail!("unexpected harmion connect poll response: {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+
+            let response = client
+                .request_ok(&AdminRequest::HarmionConnectComplete)
+                .await?;
+            match response {
+                AdminResponse::HarmionConnected { complete } => {
+                    println!(
+                        "Harmion connection `{}` complete (client_id {}, scope `{}`, health {}).",
+                        complete.connection_id,
+                        complete.client_id,
+                        complete.scope,
+                        complete.health_code
+                    );
+                    Ok(())
+                }
+                AdminResponse::Error { error } => bail!(
+                    "harmion connect-complete failed ({}): {}",
+                    error.code,
+                    error.message
+                ),
+                other => bail!("unexpected harmion connect-complete response: {other:?}"),
+            }
         }
     }
 }

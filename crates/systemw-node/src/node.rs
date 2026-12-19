@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use systemw_cluster::{ClusterError, ControlPlane, StandaloneControlPlane};
-use systemw_domain::{InstanceId, NodeId, NodeType};
-use systemw_protocol::admin::{ADMIN_PROTOCOL_VERSION, NodeStatus};
-use systemw_runtime::{CompiledComponent, ComponentInterfaces, Extension, Runtime};
+use systemw_domain::{ExtId, InstanceId, NodeId, NodeType};
+use systemw_protocol::admin::{ADMIN_PROTOCOL_VERSION, ExtensionHealthStatus, NodeStatus};
+use systemw_runtime::{CompiledComponent, ComponentInterfaces, Extension, HealthStatus, Runtime};
 use systemw_store::{Store, StoreError};
 
 use crate::config::NodeConfig;
@@ -78,6 +78,14 @@ pub enum NodeError {
     /// JSON serialization of internal records failed.
     #[error("serialization error: {0}")]
     Serialization(String),
+    /// A configured extension is not available/healthy for placement.
+    #[error("extension `{extension}` is unavailable: {reason}")]
+    ExtensionUnavailable {
+        /// Extension identifier.
+        extension: String,
+        /// Stable or human-readable reason (never contains secrets).
+        reason: String,
+    },
 }
 
 impl From<ClusterError> for NodeError {
@@ -98,7 +106,7 @@ pub struct Node {
     pub(crate) store: Arc<Mutex<Store>>,
     pub(crate) runtime: Runtime,
     pub(crate) control: Arc<dyn ControlPlane>,
-    pub(crate) extensions: Vec<Arc<dyn Extension>>,
+    pub(crate) extensions: RwLock<Vec<Arc<dyn Extension>>>,
     pub(crate) compiled: Mutex<HashMap<String, Arc<CompiledComponent>>>,
     pub(crate) inspected: Mutex<HashMap<String, ComponentInterfaces>>,
     pub(crate) instance_locks: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
@@ -107,6 +115,10 @@ pub struct Node {
     pub(crate) stopped: Mutex<HashSet<InstanceId>>,
     pub(crate) schedule_last_fired: Mutex<HashMap<(InstanceId, String), i64>>,
     pub(crate) alarm_backoff: Mutex<HashMap<InstanceId, AlarmBackoffState>>,
+    pub(crate) extension_triggers: Mutex<HashMap<InstanceId, Vec<tokio::task::JoinHandle<()>>>>,
+    pub(crate) extension_reconcile_lock: Mutex<()>,
+    pub(crate) internal_waits: Arc<Mutex<HashMap<InstanceId, Vec<InstanceId>>>>,
+    pub(crate) self_ref: OnceLock<Weak<Node>>,
 }
 
 /// Retry state for a failed alarm handler invocation.
@@ -168,6 +180,16 @@ impl Node {
             None => store.set_setting(NODE_TYPE_SETTING, config.node_type.as_str())?,
         }
         let runtime = Runtime::new(config.runtime)?;
+        let mut stopped_set = HashSet::new();
+        for record in store.list_instances()? {
+            if store
+                .get_setting(&stopped_setting_key(&record.instance_id))?
+                .as_deref()
+                == Some("1")
+            {
+                stopped_set.insert(record.instance_id);
+            }
+        }
         Ok(Self {
             node_id: config.node_id,
             node_type: config.node_type,
@@ -175,15 +197,27 @@ impl Node {
             store: Arc::new(Mutex::new(store)),
             runtime,
             control,
-            extensions: Vec::new(),
+            extensions: RwLock::new(Vec::new()),
             compiled: Mutex::new(HashMap::new()),
             inspected: Mutex::new(HashMap::new()),
             instance_locks: Mutex::new(HashMap::new()),
             residents: Mutex::new(HashMap::new()),
-            stopped: Mutex::new(HashSet::new()),
+            stopped: Mutex::new(stopped_set),
             schedule_last_fired: Mutex::new(HashMap::new()),
             alarm_backoff: Mutex::new(HashMap::new()),
+            extension_triggers: Mutex::new(HashMap::new()),
+            extension_reconcile_lock: Mutex::new(()),
+            internal_waits: Arc::new(Mutex::new(HashMap::new())),
+            self_ref: OnceLock::new(),
         })
+    }
+
+    /// Binds a weak self-reference so instances can route internal HTTP to
+    /// sibling instances on this node. Must be called once after wrapping the
+    /// node in `Arc`; callers without it get `DestinationNotFound` for
+    /// internal mesh requests.
+    pub fn bind_self(self: &Arc<Self>) {
+        let _ = self.self_ref.set(Arc::downgrade(self));
     }
 
     /// This node's identifier.
@@ -220,28 +254,72 @@ impl Node {
     }
 
     /// Registers an enabled Extension for this node.
-    pub fn register_extension(&mut self, extension: Arc<dyn Extension>) {
-        self.extensions.push(extension);
+    pub fn register_extension(&self, extension: Arc<dyn Extension>) {
+        self.extensions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(extension);
     }
 
     /// Registered extensions.
-    pub fn extensions(&self) -> &[Arc<dyn Extension>] {
-        &self.extensions
+    pub fn extensions(&self) -> Vec<Arc<dyn Extension>> {
+        self.extensions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Looks up a registered extension by identifier.
+    pub fn extension(&self, id: &ExtId) -> Option<Arc<dyn Extension>> {
+        self.extensions()
+            .into_iter()
+            .find(|extension| extension.id() == id)
     }
 
     /// Snapshot for the management API `node_status` response.
     pub fn status(&self) -> NodeStatus {
+        let extensions = self.extensions();
+        let extension_health = extensions
+            .iter()
+            .map(|extension| {
+                let id = extension.id().to_string();
+                match extension.health() {
+                    HealthStatus::Ready => ExtensionHealthStatus {
+                        extension: id,
+                        status: "ready".to_owned(),
+                        code: "ok".to_owned(),
+                        message: None,
+                    },
+                    HealthStatus::Degraded(reason) => ExtensionHealthStatus {
+                        extension: id,
+                        status: "degraded".to_owned(),
+                        code: reason.code,
+                        message: Some(reason.message),
+                    },
+                    HealthStatus::Unavailable(reason) => ExtensionHealthStatus {
+                        extension: id,
+                        status: "unavailable".to_owned(),
+                        code: reason.code,
+                        message: Some(reason.message),
+                    },
+                }
+            })
+            .collect();
         NodeStatus {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             node_id: self.node_id.clone(),
             protocol_version: ADMIN_PROTOCOL_VERSION,
-            extensions: self
-                .extensions
+            extensions: extensions
                 .iter()
                 .map(|extension| extension.id().to_string())
                 .collect(),
+            extension_health,
         }
     }
+}
+
+pub(crate) fn stopped_setting_key(instance_id: &InstanceId) -> String {
+    format!("instance.stopped.{instance_id}")
 }
 
 #[cfg(test)]
@@ -273,7 +351,7 @@ mod tests {
             drain_timeout: Duration::from_secs(5),
             ..RuntimeConfig::default()
         });
-        let mut node = Node::open(config).unwrap();
+        let node = Node::open(config).unwrap();
         assert_eq!(node.node_id(), &node_id);
         assert_eq!(
             node.with_store(|store| store.schema_version().unwrap()),

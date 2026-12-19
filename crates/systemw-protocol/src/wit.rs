@@ -288,7 +288,11 @@ fn is_allowed_standard_export(interface: &WitInterfaceRef) -> bool {
 /// - Unknown/disallowed imports and exports are rejected.
 /// - `wasi:filesystem/*`, `wasi:sockets/*`, and `wasi:cli/run` are rejected in
 ///   both directions.
-/// - `wasi:http/{types,client}` require a non-empty outgoing allowlist.
+/// - `wasi:http/client` requires a non-empty outgoing allowlist.
+/// - `wasi:http/types` requires a non-empty outgoing allowlist unless the
+///   component exports `wasi:http/handler` (the handler's exported resource
+///   types intrinsically import `types`; without `client` the guest still
+///   cannot send outgoing requests).
 /// - `wasi:clocks/*`, `wasi:random/*`, `wasi:cli/*`, and `wasi:http/*`
 ///   accept any semver-compatible `0.3.x` version (Wasmtime 51 host WIT is
 ///   `0.3.0`; guest bindings may be `0.3.x`).
@@ -298,18 +302,36 @@ pub fn validate_component_wit(
     contract: &WitContract,
     policy: &WitPolicy,
 ) -> Result<(), WitPolicyError> {
-    let imports_http = contract.imports.iter().any(|interface| {
+    let exports_http_handler = contract.exports.iter().any(|interface| {
         interface.namespace() == "wasi"
             && interface.package() == "http"
-            && matches!(interface.interface(), "types" | "client")
+            && interface.interface() == "handler"
+            && interface.matches_semver_family(0, 3)
     });
-    if imports_http && !policy.http_outgoing_enabled {
+    let imports_http_client = contract.imports.iter().any(|interface| {
+        interface.namespace() == "wasi"
+            && interface.package() == "http"
+            && interface.interface() == "client"
+    });
+    let imports_http_types = contract.imports.iter().any(|interface| {
+        interface.namespace() == "wasi"
+            && interface.package() == "http"
+            && interface.interface() == "types"
+    });
+    if !policy.http_outgoing_enabled
+        && (imports_http_client || (imports_http_types && !exports_http_handler))
+    {
         // Report the engine-level reason before the per-interface allowlist.
         return Err(WitPolicyError::HttpImportWithoutAllowlist);
     }
 
     for interface in &contract.imports {
         let allowed = is_allowed_standard_import(interface, policy)
+            || (exports_http_handler
+                && interface.namespace() == "wasi"
+                && interface.package() == "http"
+                && interface.interface() == "types"
+                && interface.matches_semver_family(0, 3))
             || policy.allowed_extension_imports.contains(interface);
         if !allowed {
             return Err(WitPolicyError::DisallowedImport(interface.clone()));
@@ -463,6 +485,22 @@ mod tests {
             ..WitPolicy::default()
         };
         validate_component_wit(&c, &policy).unwrap();
+    }
+
+    #[test]
+    fn incoming_handler_may_import_types_without_outgoing_allowlist() {
+        let c = contract(&["wasi:http/types@0.3.0"], &["wasi:http/handler@0.3.0"]);
+        validate_component_wit(&c, &WitPolicy::default()).unwrap();
+
+        // Importing client still requires an outgoing allowlist.
+        let with_client = contract(
+            &["wasi:http/types@0.3.0", "wasi:http/client@0.3.0"],
+            &["wasi:http/handler@0.3.0"],
+        );
+        assert_eq!(
+            validate_component_wit(&with_client, &WitPolicy::default()),
+            Err(WitPolicyError::HttpImportWithoutAllowlist)
+        );
     }
 
     #[test]

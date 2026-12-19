@@ -405,7 +405,9 @@ WIT の正本は `wit/` に置く。`wit/world.wit` は App 用の world テン�
 - `wasi:clocks/{types,monotonic-clock,system-clock}@0.3.x`（`timezone` は `clocks-timezone` 機能を有効にした場合のみ）
 - `wasi:random/random@0.3.x`（`insecure` / `insecure-seed` は不許可）
 - `wasi:cli/{environment,exit,types,stdin,stdout,stderr,terminal-input,terminal-output,terminal-stdin,terminal-stdout,terminal-stderr}@0.3.x`（Rust `std` 向け。ホストは空の環境変数・引数・cwd、端末なし、stdin は EOF、stdout/stderr はノードログへ上限付きで取り込む。`wasi:cli/run` は import・export とも不許可）
-- `wasi:http/types@0.3.x` と `wasi:http/client@0.3.x`（`http_outgoing` が空なら import 自体を拒否）
+- `wasi:http/client@0.3.x`（`http_outgoing` が空なら import 自体を拒否）と `wasi:http/types@0.3.x`
+  （`http_outgoing` が空でも `wasi:http/handler` を export するコンポーネントに限り handler の型参照用として許可。
+  `client` なしでは送信できないため送信権限にはならない）
 - Extension WIT（有効な Extension かつ `[ext.<id>]` がある場合のみ）
 
 **許可 export**:
@@ -515,7 +517,7 @@ WASI Component Model に基づき **Deny by default** とする。
 
 1. **管理 API（制御プレーン）**: Linux は `$XDG_RUNTIME_DIR/systemw/control.sock` の Unix domain socket。ディレクトリは `0700`、socket は `0600`、symlink を拒否し、`SO_PEERCRED` の UID が起動ユーザーと一致することを検査する。TCP では公開しない。Android はアプリ内 FFI。同一 UID のプロセスは信頼境界内とする（Harmion と同様）
 2. **Surface（アプリ HTTP 入口）**: `127.0.0.1:<port>` で待ち受け、インスタンスごとに `<instance_id>.localhost` をオリジンとする。Host ヘッダは `<instance_id>.localhost:<port>` に完全一致（`X-Forwarded-Host` は無視）、非 GET リクエストは `Origin` が同一オリジンであることを必須とし、`Origin` のないブラウザ要求は拒否する。`Sec-Fetch-Site` は補助的な検査に使う。GET でも副作用を起こさない。公開は `[triggers.http].ingress = "local"` の明示指定時のみで、省略時は非公開。`*.localhost` の解決はブラウザ依存なので実機確認する
-3. **内部メッシュ（インスタンス間）**: `<instance>.systemw.internal` は DNS を使わず、ホスト内ルーターだけが解決する。Surface からの Host 偽装では到達できない。`http_outgoing` の allowlist に内部ドメインを明示した場合だけ宛先にできる。認証済み Iroh 接続上の転送のみで、平文 TCP は許可しない。ループ検出用のホップ数上限を設ける
+3. **内部メッシュ（インスタンス間）**: `<instance>.systemw.internal` は DNS を使わず、ホスト内ルーターだけが解決する。Surface からの Host 偽装では到達できない。`http_outgoing` の allowlist に内部ドメインを明示した場合だけ宛先にできる。単一ノードではホスト内ルーターで宛先インスタンスの `wasi:http/handler` を直接呼び、外部へ平文 TCP を出さない。複数ノード間の転送は認証済み Iroh 接続上のみで、平文 TCP は許可しない。ループ検出用の呼び出しチェーンとホップ数上限を設ける
 4. **外部 HTTP 入口**: Phase 1〜2 では提供しない。必要時は Surface とは別の loopback ポートまたは Unix socket の External Ingress とし、プロキシ認証、公開ホストからインスタンスへの明示対応付け、ブラウザ向け CSRF 検査とは別のルール、アプリ側の Webhook 署名検証を必須にする。Surface の Host 一致ルールを流用しない
 
 **Iroh**: 標準リレー・ディスカバリで開始してよい。将来の自前リレーに備え、ノード設定で relay URL / discovery を差し替え可能な口を用意する。ALPN は制御 / 状態転送 / Blobs / HTTP プロキシの4チャネルに分ける。Iroh の暗号化だけを参加認証の根拠にせず、Node ID・公開鍵・Membership を確認する。

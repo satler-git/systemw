@@ -66,8 +66,13 @@ async fn send_http(
     drop(trailers_tx);
     let (request, _request_result) =
         wasi::http::types::Request::new(headers, None, trailers_rx, None);
+    let scheme = if host.ends_with(".systemw.internal") {
+        wasi::http::types::Scheme::Http
+    } else {
+        wasi::http::types::Scheme::Https
+    };
     request
-        .set_scheme(Some(&wasi::http::types::Scheme::Https))
+        .set_scheme(Some(&scheme))
         .map_err(|e| format!("set scheme: {e:?}"))?;
     request
         .set_authority(Some(host))
@@ -196,11 +201,9 @@ impl exports::systemw::trigger::scheduled::Guest for Component {
                     .await
                     .expect("checkpoint http_ssrf");
             }
-            "spin" => {
-                loop {
-                    std::hint::spin_loop();
-                }
-            }
+            "spin" => loop {
+                std::hint::spin_loop();
+            },
             _ => {}
         }
     }
@@ -232,6 +235,26 @@ impl exports::systemw::trigger::oneshot::Guest for Component {
                     .await
                     .expect("checkpoint seed");
             }
+            "internal-http" => {
+                let result = send_http(
+                    "llm-gateway.systemw.internal",
+                    "/v1/route?x=1",
+                    Some("Bearer from-caller"),
+                )
+                .await;
+                let text = match result {
+                    Ok((code, bytes)) => {
+                        format!("{code}:{}", String::from_utf8_lossy(&bytes))
+                    }
+                    Err(err) => format!("err:{err}"),
+                };
+                bucket
+                    .set("internal_status", text.as_bytes())
+                    .expect("set internal status");
+                crate::systemw::state::state::checkpoint()
+                    .await
+                    .expect("checkpoint internal-http");
+            }
             "rollback" => {
                 bucket.set("oneshot_discard", b"x").expect("set");
                 crate::systemw::state::state::rollback().expect("rollback");
@@ -245,13 +268,7 @@ impl exports::systemw::trigger::oneshot::Guest for Component {
                 panic!("intentional oneshot trap");
             }
             "http-live" => {
-                match send_http(
-                    "httpbin.org",
-                    "/bearer",
-                    Some("Bearer guest-supplied"),
-                )
-                .await
-                {
+                match send_http("httpbin.org", "/bearer", Some("Bearer guest-supplied")).await {
                     Ok((code, body)) => {
                         let text = String::from_utf8_lossy(&body);
                         bucket

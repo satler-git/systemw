@@ -7,6 +7,7 @@
 //! Steps 2–3 without changing the crate dependency direction.
 
 pub mod config;
+mod extension_runtime;
 pub mod node;
 pub mod runtime_manager;
 pub mod service;

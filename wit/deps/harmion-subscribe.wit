@@ -1,0 +1,33 @@
+// Harmion Subscribe host-managed trigger (systemw.md §8, docs/harmion-ext-contract.md §4).
+//
+// A component that exports this interface is invoked by the host's
+// `harmion:subscribe` TriggerSource. The guest does not start or stop
+// subscriptions itself. Initial snapshot chunks are delivered with
+// `snapshot = true`; normal change notifications use `snapshot = false`.
+
+package harmion:subscribe@0.1.0;
+
+interface trigger {
+  use harmion:content/content@0.1.0.{read-view};
+
+  record event {
+    // True for initial snapshot synchronization events, false for changes.
+    snapshot: bool,
+    // True for the final marker of a snapshot sync (possibly with no upserts).
+    snapshot-end: bool,
+    // True when the host lost its cursor and requests a fresh snapshot;
+    // guests should discard any derived state that was not rebuilt from
+    // snapshot events.
+    reset: bool,
+    // Per-subscription sequence number (0 for snapshot events).
+    sequence: u64,
+    // Opaque resume cursor from Harmion.
+    cursor: list<u8>,
+    // Upserted Content views. Views carry V2 edit tokens.
+    upserts: list<read-view>,
+    // Removed Content IDs (32 bytes each). Always empty for snapshot events.
+    removes: list<list<u8>>,
+  }
+
+  handle: async func(event: event);
+}

@@ -1,0 +1,7 @@
+# The instance ID is part of the internal URL: llm-gateway.systemw.internal.
+[instance]
+id = "llm-gateway"
+app = "llm-gateway-ref"
+
+[triggers.http]
+ingress = "none"

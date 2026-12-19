@@ -12,6 +12,7 @@ use wasmtime::component::Linker;
 use wasmtime::{Store, StoreLimitsBuilder};
 
 use crate::bindings::base;
+use crate::content::{ContentProvider, SubscribeEvent};
 use crate::engine::{CompiledComponent, Runtime, RuntimeError};
 use crate::host::HostState;
 use crate::http_policy::{HttpEvent, OutgoingHttpPolicy};
@@ -60,10 +61,15 @@ pub struct RunConfig {
     pub config: BTreeMap<String, String>,
     /// Shared drain flag for resident (`simple`) handlers.
     pub drain_requested: Arc<AtomicBool>,
+    /// Optional `harmion:content` provider registered by an extension for this
+    /// instance. `None` leaves the WIT import linked but failing unavailable.
+    pub content_provider: Option<Arc<dyn ContentProvider>>,
     /// Durable checkpoint sink.
     pub checkpoint_sink: Arc<dyn CheckpointSink>,
     /// Outgoing HTTP policy (allowlist + resolved Secret header rules).
     pub http_policy: OutgoingHttpPolicy,
+    /// Optional node router for `http://<instance>.systemw.internal/...`.
+    pub internal_http: Option<Arc<dyn crate::InternalHttpRouter>>,
     /// Optional memory cap for the store.
     pub max_memory_bytes: Option<usize>,
     /// Optional fuel budget per invocation.
@@ -92,8 +98,10 @@ impl RunConfig {
             committed_alarm: None,
             config: BTreeMap::new(),
             drain_requested: Arc::new(AtomicBool::new(false)),
+            content_provider: None,
             checkpoint_sink,
             http_policy: OutgoingHttpPolicy::default(),
+            internal_http: None,
             max_memory_bytes: None,
             fuel_per_call: None,
             drain_timeout: Duration::from_secs(30),
@@ -153,6 +161,8 @@ pub enum TriggerInvocation {
     },
     /// `wasi:http/handler` incoming request.
     Http(HttpRequestData),
+    /// Host-managed `harmion:subscribe/trigger@0.1.0` event.
+    Subscribe(SubscribeEvent),
 }
 
 /// Result of one trigger invocation.
@@ -195,6 +205,8 @@ pub(crate) fn build_host(
         Arc::clone(&config.checkpoint_sink),
         drain,
         config.http_policy.clone(),
+        config.internal_http.clone(),
+        config.content_provider.clone(),
         limiter,
     )
     .map_err(RuntimeError::Run)
@@ -230,6 +242,11 @@ impl Runtime {
             .map_err(map)?;
         base::wasi::logging::logging::add_to_linker::<HostState, HostState>(linker, |cx| cx)
             .map_err(map)?;
+        crate::bindings::harmion_content::harmion::content::content::add_to_linker::<
+            HostState,
+            HostState,
+        >(linker, |cx| cx)
+        .map_err(map)?;
         Ok(())
     }
 
@@ -253,6 +270,9 @@ impl Runtime {
             TriggerInvocation::Simple => self.run_simple(component, config).await,
             TriggerInvocation::Alarm { at } => self.run_alarm(component, config, at).await,
             TriggerInvocation::Http(request) => self.run_http(component, config, request).await,
+            TriggerInvocation::Subscribe(event) => {
+                self.run_subscribe(component, config, event).await
+            }
         }
     }
 
@@ -547,5 +567,53 @@ impl Runtime {
         request: HttpRequestData,
     ) -> Result<RunOutcome, RuntimeError> {
         crate::http_host::run_http(self, component, config, request).await
+    }
+
+    async fn run_subscribe(
+        &self,
+        component: &CompiledComponent,
+        config: RunConfig,
+        event: SubscribeEvent,
+    ) -> Result<RunOutcome, RuntimeError> {
+        let mut linker = Linker::new(self.engine());
+        self.add_host_imports(&mut linker)?;
+        let drain = Arc::clone(&config.drain_requested);
+        let deadline = Instant::now() + config.invocation_timeout;
+        let mut store = self
+            .prepare_store(&config, drain, WatchMode::Timeout(deadline))
+            .await?;
+        let instance = crate::bindings::harmion_subscribe::HostHarmionSubscribe::instantiate_async(
+            &mut store,
+            &component.inner,
+            &linker,
+        )
+        .await
+        .map_err(|e| RuntimeError::Run(e.to_string()))?;
+        let event = crate::harmion_host::subscribe_event_to_wit(event);
+        let result = store
+            .run_concurrent(async move |store| {
+                instance
+                    .harmion_subscribe_trigger()
+                    .call_handle(store, event)
+                    .await
+            })
+            .await;
+        match result {
+            Ok(Ok(())) => {
+                let trap = store
+                    .data_mut()
+                    .persist_pending()
+                    .err()
+                    .map(|e| format!("auto-checkpoint failed: {e:?}"));
+                if trap.is_some() {
+                    store.data_mut().trap_rollback();
+                }
+                Ok(self.finish_outcome(store, trap, None, false, None))
+            }
+            Ok(Err(err)) | Err(err) => {
+                store.data_mut().trap_rollback();
+                Ok(self.finish_outcome(store, Some(err.to_string()), None, false, None))
+            }
+        }
     }
 }

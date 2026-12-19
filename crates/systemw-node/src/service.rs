@@ -1,12 +1,13 @@
 //! Node service layer: artifact staging, publish/plan/apply orchestration,
 //! approval enforcement, trigger execution, and management API operations.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use systemw_domain::{AppId, Epoch, InstanceId, NodeType, TriggerName, UnixMicros};
+use systemw_domain::{AppId, Epoch, ExtId, InstanceId, NodeType, TriggerName, UnixMicros};
 use systemw_protocol::admin::{ArtifactRef, CapabilityApproval, InstancePlan, InstanceSummary};
 use systemw_protocol::capability::EffectiveCapabilities;
 use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
@@ -16,16 +17,17 @@ use systemw_protocol::manifest::{
 };
 use systemw_protocol::wit::{WitContract, WitInterfaceRef, WitPolicy, validate_component_wit};
 use systemw_runtime::{
-    CheckpointSink, CompiledComponent, ComponentInterfaces, HttpEvent, HttpRequestData,
-    HttpResponseData, HttpTimeouts, LeaseFence, LogRecord, OutgoingHttpPolicy, RunConfig,
-    RunOutcome, SecretHeaderRule, TriggerInvocation,
+    CheckpointSink, CompiledComponent, ComponentInterfaces, Extension, ExtensionCapabilities,
+    ExtensionConfig, ExtensionContext, HttpEvent, HttpRequestData, HttpResponseData, HttpTimeouts,
+    InternalHttpRequest, InternalHttpResponse, InternalHttpRouter, LeaseFence, LogRecord,
+    OutgoingHttpPolicy, RunConfig, RunOutcome, SecretHeaderRule, SubscribeEvent, TriggerInvocation,
 };
 use systemw_store::{
     AppRevisionRecord, CapabilityApprovalRecord, InstanceCapabilitiesRecord, InstanceRecord,
     StoredLog,
 };
 
-use crate::node::{Node, NodeError};
+use crate::node::{Node, NodeError, stopped_setting_key};
 
 /// Summary returned after a node-triggered invocation.
 #[derive(Debug, Clone)]
@@ -38,6 +40,167 @@ pub struct NodeRunSummary {
     pub http_events: Vec<HttpEvent>,
     /// Response for HTTP invocations.
     pub http_response: Option<HttpResponseData>,
+}
+
+/// Maximum number of distinct instances in one internal mesh call chain.
+const MAX_INTERNAL_HTTP_HOPS: usize = 8;
+
+/// Routes `http://<instance>.systemw.internal/...` to a local instance's
+/// `wasi:http/handler` while preventing cycles and unbounded chains.
+struct NodeInternalHttpRouter {
+    node: Weak<Node>,
+    caller: InstanceId,
+    chain: Arc<BTreeSet<InstanceId>>,
+}
+
+struct InternalWaitGuard {
+    waits: Arc<Mutex<HashMap<InstanceId, Vec<InstanceId>>>>,
+    caller: InstanceId,
+    target: InstanceId,
+}
+
+impl Drop for InternalWaitGuard {
+    fn drop(&mut self) {
+        let mut waits = self
+            .waits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove_key = if let Some(targets) = waits.get_mut(&self.caller) {
+            if let Some(position) = targets.iter().position(|target| target == &self.target) {
+                targets.swap_remove(position);
+            }
+            targets.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            waits.remove(&self.caller);
+        }
+    }
+}
+
+fn internal_wait_creates_cycle(
+    waits: &HashMap<InstanceId, Vec<InstanceId>>,
+    caller: &InstanceId,
+    target: &InstanceId,
+) -> bool {
+    let mut stack = vec![target.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(current) = stack.pop() {
+        if &current == caller {
+            return true;
+        }
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if let Some(next) = waits.get(&current) {
+            stack.extend(next.iter().cloned());
+        }
+    }
+    false
+}
+
+struct LeaseKeeperGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LeaseKeeperGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for LeaseKeeperGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+#[async_trait::async_trait]
+impl InternalHttpRouter for NodeInternalHttpRouter {
+    async fn route(&self, request: InternalHttpRequest) -> Result<InternalHttpResponse, String> {
+        let Some(node) = self.node.upgrade() else {
+            return Err("internal mesh router is shutting down".to_owned());
+        };
+        let InternalHttpRequest {
+            instance_id,
+            method,
+            path_with_query,
+            headers,
+            body,
+        } = request;
+        if self.chain.contains(&instance_id) || self.chain.len() >= MAX_INTERNAL_HTTP_HOPS {
+            return Err("internal mesh routing loop or hop limit".to_owned());
+        }
+        let mut chain = (*self.chain).clone();
+        chain.insert(instance_id.clone());
+        {
+            let mut waits = node
+                .internal_waits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if internal_wait_creates_cycle(&waits, &self.caller, &instance_id) {
+                return Err("internal mesh routing loop or hop limit".to_owned());
+            }
+            waits
+                .entry(self.caller.clone())
+                .or_default()
+                .push(instance_id.clone());
+        }
+        let _wait_guard = InternalWaitGuard {
+            waits: Arc::clone(&node.internal_waits),
+            caller: self.caller.clone(),
+            target: instance_id.clone(),
+        };
+        let request = HttpRequestData {
+            method,
+            scheme: "http".to_owned(),
+            authority: instance_id.internal_host(),
+            path_with_query,
+            headers,
+            body,
+        };
+        let timeout = node
+            .runtime
+            .config()
+            .invocation_timeout
+            .max(Duration::from_millis(1));
+        let summary = tokio::time::timeout(
+            timeout,
+            node.handle_http_with_chain(&instance_id, request, Arc::new(chain)),
+        )
+        .await
+        .map_err(|_| "internal target invocation timed out".to_owned())?
+        .map_err(|error| match error {
+            NodeError::NotFound(_) => "internal target instance not found".to_owned(),
+            NodeError::Conflict(message) => {
+                format!("internal target unavailable: {message}")
+            }
+            _ => {
+                tracing::warn!(
+                    target = %instance_id,
+                    "internal HTTP target invocation failed"
+                );
+                "internal target invocation failed".to_owned()
+            }
+        })?;
+        let response = summary
+            .http_response
+            .ok_or_else(|| "internal target returned no HTTP response".to_owned())?;
+        Ok(InternalHttpResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        })
+    }
 }
 
 /// Resolved instance definition together with its App revision, WIT contract
@@ -58,6 +221,8 @@ pub struct ResolvedInstance {
     pub fingerprint: ContentDigest,
     /// Compiled component ready for invocation.
     pub compiled: Arc<CompiledComponent>,
+    /// Registered extensions configured by this instance with their contexts.
+    pub(crate) extension_contexts: Vec<(Arc<dyn Extension>, ExtensionContext)>,
 }
 
 fn now_micros() -> i64 {
@@ -356,6 +521,64 @@ impl Node {
         })
     }
 
+    fn extension_contexts_for(
+        &self,
+        instance: &InstanceManifest,
+    ) -> Result<Vec<(Arc<dyn Extension>, ExtensionContext)>, NodeError> {
+        let mut contexts = Vec::new();
+        for (name, table) in &instance.ext {
+            let id = ExtId::parse(name).map_err(|err| {
+                NodeError::Manifest(format!("invalid `[ext.{name}]` identifier: {err}"))
+            })?;
+            let extension = self.extension(&id).ok_or_else(|| {
+                NodeError::Manifest(format!(
+                    "extension `{id}` is configured by `[ext.{name}]` but is not enabled on this node"
+                ))
+            })?;
+            let raw = toml::to_string(table).map_err(|err| {
+                NodeError::Manifest(format!(
+                    "failed to serialize `[ext.{name}]` for validation: {err}"
+                ))
+            })?;
+            let ctx = ExtensionContext::new(
+                instance.instance.id.clone(),
+                id,
+                Some(ExtensionConfig::new(raw)),
+                instance.instance.consistency,
+            );
+            extension
+                .validate_config(&ctx)
+                .map_err(|err| NodeError::Manifest(format!("ext.{name}: {err}")))?;
+            contexts.push((extension, ctx));
+        }
+        Ok(contexts)
+    }
+
+    fn parse_wit_names(&self, names: &[String]) -> Result<BTreeSet<WitInterfaceRef>, NodeError> {
+        names
+            .iter()
+            .map(|name| {
+                WitInterfaceRef::parse(name).map_err(|err| {
+                    NodeError::Manifest(format!(
+                        "extension declares an invalid WIT interface `{name}`: {err}"
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    fn extension_wit_sets(
+        &self,
+    ) -> Result<(BTreeSet<WitInterfaceRef>, BTreeSet<WitInterfaceRef>), NodeError> {
+        let mut imports = BTreeSet::new();
+        let mut exports = BTreeSet::new();
+        for extension in self.extensions() {
+            imports.extend(self.parse_wit_names(&extension.wit_imports())?);
+            exports.extend(self.parse_wit_names(&extension.wit_exports())?);
+        }
+        Ok((imports, exports))
+    }
+
     /// Resolves an `instance.toml` against the stored App revision, staged
     /// component metadata, and WIT allowlist.
     pub fn resolve_instance(&self, instance_toml: &str) -> Result<ResolvedInstance, NodeError> {
@@ -372,8 +595,24 @@ impl Node {
         let compiled = self.compiled_for(&wasm_digest, &revision.wasm_path)?;
         let interfaces = self.interfaces_for(&wasm_digest, &compiled);
         let contract = contract_from_interfaces(&interfaces)?;
+        let extension_contexts = self.extension_contexts_for(&instance)?;
+        let component_imports: Vec<String> =
+            contract.imports.iter().map(ToString::to_string).collect();
+        let component_exports: Vec<String> =
+            contract.exports.iter().map(ToString::to_string).collect();
+        let mut allowed_extension_imports = BTreeSet::new();
+        let mut allowed_extension_exports = BTreeSet::new();
+        for (extension, ctx) in &extension_contexts {
+            extension
+                .validate_instance_contract(ctx, &component_imports, &component_exports)
+                .map_err(|err| NodeError::Manifest(format!("ext.{}: {err}", ctx.extension_id)))?;
+            allowed_extension_imports.extend(self.parse_wit_names(&extension.wit_imports())?);
+            allowed_extension_exports.extend(self.parse_wit_names(&extension.wit_exports())?);
+        }
         let policy = WitPolicy {
             http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
+            allowed_extension_imports,
+            allowed_extension_exports,
             ..WitPolicy::default()
         };
         validate_component_wit(&contract, &policy)
@@ -391,6 +630,7 @@ impl Node {
             capabilities,
             fingerprint,
             compiled,
+            extension_contexts,
         })
     }
 
@@ -487,8 +727,11 @@ impl Node {
             .map_err(|e| NodeError::Manifest(format!("failed to compile component: {e}")))?;
         let interfaces = self.runtime.inspect_compiled(&compiled);
         let contract = contract_from_interfaces(&interfaces)?;
+        let (allowed_extension_imports, allowed_extension_exports) = self.extension_wit_sets()?;
         let policy = WitPolicy {
             http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
+            allowed_extension_imports,
+            allowed_extension_exports,
             ..WitPolicy::default()
         };
         validate_component_wit(&contract, &policy)
@@ -543,8 +786,41 @@ impl Node {
         if plan.requires_approval && approval.is_none() {
             return Err(NodeError::ApprovalRequired);
         }
-        let now = now_micros();
         let instance_id = resolved.instance.instance.id.clone();
+        let exists = self
+            .with_store(|store| store.load_instance(&instance_id))?
+            .is_some();
+        let previous_capabilities = match self
+            .with_store(|store| store.load_instance_capabilities(&instance_id))?
+        {
+            Some(record) => serde_json::from_str::<EffectiveCapabilities>(
+                &record.capabilities_json,
+            )
+            .map_err(|e| NodeError::Serialization(format!("stored capability baseline: {e}")))?,
+            None => EffectiveCapabilities::default(),
+        };
+        let extension_changed = resolved
+            .capabilities
+            .extensions
+            .iter()
+            .any(|(id, config)| previous_capabilities.extensions.get(id) != Some(config));
+        if !exists || self.is_stopped(&instance_id) || extension_changed {
+            for (extension, ctx) in &resolved.extension_contexts {
+                extension.check_provisioned(ctx).await.map_err(|err| {
+                    NodeError::ExtensionUnavailable {
+                        extension: ctx.extension_id.to_string(),
+                        reason: err.to_string(),
+                    }
+                })?;
+                if let Some(reason) = extension.health().reason() {
+                    return Err(NodeError::ExtensionUnavailable {
+                        extension: ctx.extension_id.to_string(),
+                        reason: format!("{}: {}", reason.code, reason.message),
+                    });
+                }
+            }
+        }
+        let now = now_micros();
         let committed_control = self
             .control
             .ensure_initial_owner(&instance_id, &self.node_id, UnixMicros::new(now as u64))
@@ -579,6 +855,7 @@ impl Node {
             if let Some(approval_record) = &approval_record {
                 store.record_capability_approval(approval_record)?;
             }
+            store.set_setting(&stopped_setting_key(&instance_id), "0")?;
             Ok::<_, systemw_store::StoreError>(())
         })?;
         // Re-applying replaces any resident (`simple`) execution of the old
@@ -603,6 +880,7 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&instance_id);
+        self.stop_extension_triggers(&instance_id);
         Ok(plan)
     }
 
@@ -663,6 +941,12 @@ impl Node {
     pub fn secret_set(&self, name: &str, value: &[u8]) -> Result<(), NodeError> {
         self.with_store(|store| store.secret_set(name, value))?;
         Ok(())
+    }
+
+    /// Reads a node-local Secret for extension-internal use. Never exposed
+    /// through the management API.
+    pub fn secret_get(&self, name: &str) -> Result<Option<Vec<u8>>, NodeError> {
+        Ok(self.with_store(|store| store.secret_get(name))?)
     }
 
     /// Lists node-local Secret names.
@@ -863,7 +1147,7 @@ impl Node {
         resolved: &ResolvedInstance,
         invocation: TriggerInvocation,
     ) -> Result<NodeRunSummary, NodeError> {
-        self.execute_invocation_with_drain(resolved, invocation, None)
+        self.execute_invocation_with_drain(resolved, invocation, None, Arc::new(BTreeSet::new()))
             .await
     }
 
@@ -872,9 +1156,14 @@ impl Node {
         resolved: &ResolvedInstance,
         invocation: TriggerInvocation,
         drain: Option<Arc<std::sync::atomic::AtomicBool>>,
+        internal_chain: Arc<BTreeSet<InstanceId>>,
     ) -> Result<NodeRunSummary, NodeError> {
         self.ensure_capabilities_covered(resolved)?;
         let instance_id = resolved.instance.instance.id.clone();
+        let runtime_config = self.runtime.config().clone();
+        let lock_wait = runtime_config
+            .invocation_timeout
+            .max(Duration::from_millis(1));
         let lock = {
             let mut locks = self
                 .instance_locks
@@ -886,7 +1175,18 @@ impl Node {
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
-        let _guard = lock.lock().await;
+        let _guard = tokio::time::timeout(lock_wait, lock.lock())
+            .await
+            .map_err(|_| {
+                NodeError::TriggerFailed(format!(
+                    "timed out waiting for instance `{instance_id}` invocation lock"
+                ))
+            })?;
+        if self.is_stopped(&instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
         let epoch = self.current_epoch(&instance_id).await?;
         let lease_until = self
             .with_store(|store| store.load_control(&instance_id))?
@@ -906,9 +1206,12 @@ impl Node {
         let remaining = lease_until.get().saturating_sub(now_micros().max(0) as u64);
         let renew_interval =
             std::time::Duration::from_micros((remaining / 3).clamp(20_000, 5_000_000));
-        let lease_keeper =
-            self.spawn_lease_keeper(&instance_id, epoch, lease_fence, renew_interval);
-        let runtime_config = self.runtime.config().clone();
+        let mut lease_keeper = LeaseKeeperGuard::new(self.spawn_lease_keeper(
+            &instance_id,
+            epoch,
+            lease_fence,
+            renew_interval,
+        ));
         let mut config = RunConfig::new(
             instance_id.clone(),
             epoch,
@@ -921,6 +1224,27 @@ impl Node {
         config.committed_alarm = committed_alarm;
         config.config = resolved.instance.config.clone();
         config.http_policy = http_policy;
+        if let Some(weak) = self.self_ref.get() {
+            let mut chain = (*internal_chain).clone();
+            chain.insert(instance_id.clone());
+            config.internal_http = Some(Arc::new(NodeInternalHttpRouter {
+                node: weak.clone(),
+                caller: instance_id.clone(),
+                chain: Arc::new(chain),
+            }));
+        }
+        let mut registry = ExtensionCapabilities::new();
+        for (extension, ctx) in &resolved.extension_contexts {
+            extension
+                .register_capabilities(ctx, &mut registry)
+                .map_err(|err| {
+                    NodeError::TriggerFailed(format!(
+                        "extension `{}` capability registration failed: {err}",
+                        ctx.extension_id
+                    ))
+                })?;
+        }
+        config.content_provider = registry.content_provider();
         if let Some(drain) = drain {
             config.drain_requested = drain;
         }
@@ -966,6 +1290,30 @@ impl Node {
             http_events: outcome.http_events,
             http_response: outcome.http_response,
         })
+    }
+
+    /// Executes a host-managed Harmion subscribe event for one instance.
+    pub async fn run_extension_subscribe(
+        &self,
+        instance_id: &InstanceId,
+        event: SubscribeEvent,
+    ) -> Result<NodeRunSummary, NodeError> {
+        if self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is stopped"
+            )));
+        }
+        let record = self
+            .with_store(|store| store.load_instance(instance_id))?
+            .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
+        let resolved = self.resolve_instance(&record.manifest_toml)?;
+        if !contract_has_export(&resolved.contract, "harmion", "subscribe", "trigger") {
+            return Err(NodeError::Conflict(
+                "component does not export `harmion:subscribe/trigger@0.1.0`".to_owned(),
+            ));
+        }
+        self.execute_invocation(&resolved, TriggerInvocation::Subscribe(event))
+            .await
     }
 
     /// Executes a configured named oneshot trigger.
@@ -1095,6 +1443,16 @@ impl Node {
         instance_id: &InstanceId,
         request: HttpRequestData,
     ) -> Result<NodeRunSummary, NodeError> {
+        self.handle_http_with_chain(instance_id, request, Arc::new(BTreeSet::new()))
+            .await
+    }
+
+    async fn handle_http_with_chain(
+        &self,
+        instance_id: &InstanceId,
+        request: HttpRequestData,
+        internal_chain: Arc<BTreeSet<InstanceId>>,
+    ) -> Result<NodeRunSummary, NodeError> {
         if self.is_stopped(instance_id) {
             return Err(NodeError::Conflict(format!(
                 "instance `{instance_id}` is stopped"
@@ -1123,8 +1481,13 @@ impl Node {
                 "component does not export `wasi:http/handler`".to_owned(),
             ));
         }
-        self.execute_invocation(&resolved, TriggerInvocation::Http(request))
-            .await
+        self.execute_invocation_with_drain(
+            &resolved,
+            TriggerInvocation::Http(request),
+            None,
+            internal_chain,
+        )
+        .await
     }
 
     pub(crate) fn is_stopped(&self, instance_id: &InstanceId) -> bool {
@@ -1179,5 +1542,47 @@ impl Node {
             .into_iter()
             .filter(|record| &record.app_id == app_id)
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(name: &str) -> InstanceId {
+        InstanceId::parse(name).unwrap()
+    }
+
+    #[test]
+    fn internal_wait_graph_detects_simultaneous_mutual_calls() {
+        let a = instance("a");
+        let b = instance("b");
+        let c = instance("c");
+        let mut waits: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+        // A is already waiting for B.
+        waits.insert(a.clone(), vec![b.clone()]);
+        // B calling A would close the cycle.
+        assert!(internal_wait_creates_cycle(&waits, &b, &a));
+        // A fan-out call from A to C is not a cycle.
+        assert!(!internal_wait_creates_cycle(&waits, &a, &c));
+        // B calling C is allowed; C calling A closes a longer cycle.
+        assert!(!internal_wait_creates_cycle(&waits, &b, &c));
+        waits.insert(b.clone(), vec![c.clone()]);
+        assert!(internal_wait_creates_cycle(&waits, &c, &a));
+        // Dropping the wait guard removes only its own edge, preserving a
+        // parallel internal call from the same caller.
+        let table = Arc::new(Mutex::new(waits));
+        let guard = InternalWaitGuard {
+            waits: Arc::clone(&table),
+            caller: a.clone(),
+            target: b.clone(),
+        };
+        table
+            .lock()
+            .unwrap()
+            .insert(a.clone(), vec![b.clone(), c.clone()]);
+        drop(guard);
+        assert_eq!(table.lock().unwrap().get(&a), Some(&vec![c.clone()]));
+        assert!(table.lock().unwrap().contains_key(&b));
     }
 }

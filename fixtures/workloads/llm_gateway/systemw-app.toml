@@ -1,0 +1,7 @@
+# Reference llm-gateway app. The checked-in guest performs deterministic
+# classification and needs no outgoing network. A production gateway adds its
+# external HTTPS allowlist and Secret header rules here; the router's
+# capability set does not change.
+[app]
+id = "llm-gateway-ref"
+wasm = "llm_gateway.wasm"

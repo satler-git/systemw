@@ -1,0 +1,19 @@
+[instance]
+id = "billing-collector"
+app = "billing-collector"
+consistency = "strict"
+
+[config]
+billing_worker_url = "https://billing-worker.example.com/billing"
+
+[secrets]
+# Maps the app Secret slot to a node-local Secret registered on this node
+# (`systemw secret set billing-worker-token`). Credentials are never synced.
+BILLING_WORKER_TOKEN = "billing-worker-token"
+
+[ext.harmion]
+
+[triggers.scheduled.poll]
+cron = "*/5 * * * *"
+
+[triggers.oneshot.poll]

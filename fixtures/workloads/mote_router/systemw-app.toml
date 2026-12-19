@@ -1,0 +1,11 @@
+# The Mote router only talks to the local llm-gateway instance; it has no
+# external network allowlist and no Secrets.
+[app]
+id = "mote-router"
+wasm = "mote_router.wasm"
+
+[config]
+required = ["llm_gateway_url"]
+
+[capabilities]
+http_outgoing = ["http://llm-gateway.systemw.internal/*"]
