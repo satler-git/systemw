@@ -237,6 +237,34 @@ const ALLOWED_CLI_INTERFACES: &[&str] = &[
     "terminal-stderr",
 ];
 
+/// WIT namespace of the standard `systemw:trigger/*` export interfaces.
+pub const TRIGGER_NAMESPACE: &str = "systemw";
+/// WIT package of the standard `systemw:trigger/*` export interfaces.
+pub const TRIGGER_PACKAGE: &str = "trigger";
+/// Exact WIT version of every standard `systemw:trigger/*` export.
+pub const TRIGGER_VERSION: &str = "0.1.0";
+/// Interface name of the `systemw:trigger/scheduled` export.
+pub const TRIGGER_SCHEDULED_INTERFACE: &str = "scheduled";
+/// Interface name of the `systemw:trigger/oneshot` export.
+pub const TRIGGER_ONESHOT_INTERFACE: &str = "oneshot";
+/// Interface name of the `systemw:trigger/simple` export.
+pub const TRIGGER_SIMPLE_INTERFACE: &str = "simple";
+/// Interface name of the `systemw:trigger/alarm` export.
+pub const TRIGGER_ALARM_INTERFACE: &str = "alarm";
+
+/// Interface names of the standard `systemw:trigger/*` exports.
+///
+/// Single source for the exact-version allowlist in
+/// [`is_allowed_standard_export`] and for the version-ignoring routing in
+/// `systemw_node::TriggerKind::wit_export`, so the WIT names are maintained
+/// once.
+pub const STANDARD_TRIGGER_EXPORTS: &[&str] = &[
+    TRIGGER_SCHEDULED_INTERFACE,
+    TRIGGER_ONESHOT_INTERFACE,
+    TRIGGER_SIMPLE_INTERFACE,
+    TRIGGER_ALARM_INTERFACE,
+];
+
 fn is_allowed_standard_import(interface: &WitInterfaceRef, policy: &WitPolicy) -> bool {
     if interface.is_exact("systemw", "state", "state", "0.1.0")
         || interface.is_exact("systemw", "alarm", "alarm", "0.1.0")
@@ -276,10 +304,9 @@ fn is_allowed_standard_import(interface: &WitInterfaceRef, policy: &WitPolicy) -
 }
 
 fn is_allowed_standard_export(interface: &WitInterfaceRef) -> bool {
-    interface.is_exact("systemw", "trigger", "scheduled", "0.1.0")
-        || interface.is_exact("systemw", "trigger", "oneshot", "0.1.0")
-        || interface.is_exact("systemw", "trigger", "simple", "0.1.0")
-        || interface.is_exact("systemw", "trigger", "alarm", "0.1.0")
+    STANDARD_TRIGGER_EXPORTS
+        .iter()
+        .any(|name| interface.is_exact(TRIGGER_NAMESPACE, TRIGGER_PACKAGE, name, TRIGGER_VERSION))
         || (interface.is("wasi", "http", "handler") && interface.matches_semver_family(0, 3))
 }
 
@@ -340,7 +367,12 @@ pub fn validate_component_wit(
 
     let mut has_simple = false;
     for interface in &contract.exports {
-        if interface.is_exact("systemw", "trigger", "simple", "0.1.0") {
+        if interface.is_exact(
+            TRIGGER_NAMESPACE,
+            TRIGGER_PACKAGE,
+            TRIGGER_SIMPLE_INTERFACE,
+            TRIGGER_VERSION,
+        ) {
             has_simple = true;
         }
         let allowed = is_allowed_standard_export(interface)
@@ -544,5 +576,22 @@ mod tests {
             ..WitPolicy::default()
         };
         validate_component_wit(&c, &policy).unwrap();
+    }
+
+    #[test]
+    fn standard_trigger_exports_are_the_versioned_systemw_trigger_set() {
+        assert_eq!(STANDARD_TRIGGER_EXPORTS.len(), 4);
+        for name in STANDARD_TRIGGER_EXPORTS {
+            let interface = iface(&format!(
+                "{TRIGGER_NAMESPACE}:{TRIGGER_PACKAGE}/{name}@{TRIGGER_VERSION}"
+            ));
+            assert!(
+                is_allowed_standard_export(&interface),
+                "`{interface}` should be allowed"
+            );
+        }
+        assert!(!is_allowed_standard_export(&iface(
+            "systemw:trigger/scheduled@0.2.0"
+        )));
     }
 }

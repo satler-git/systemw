@@ -48,7 +48,7 @@ pub struct NodeRunSummary {
 }
 
 /// Maximum number of distinct instances in one internal mesh call chain.
-const MAX_INTERNAL_HTTP_HOPS: usize = 8;
+pub(crate) const MAX_INTERNAL_HTTP_HOPS: usize = 8;
 
 /// `approved_by` marker recorded when an apply needs no explicit approval
 /// because the effective capability set did not grow (systemw.md §3.5). It is
@@ -1172,11 +1172,15 @@ impl Node {
             .config()
             .invocation_timeout
             .max(std::time::Duration::from_millis(1));
+        // The connect ceiling is a named constant in `crate::config` rather
+        // than a `NodeConfig`/`RuntimeConfig` field; see
+        // `DEFAULT_HTTP_CONNECT_TIMEOUT` for why. The default is unchanged.
         OutgoingHttpPolicy::new(patterns, rules)
             .map_err(NodeError::Manifest)
             .map(|policy| {
                 policy.with_timeouts(HttpTimeouts {
-                    connect: invocation_timeout.min(std::time::Duration::from_secs(10)),
+                    connect: invocation_timeout
+                        .min(crate::config::DEFAULT_HTTP_CONNECT_TIMEOUT),
                     total: invocation_timeout,
                 })
             })
@@ -1424,8 +1428,14 @@ impl Node {
             .runtime_http_policy(resolved)?
             .with_lease_fence(Arc::clone(&lease_fence));
         let remaining = lease_until.get().saturating_sub(now_micros().max(0) as u64);
+        // Bounds are named constants in `crate::config` (see
+        // `DEFAULT_HTTP_CONNECT_TIMEOUT` for why they are not `NodeConfig`
+        // fields). The defaults are unchanged.
         let renew_interval =
-            std::time::Duration::from_micros((remaining / 3).clamp(20_000, 5_000_000));
+            std::time::Duration::from_micros((remaining / 3).clamp(
+                crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MIN.as_micros() as u64,
+                crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MAX.as_micros() as u64,
+            ));
         let mut lease_keeper = LeaseKeeperGuard::new(self.spawn_lease_keeper(
             &instance_id,
             epoch,

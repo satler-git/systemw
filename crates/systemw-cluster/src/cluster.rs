@@ -57,6 +57,26 @@ pub struct ClusterConfig {
     /// rather than failing on the first RPC timeout: a transiently slow leader
     /// must not leave a node permanently unable to start.
     pub join_timeout: Duration,
+    /// Budget for one control-plane RPC round trip. Defaults to
+    /// [`crate::transport::RPC_TIMEOUT`] (15 s).
+    pub rpc_timeout: Duration,
+    /// Budget for [`ClusterNode::bootstrap`] to wait for a known leader.
+    pub bootstrap_leader_timeout: Duration,
+    /// Budget to discover the leader before forwarding a membership change or
+    /// a forced handoff release to it.
+    pub leader_forward_timeout: Duration,
+    /// Overall deadline for one client write (`propose`) attempt loop.
+    pub propose_timeout: Duration,
+    /// Overall deadline for one linearizable control-state read.
+    pub linearizable_read_timeout: Duration,
+    /// Overall budget for one [`ClusterNode::request_handoff`] call.
+    pub handoff_timeout: Duration,
+    /// Budget for a peer to acknowledge one replicated checkpoint or snapshot.
+    pub replication_ack_timeout: Duration,
+    /// Budget for opening a blob connection while staging a handoff.
+    pub blob_connect_timeout: Duration,
+    /// Budget for a whole blob transfer while staging a handoff.
+    pub blob_transfer_timeout: Duration,
     /// Static peer list.
     pub peers: Vec<PeerConfig>,
     /// Optional fixed Iroh secret key (32 bytes). When absent a key is
@@ -89,6 +109,15 @@ impl ClusterConfig {
             max_skew_micros: 1_000_000,
             proxy_hold_timeout: Duration::from_secs(5),
             join_timeout: Duration::from_secs(90),
+            rpc_timeout: RPC_TIMEOUT,
+            bootstrap_leader_timeout: Duration::from_secs(10),
+            leader_forward_timeout: Duration::from_secs(5),
+            propose_timeout: Duration::from_secs(10),
+            linearizable_read_timeout: Duration::from_secs(10),
+            handoff_timeout: Duration::from_secs(20),
+            replication_ack_timeout: Duration::from_secs(5),
+            blob_connect_timeout: crate::transport::BLOB_CONNECT_TIMEOUT,
+            blob_transfer_timeout: crate::transport::BLOB_TRANSFER_TIMEOUT,
             peers: Vec::new(),
             secret_key: None,
             snapshot_logs: None,
@@ -128,6 +157,56 @@ impl ClusterConfig {
     /// Sets the overall budget for [`ClusterNode::join`].
     pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
         self.join_timeout = timeout;
+        self
+    }
+
+    /// Sets the default budget for one control-plane RPC round trip.
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
+    }
+
+    /// Sets the budget for [`ClusterNode::bootstrap`] to wait for a leader.
+    pub fn with_bootstrap_leader_timeout(mut self, timeout: Duration) -> Self {
+        self.bootstrap_leader_timeout = timeout;
+        self
+    }
+
+    /// Sets the budget to discover the leader before forwarding a membership
+    /// change or a forced handoff release to it.
+    pub fn with_leader_forward_timeout(mut self, timeout: Duration) -> Self {
+        self.leader_forward_timeout = timeout;
+        self
+    }
+
+    /// Sets the overall deadline for one client write (`propose`).
+    pub fn with_propose_timeout(mut self, timeout: Duration) -> Self {
+        self.propose_timeout = timeout;
+        self
+    }
+
+    /// Sets the overall deadline for one linearizable control-state read.
+    pub fn with_linearizable_read_timeout(mut self, timeout: Duration) -> Self {
+        self.linearizable_read_timeout = timeout;
+        self
+    }
+
+    /// Sets the overall budget for one [`ClusterNode::request_handoff`] call.
+    pub fn with_handoff_timeout(mut self, timeout: Duration) -> Self {
+        self.handoff_timeout = timeout;
+        self
+    }
+
+    /// Sets the budget for a peer to acknowledge one replicated checkpoint.
+    pub fn with_replication_ack_timeout(mut self, timeout: Duration) -> Self {
+        self.replication_ack_timeout = timeout;
+        self
+    }
+
+    /// Sets the blob connection and whole-transfer budgets.
+    pub fn with_blob_timeouts(mut self, connect: Duration, transfer: Duration) -> Self {
+        self.blob_connect_timeout = connect;
+        self.blob_transfer_timeout = transfer;
         self
     }
 
@@ -499,7 +578,11 @@ impl ClusterNode {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let peers = Arc::new(PeerDirectory::new(peer_entries));
-        let transport = Arc::new(Transport::new(endpoint.clone(), peers, blobs));
+        let transport = Arc::new(
+            Transport::new(endpoint.clone(), peers, blobs)
+                .with_rpc_timeout(config.rpc_timeout)
+                .with_blob_timeouts(config.blob_connect_timeout, config.blob_transfer_timeout),
+        );
         let blobs_protocol = BlobsProtocol::new(&transport.blobs, None);
 
         let db = crate::raft::RaftDb::open(config.data_dir.join("raft.sqlite3"))?;
@@ -784,7 +867,8 @@ impl ClusterNode {
                 .await
                 .map_err(|error| ClusterError::Unavailable(format!("initialize raft: {error}")))?;
         }
-        self.wait_for_leader(Duration::from_secs(10)).await?;
+        self.wait_for_leader(self.config.bootstrap_leader_timeout)
+            .await?;
         Ok(())
     }
 
@@ -800,6 +884,8 @@ impl ClusterNode {
                     "timed out waiting for a Raft leader".to_owned(),
                 ));
             }
+            // The poll interval is an implementation detail of the wait loop,
+            // not a deployment threshold, so it is not configurable.
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
@@ -925,7 +1011,7 @@ impl ClusterNode {
     }
 
     async fn propose(&self, command: ControlCommand) -> Result<ControlReply, ClusterError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + self.config.propose_timeout;
         loop {
             if self.raft.is_leader() {
                 match self.propose_local(command.clone()).await {
@@ -967,6 +1053,7 @@ impl ClusterNode {
                     "no Raft leader or quorum available".to_owned(),
                 ));
             }
+            // Retry poll interval: an implementation detail, not a threshold.
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
@@ -976,7 +1063,7 @@ impl ClusterNode {
         &self,
         instance: &InstanceId,
     ) -> Result<Option<ControlState>, ClusterError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + self.config.linearizable_read_timeout;
         loop {
             if self.raft.is_leader() {
                 match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
@@ -1015,6 +1102,7 @@ impl ClusterNode {
                     "cannot reach a Raft leader for a linearizable read".to_owned(),
                 ));
             }
+            // Retry poll interval: an implementation detail, not a threshold.
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
@@ -1049,7 +1137,7 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.add_member_local(request).await;
         }
-        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
         self.transport
             .call::<_, ()>(&leader, ALPN_CONTROL, &ControlRequest::AddMember(request))
             .await
@@ -1137,7 +1225,7 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.remove_member_local(node_id).await;
         }
-        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
         self.transport
             .call::<_, ()>(
                 &leader,
@@ -1230,7 +1318,7 @@ impl ClusterNode {
         // is idempotent for a node that is already a member, so a retry after a
         // lost reply is safe.
         let deadline = tokio::time::Instant::now() + self.config.join_timeout;
-        let rpc_timeout = RPC_TIMEOUT.max(Duration::from_secs(30));
+        let rpc_timeout = self.config.rpc_timeout.max(Duration::from_secs(30));
         let mut attempts: u32 = 0;
         let response: JoinResponse = loop {
             attempts += 1;
@@ -1520,7 +1608,7 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.force_release_handoff_local(instance, new_owner).await;
         }
-        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
         let committed = self
             .transport
             .call::<_, CommittedControl>(
@@ -1665,7 +1753,7 @@ impl ClusterNode {
         instance: &InstanceId,
         target: Option<NodeId>,
     ) -> Result<CommittedControl, ClusterError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + self.config.handoff_timeout;
         loop {
             let state = self
                 .read_state_linearizable(instance)
@@ -1703,6 +1791,7 @@ impl ClusterNode {
                     "timed out requesting handoff from the owner".to_owned(),
                 ));
             }
+            // Retry poll interval: an implementation detail, not a threshold.
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -1761,12 +1850,13 @@ impl ClusterNode {
             alarm,
         };
         let transport = Arc::clone(&self.transport);
+        let ack_timeout = self.config.replication_ack_timeout;
         let futures = peers.into_iter().map(|peer| {
             let transport = Arc::clone(&transport);
             let request = request.clone();
             async move {
                 tokio::time::timeout(
-                    Duration::from_secs(5),
+                    ack_timeout,
                     transport.call::<_, ()>(&peer, ALPN_CONTROL, &request),
                 )
                 .await
@@ -1816,12 +1906,13 @@ impl ClusterNode {
             alarm,
         };
         let transport = Arc::clone(&self.transport);
+        let ack_timeout = self.config.replication_ack_timeout;
         let futures = peers.into_iter().map(|peer| {
             let transport = Arc::clone(&transport);
             let request = request.clone();
             async move {
                 tokio::time::timeout(
-                    Duration::from_secs(5),
+                    ack_timeout,
                     transport.call::<_, ()>(&peer, ALPN_CONTROL, &request),
                 )
                 .await

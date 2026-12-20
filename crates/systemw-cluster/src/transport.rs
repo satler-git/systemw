@@ -32,6 +32,12 @@ const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
 /// [`Transport::call_with_timeout`].
 pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Default budget for opening a blob connection during handoff staging.
+pub const BLOB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Default budget for a whole blob transfer.
+pub const BLOB_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Wire reply for every RPC. Successful payloads are bincode-encoded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireReply {
@@ -233,6 +239,12 @@ pub struct Transport {
     pub peers: Arc<PeerDirectory>,
     /// Content-addressed blob store backing the blobs ALPN.
     pub blobs: FsStore,
+    /// Default budget for one control-plane RPC round trip.
+    rpc_timeout: std::time::Duration,
+    /// Budget for opening a blob connection.
+    blob_connect_timeout: std::time::Duration,
+    /// Budget for a whole blob transfer.
+    blob_transfer_timeout: std::time::Duration,
 }
 
 impl Transport {
@@ -242,7 +254,27 @@ impl Transport {
             endpoint,
             peers,
             blobs,
+            rpc_timeout: RPC_TIMEOUT,
+            blob_connect_timeout: BLOB_CONNECT_TIMEOUT,
+            blob_transfer_timeout: BLOB_TRANSFER_TIMEOUT,
         }
+    }
+
+    /// Overrides the default budget for one control-plane RPC round trip.
+    pub fn with_rpc_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
+    }
+
+    /// Overrides the blob connection and whole-transfer budgets.
+    pub fn with_blob_timeouts(
+        mut self,
+        connect: std::time::Duration,
+        transfer: std::time::Duration,
+    ) -> Self {
+        self.blob_connect_timeout = connect;
+        self.blob_transfer_timeout = transfer;
+        self
     }
 
     /// Sends a framed RPC to `target` on `alpn` and decodes the reply.
@@ -267,7 +299,7 @@ impl Transport {
         alpn: &[u8],
         request: &T,
     ) -> Result<R, RpcCallError> {
-        self.call_with_timeout(target, fallback, alpn, request, RPC_TIMEOUT)
+        self.call_with_timeout(target, fallback, alpn, request, self.rpc_timeout)
             .await
     }
 
@@ -311,7 +343,7 @@ impl Transport {
     ) -> Result<WireReply, RpcCallError> {
         let addr = self.resolve_target(target, None)?;
         tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            self.rpc_timeout,
             send_request(&self.endpoint, addr, alpn, payload),
         )
         .await
@@ -379,7 +411,7 @@ impl Transport {
             .map(Ok)
             .unwrap_or_else(|| endpoint_addr_from_id(source.as_str()))?;
         let connection = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            self.blob_connect_timeout,
             self.endpoint.connect(addr, iroh_blobs::ALPN),
         )
         .await
@@ -387,7 +419,7 @@ impl Transport {
         .map_err(|error| ClusterError::Unavailable(format!("blob connection failed: {error}")))?;
         let progress = iroh_blobs::get::request::get_blob(connection, hash);
         let (bytes, _stats) = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
+            self.blob_transfer_timeout,
             progress.bytes_and_stats(),
         )
         .await
@@ -443,6 +475,9 @@ pub async fn send_request(
     alpn: &[u8],
     payload: &[u8],
 ) -> Result<WireReply, RpcCallError> {
+    // The connection-establishment slice of an RPC is kept below the whole-call
+    // budget on purpose: it is an implementation detail of `send_request`, not
+    // a deployment threshold, so it is not separately configurable.
     let connection = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         endpoint.connect(addr, alpn),

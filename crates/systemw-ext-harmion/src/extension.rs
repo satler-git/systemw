@@ -18,7 +18,7 @@ use crate::admin::{
     HarmionPendingSummary, HarmionStatus, OP_CONNECT_COMPLETE, OP_CONNECT_POLL, OP_CONNECT_START,
     OP_STATUS, manager_error_code,
 };
-use crate::config::{CONTENT_INTERFACE, HarmionConfig, SUBSCRIBE_TRIGGER_INTERFACE};
+use crate::config::{HarmionConfig, SUBSCRIBE_TRIGGER_INTERFACE};
 use crate::credentials::CredentialStore;
 use crate::manager::{HarmionManager, ManagerError};
 use crate::provider::HarmionContentProvider;
@@ -186,11 +186,11 @@ impl Extension for HarmionExtension {
     }
 
     fn wit_imports(&self) -> Vec<String> {
-        vec![CONTENT_INTERFACE.to_owned()]
+        crate::declared_wit().0
     }
 
     fn wit_exports(&self) -> Vec<String> {
-        vec![SUBSCRIBE_TRIGGER_INTERFACE.to_owned()]
+        crate::declared_wit().1
     }
 
     fn validate_config(&self, ctx: &ExtensionContext) -> Result<(), ExtensionError> {
@@ -328,5 +328,50 @@ impl Extension for HarmionExtension {
             OP_CONNECT_COMPLETE => self.admin_connect_complete().await,
             _ => return None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Credential store stub: the WIT declaration tests never touch secrets.
+    struct NullStore;
+
+    impl CredentialStore for NullStore {
+        fn get(&self, _name: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn set(&self, _name: &str, _value: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn remove(&self, _name: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn extension() -> HarmionExtension {
+        HarmionExtension {
+            id: ExtId::parse(EXTENSION_ID).expect("harmion is a valid extension id"),
+            manager: HarmionManager::new(Arc::new(NullStore)),
+        }
+    }
+
+    #[test]
+    fn wit_imports_and_exports_come_from_the_single_declaration() {
+        let (declared_imports, declared_exports) = crate::declared_wit();
+        let extension = extension();
+        assert_eq!(extension.wit_imports(), declared_imports);
+        assert_eq!(extension.wit_exports(), declared_exports);
+        assert_eq!(
+            extension.wit_imports(),
+            vec![crate::config::CONTENT_INTERFACE.to_owned()]
+        );
+        assert_eq!(
+            extension.wit_exports(),
+            vec![crate::config::SUBSCRIBE_TRIGGER_INTERFACE.to_owned()]
+        );
     }
 }

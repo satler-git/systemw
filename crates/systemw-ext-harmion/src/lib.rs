@@ -21,5 +21,7 @@ pub mod manager;
 pub mod provider;
 pub mod subscribe;
 
+pub use config::declared_wit;
+
 /// Extension identifier used in `[ext.<id>]` and `ext_state`.
 pub const EXTENSION_ID: &str = "harmion";

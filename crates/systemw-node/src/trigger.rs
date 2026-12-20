@@ -21,7 +21,10 @@ use std::fmt;
 
 use systemw_domain::{ExtId, NodeType, TriggerName};
 use systemw_protocol::manifest::InstanceManifest;
-use systemw_protocol::wit::{WitContract, WitInterfaceRef};
+use systemw_protocol::wit::{
+    TRIGGER_ALARM_INTERFACE, TRIGGER_NAMESPACE, TRIGGER_ONESHOT_INTERFACE, TRIGGER_PACKAGE,
+    TRIGGER_SCHEDULED_INTERFACE, TRIGGER_SIMPLE_INTERFACE, WitContract, WitInterfaceRef,
+};
 
 /// Fully qualified WIT export a trigger kind routes to.
 ///
@@ -127,10 +130,26 @@ impl TriggerKind {
     pub fn wit_export(&self) -> Option<WitExportName> {
         match self {
             Self::Http => Some(WitExportName::new("wasi", "http", "handler")),
-            Self::Scheduled => Some(WitExportName::new("systemw", "trigger", "scheduled")),
-            Self::Oneshot => Some(WitExportName::new("systemw", "trigger", "oneshot")),
-            Self::Simple => Some(WitExportName::new("systemw", "trigger", "simple")),
-            Self::Alarm => Some(WitExportName::new("systemw", "trigger", "alarm")),
+            Self::Scheduled => Some(WitExportName::new(
+                TRIGGER_NAMESPACE,
+                TRIGGER_PACKAGE,
+                TRIGGER_SCHEDULED_INTERFACE,
+            )),
+            Self::Oneshot => Some(WitExportName::new(
+                TRIGGER_NAMESPACE,
+                TRIGGER_PACKAGE,
+                TRIGGER_ONESHOT_INTERFACE,
+            )),
+            Self::Simple => Some(WitExportName::new(
+                TRIGGER_NAMESPACE,
+                TRIGGER_PACKAGE,
+                TRIGGER_SIMPLE_INTERFACE,
+            )),
+            Self::Alarm => Some(WitExportName::new(
+                TRIGGER_NAMESPACE,
+                TRIGGER_PACKAGE,
+                TRIGGER_ALARM_INTERFACE,
+            )),
             Self::Extension(_) => None,
         }
     }

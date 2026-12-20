@@ -18,8 +18,35 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 100;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Configurable limits for the local Surface HTTP entry.
+#[derive(Debug, Clone, Copy)]
+pub struct SurfaceLimits {
+    /// Maximum bytes of the request line plus headers.
+    pub max_header_bytes: usize,
+    /// Maximum number of request headers.
+    pub max_headers: usize,
+    /// Maximum `content-length` accepted for a request body.
+    pub max_body_bytes: usize,
+    /// Budget for reading the request headers.
+    pub header_timeout: Duration,
+    /// Budget for reading one request-body chunk.
+    pub body_timeout: Duration,
+}
+
+impl Default for SurfaceLimits {
+    fn default() -> Self {
+        Self {
+            max_header_bytes: MAX_HEADER_BYTES,
+            max_headers: MAX_HEADERS,
+            max_body_bytes: MAX_BODY_BYTES,
+            header_timeout: Duration::from_secs(5),
+            body_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
 /// Serves Surface connections until the listener fails or the task is aborted.
-pub async fn serve(listener: TcpListener, node: Arc<Node>, port: u16) {
+pub async fn serve(listener: TcpListener, node: Arc<Node>, port: u16, limits: SurfaceLimits) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -28,7 +55,7 @@ pub async fn serve(listener: TcpListener, node: Arc<Node>, port: u16) {
                 }
                 let node = Arc::clone(&node);
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, node, port).await {
+                    if let Err(err) = handle_connection(stream, node, port, limits).await {
                         tracing::debug!(error = %err, "surface connection ended");
                     }
                 });
@@ -99,7 +126,10 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &'static str)> {
+async fn read_request(
+    stream: &mut TcpStream,
+    limits: &SurfaceLimits,
+) -> Result<IncomingRequest, (u16, &'static str)> {
     let mut buffer = Vec::new();
     let header_end;
     let read_future = async {
@@ -107,7 +137,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &
             if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
                 return Ok(());
             }
-            if buffer.len() >= MAX_HEADER_BYTES {
+            if buffer.len() >= limits.max_header_bytes {
                 return Err((431, "request headers too large"));
             }
             let mut chunk = [0u8; 4096];
@@ -119,12 +149,12 @@ async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &
                 return Err((400, "connection closed before headers completed"));
             }
             buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > MAX_HEADER_BYTES {
+            if buffer.len() > limits.max_header_bytes {
                 return Err((431, "request headers too large"));
             }
         }
     };
-    match tokio::time::timeout(Duration::from_secs(5), read_future).await {
+    match tokio::time::timeout(limits.header_timeout, read_future).await {
         Err(_) => return Err((408, "request timed out")),
         Ok(Err(err)) => return Err(err),
         Ok(Ok(())) => {}
@@ -162,7 +192,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &
         if line.is_empty() {
             break;
         }
-        if headers.len() >= MAX_HEADERS {
+        if headers.len() >= limits.max_headers {
             return Err((431, "too many request headers"));
         }
         let Some((name, value)) = line.split_once(':') else {
@@ -201,7 +231,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &
             .map_err(|_| (400, "invalid content-length"))?,
         None => 0,
     };
-    if content_length > MAX_BODY_BYTES {
+    if content_length > limits.max_body_bytes {
         return Err((413, "request body too large"));
     }
     let mut body = buffer[header_end..].to_vec();
@@ -210,7 +240,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<IncomingRequest, (u16, &
     }
     while body.len() < content_length {
         let mut chunk = vec![0u8; (content_length - body.len()).min(64 * 1024)];
-        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
+        let read = tokio::time::timeout(limits.body_timeout, stream.read(&mut chunk))
             .await
             .map_err(|_| (408, "request body timed out"))?
             .map_err(|_| (400, "failed to read request body"))?;
@@ -339,8 +369,9 @@ async fn handle_connection(
     mut stream: TcpStream,
     node: Arc<Node>,
     port: u16,
+    limits: SurfaceLimits,
 ) -> Result<(), std::io::Error> {
-    let request = match read_request(&mut stream).await {
+    let request = match read_request(&mut stream, &limits).await {
         Ok(request) => request,
         Err((status, message)) => {
             write_response(&mut stream, SurfaceResponse::text(status, message)).await?;

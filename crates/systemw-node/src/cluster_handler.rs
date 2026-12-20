@@ -24,7 +24,7 @@ use systemw_store::{CapabilityApprovalRecord, InstanceCapabilitiesRecord, Instan
 
 use crate::clock::now_micros;
 use crate::node::{Node, NodeError, stopped_setting_key};
-use crate::service::ResolvedInstance;
+use crate::service::{MAX_INTERNAL_HTTP_HOPS, ResolvedInstance};
 use crate::trigger::{TriggerKind, configured_triggers};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1118,6 +1118,11 @@ impl Node {
 
     /// Periodic cluster maintenance: activation/handoff recovery, idle lease
     /// renewal, health-driven migration and failure takeover.
+    ///
+    /// The 500 ms quick-read timeout and the 1 s / 2 s resync backoffs below are
+    /// poll/backoff details of this maintenance loop rather than deployment
+    /// thresholds, so they stay literals (the daemon's tick interval that drives
+    /// the loop *is* configurable, via `--tick-interval-ms`).
     pub async fn maintain_cluster(self: &Arc<Self>) {
         let Some(cluster) = self.cluster() else {
             return;
@@ -1499,7 +1504,7 @@ impl Node {
         request: ProxyRequest,
     ) -> Result<ProxyResponse, String> {
         let instance_id = request.instance_id.clone();
-        if request.chain.len() >= 8 || request.chain.contains(&instance_id) {
+        if request.chain.len() >= MAX_INTERNAL_HTTP_HOPS || request.chain.contains(&instance_id) {
             return Err("internal mesh routing loop or hop limit".to_owned());
         }
         let mut chain: BTreeSet<InstanceId> = request.chain.into_iter().collect();

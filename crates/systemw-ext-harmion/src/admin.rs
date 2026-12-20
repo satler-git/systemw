@@ -145,7 +145,10 @@ mod tests {
         assert!(!json.contains("health_message"));
         assert!(!json.contains("verification_url"));
         assert!(json.contains("\"health_code\":\"ok\""));
-        assert_eq!(serde_json::from_str::<HarmionStatus>(&json).unwrap(), status);
+        assert_eq!(
+            serde_json::from_str::<HarmionStatus>(&json).unwrap(),
+            status
+        );
     }
 
     #[test]

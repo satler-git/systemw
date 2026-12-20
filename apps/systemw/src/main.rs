@@ -26,7 +26,9 @@ use systemw_protocol::admin::{
 };
 use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
 use systemw_protocol::manifest::{AppManifest, parse_app_manifest};
-use systemw_protocol::wit::{WitContract, WitInterfaceRef, WitPolicy, validate_component_wit};
+use systemw_protocol::wit::{
+    WitContract, WitInterfaceRef, WitPolicy, WitPolicyError, validate_component_wit,
+};
 use systemw_runtime::{Runtime, RuntimeConfig};
 
 #[derive(Debug, Parser)]
@@ -106,6 +108,11 @@ enum AppCommand {
         /// Path to `systemw-app.toml`.
         #[arg(long, default_value = "systemw-app.toml")]
         manifest: PathBuf,
+        /// Bundled Extension to allow when validating the component
+        /// (repeatable). Defaults to every Extension the target daemon
+        /// registers, or every bundled Extension when it is unreachable.
+        #[arg(long = "allow-extension")]
+        allow_extension: Vec<String>,
     },
     /// Build (unless --no-build) and publish a new App revision.
     Publish {
@@ -115,6 +122,11 @@ enum AppCommand {
         /// Skip the `[build].command` step and publish existing artifacts.
         #[arg(long)]
         no_build: bool,
+        /// Bundled Extension to allow when validating the component
+        /// (repeatable). Defaults to every Extension the target daemon
+        /// registers, or every bundled Extension when it is unreachable.
+        #[arg(long = "allow-extension")]
+        allow_extension: Vec<String>,
     },
 }
 
@@ -260,8 +272,12 @@ async fn main() -> Result<()> {
             trigger,
         } => dev(instance, app_manifest, trigger).await,
         Command::App { command } => match command {
-            AppCommand::Build { manifest } => {
-                let built = build_app(&manifest, true)?;
+            AppCommand::Build {
+                manifest,
+                allow_extension,
+            } => {
+                let allowlist = resolve_extension_allowlist(cli.socket, &allow_extension).await?;
+                let built = build_app(&manifest, true, &allowlist)?;
                 println!(
                     "built app `{}` ({}) digest {}",
                     built.app.app.id,
@@ -270,8 +286,14 @@ async fn main() -> Result<()> {
                 );
                 Ok(())
             }
-            AppCommand::Publish { manifest, no_build } => {
-                app_publish(cli.socket, &manifest, !no_build).await
+            AppCommand::Publish {
+                manifest,
+                no_build,
+                allow_extension,
+            } => {
+                let allowlist =
+                    resolve_extension_allowlist(cli.socket.clone(), &allow_extension).await?;
+                app_publish(cli.socket, &manifest, !no_build, &allowlist).await
             }
         },
         Command::Instance { command } => instance_command(cli.socket, command).await,
@@ -314,7 +336,247 @@ struct BuiltApp {
     digest: ContentDigest,
 }
 
-fn validate_app_component(app: &AppManifest, wasm: &[u8]) -> Result<()> {
+/// One Extension bundled into this CLI build and its declared WIT interfaces.
+struct BundledExtension {
+    id: &'static str,
+    imports: Vec<String>,
+    exports: Vec<String>,
+}
+
+/// Every Extension bundled into this CLI build.
+///
+/// Adding an Extension here is all the CLI needs: it reuses the Extension's own
+/// [`declared_wit`](systemw_ext_harmion::declared_wit) instead of keeping a
+/// second hardcoded interface list that can drift from the node.
+fn bundled_extensions() -> Vec<BundledExtension> {
+    let (imports, exports) = systemw_ext_harmion::declared_wit();
+    vec![BundledExtension {
+        id: systemw_ext_harmion::EXTENSION_ID,
+        imports,
+        exports,
+    }]
+}
+
+/// Extension WIT interfaces allowed by one `app build` / `app publish` run.
+///
+/// The allowlist is passed into [`validate_app_component`] explicitly, so the
+/// policy is visible at the call site rather than hardcoded in the validator.
+#[derive(Debug)]
+struct ExtensionAllowlist {
+    imports: BTreeSet<WitInterfaceRef>,
+    exports: BTreeSet<WitInterfaceRef>,
+    /// Bundled Extensions whose declarations are allowed.
+    included: Vec<&'static str>,
+    /// Bundled Extensions excluded because the target daemon does not register
+    /// them.
+    excluded: Vec<&'static str>,
+    /// Provenance of the policy, for diagnostics.
+    origin: String,
+}
+
+impl ExtensionAllowlist {
+    fn new(
+        included: Vec<&BundledExtension>,
+        excluded: Vec<&BundledExtension>,
+        origin: String,
+    ) -> Result<Self> {
+        let mut imports = BTreeSet::new();
+        let mut exports = BTreeSet::new();
+        for extension in &included {
+            imports.extend(parse_declared_wit(extension.id, &extension.imports)?);
+            exports.extend(parse_declared_wit(extension.id, &extension.exports)?);
+        }
+        Ok(Self {
+            imports,
+            exports,
+            included: included.iter().map(|extension| extension.id).collect(),
+            excluded: excluded.iter().map(|extension| extension.id).collect(),
+            origin,
+        })
+    }
+
+    /// The valid Extension interface sets, for an error message.
+    fn allowed_interfaces(&self) -> String {
+        let imports: Vec<String> = self.imports.iter().map(ToString::to_string).collect();
+        let exports: Vec<String> = self.exports.iter().map(ToString::to_string).collect();
+        format!(
+            "allowed Extension imports: [{}]; allowed Extension exports: [{}] (allowed Extensions: [{}]; {})",
+            imports.join(", "),
+            exports.join(", "),
+            self.included.join(", "),
+            self.origin
+        )
+    }
+
+    /// Turns a WIT policy violation into an actionable error: which interface
+    /// was rejected, why, and which Extension set was valid.
+    fn explain(&self, error: WitPolicyError) -> anyhow::Error {
+        let interface = match &error {
+            WitPolicyError::DisallowedImport(interface)
+            | WitPolicyError::DisallowedExport(interface) => Some(interface),
+            _ => None,
+        };
+        let mut message = format!("WIT policy violation: {error}");
+        if let Some(interface) = interface {
+            match bundled_interface_owner(interface) {
+                Some(owner) if self.excluded.contains(&owner) => message.push_str(&format!(
+                    "\n  `{interface}` is declared by bundled Extension `{owner}`, which the target daemon does not register."
+                )),
+                Some(owner) if !self.included.contains(&owner) => message.push_str(&format!(
+                    "\n  `{interface}` is declared by bundled Extension `{owner}`, which this build does not allow."
+                )),
+                _ => {}
+            }
+            message.push_str(&format!("\n  {}", self.allowed_interfaces()));
+        }
+        anyhow::anyhow!(message)
+    }
+}
+
+fn parse_declared_wit(owner: &str, names: &[String]) -> Result<BTreeSet<WitInterfaceRef>> {
+    names
+        .iter()
+        .map(|name| {
+            WitInterfaceRef::parse(name).map_err(|e| {
+                anyhow::anyhow!(
+                    "bundled Extension `{owner}` declares an invalid WIT interface `{name}`: {e}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Bundled Extension that declares `interface`, if any.
+fn bundled_interface_owner(interface: &WitInterfaceRef) -> Option<&'static str> {
+    bundled_extensions().into_iter().find_map(|extension| {
+        let declares = extension
+            .imports
+            .iter()
+            .chain(extension.exports.iter())
+            .any(|name| matches!(WitInterfaceRef::parse(name).as_ref(), Ok(parsed) if parsed == interface));
+        declares.then_some(extension.id)
+    })
+}
+
+/// Resolves the Extension WIT allowlist for `app build` / `app publish`.
+///
+/// - `requested` names bundled Extensions explicitly (empty = every bundled
+///   Extension).
+/// - A reachable daemon is authoritative: only Extensions it registers are
+///   allowed, so a component the daemon would reject at resolve time fails the
+///   build instead of passing and failing later.
+/// - When the daemon is unreachable the bundled declarations are assumed and
+///   the user is told that the final validation happens at publish/apply time.
+async fn resolve_extension_allowlist(
+    socket: Option<PathBuf>,
+    requested: &[String],
+) -> Result<ExtensionAllowlist> {
+    let bundled = bundled_extensions();
+    let selected: Vec<&BundledExtension> = if requested.is_empty() {
+        bundled.iter().collect()
+    } else {
+        let mut selected = Vec::new();
+        for id in requested {
+            let extension = bundled
+                .iter()
+                .find(|extension| extension.id == id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown bundled Extension `{id}`; this CLI bundles: [{}]",
+                        bundled
+                            .iter()
+                            .map(|extension| extension.id)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+            if !selected
+                .iter()
+                .any(|chosen: &&BundledExtension| chosen.id == extension.id)
+            {
+                selected.push(extension);
+            }
+        }
+        selected
+    };
+
+    // `app build` is a local operation: probing the daemon must never make it
+    // hang. A live but unresponsive daemon (or a stale socket) falls back to the
+    // bundled declarations after this budget, exactly like "no daemon".
+    const DAEMON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let probe = tokio::time::timeout(DAEMON_PROBE_TIMEOUT, async {
+        let mut client = connect_client(socket).await?;
+        let response = client.request_ok(&AdminRequest::NodeStatus).await?;
+        Ok::<AdminResponse, anyhow::Error>(response)
+    })
+    .await;
+    match probe {
+        Ok(Ok(AdminResponse::NodeStatus { status })) => {
+            let registered: BTreeSet<String> = status.extensions.into_iter().collect();
+            let (included, excluded): (Vec<&BundledExtension>, Vec<&BundledExtension>) =
+                selected
+                    .into_iter()
+                    .partition(|extension| registered.contains(extension.id));
+            if !excluded.is_empty() {
+                eprintln!(
+                    "note: the daemon registers [{}]; bundled Extension(s) [{}] are not registered and their interfaces are not allowed",
+                    registered.iter().cloned().collect::<Vec<_>>().join(", "),
+                    excluded
+                        .iter()
+                        .map(|extension| extension.id)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            ExtensionAllowlist::new(
+                included,
+                excluded,
+                format!(
+                    "daemon registers [{}]",
+                    registered.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            )
+        }
+        Ok(Ok(other)) => {
+            eprintln!(
+                "note: unexpected daemon reply to NodeStatus ({other:?}); assuming the bundled Extensions are valid"
+            );
+            bundled_allowlist(selected)
+        }
+        Ok(Err(error)) => {
+            eprintln!(
+                "note: failed to query the daemon for its registered Extensions ({error}); assuming the bundled Extensions are valid"
+            );
+            bundled_allowlist(selected)
+        }
+        Err(_) => {
+            eprintln!(
+                "note: the daemon did not answer within {DAEMON_PROBE_TIMEOUT:?}; assuming the bundled Extensions [{}] are valid. Final validation happens at publish/apply time.",
+                selected
+                    .iter()
+                    .map(|extension| extension.id)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            bundled_allowlist(selected)
+        }
+    }
+}
+
+/// Allowlist from bundled declarations alone (daemon not consulted).
+fn bundled_allowlist(selected: Vec<&BundledExtension>) -> Result<ExtensionAllowlist> {
+    ExtensionAllowlist::new(
+        selected,
+        Vec::new(),
+        "bundled Extension declarations (daemon not consulted)".to_owned(),
+    )
+}
+
+fn validate_app_component(
+    app: &AppManifest,
+    wasm: &[u8],
+    allowlist: &ExtensionAllowlist,
+) -> Result<()> {
     let runtime = Runtime::new(RuntimeConfig::default())
         .map_err(|e| anyhow::anyhow!("runtime initialization failed: {e}"))?;
     let interfaces = runtime
@@ -333,28 +595,21 @@ fn validate_app_component(app: &AppManifest, wasm: &[u8]) -> Result<()> {
         imports: parse(&interfaces.imports)?,
         exports: parse(&interfaces.exports)?,
     };
-    let mut allowed_extension_imports = BTreeSet::new();
-    allowed_extension_imports.insert(
-        WitInterfaceRef::parse(systemw_ext_harmion::config::CONTENT_INTERFACE)
-            .map_err(|e| anyhow::anyhow!("invalid bundled Harmion WIT interface: {e}"))?,
-    );
-    let mut allowed_extension_exports = BTreeSet::new();
-    allowed_extension_exports.insert(
-        WitInterfaceRef::parse(systemw_ext_harmion::config::SUBSCRIBE_TRIGGER_INTERFACE)
-            .map_err(|e| anyhow::anyhow!("invalid bundled Harmion WIT interface: {e}"))?,
-    );
     let policy = WitPolicy {
         http_outgoing_enabled: !app.capabilities.http_outgoing.is_empty(),
-        allowed_extension_imports,
-        allowed_extension_exports,
+        allowed_extension_imports: allowlist.imports.clone(),
+        allowed_extension_exports: allowlist.exports.clone(),
         ..WitPolicy::default()
     };
-    validate_component_wit(&contract, &policy)
-        .map_err(|e| anyhow::anyhow!("WIT policy violation: {e}"))?;
+    validate_component_wit(&contract, &policy).map_err(|error| allowlist.explain(error))?;
     Ok(())
 }
 
-fn build_app(manifest_path: &Path, run_build: bool) -> Result<BuiltApp> {
+fn build_app(
+    manifest_path: &Path,
+    run_build: bool,
+    allowlist: &ExtensionAllowlist,
+) -> Result<BuiltApp> {
     let manifest_toml = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let app = parse_app_manifest(&manifest_toml)
@@ -378,7 +633,7 @@ fn build_app(manifest_path: &Path, run_build: bool) -> Result<BuiltApp> {
     let wasm_path = manifest_dir.join(&app.app.wasm);
     let wasm = std::fs::read(&wasm_path)
         .with_context(|| format!("failed to read built component {}", wasm_path.display()))?;
-    validate_app_component(&app, &wasm)?;
+    validate_app_component(&app, &wasm, allowlist)?;
     let digest = sha256_digest(&wasm)?;
     Ok(BuiltApp {
         app,
@@ -415,8 +670,13 @@ async fn upload_blob(client: &mut AdminClient, digest: &ContentDigest, bytes: &[
     }
 }
 
-async fn app_publish(socket: Option<PathBuf>, manifest: &Path, run_build: bool) -> Result<()> {
-    let built = build_app(manifest, run_build)?;
+async fn app_publish(
+    socket: Option<PathBuf>,
+    manifest: &Path,
+    run_build: bool,
+    allowlist: &ExtensionAllowlist,
+) -> Result<()> {
+    let built = build_app(manifest, run_build, allowlist)?;
     let mut client = connect_client(socket).await?;
     upload_blob(&mut client, &built.digest, &built.wasm).await?;
     let wasm_ref = artifact_ref(&built.digest, &built.wasm)?;
@@ -1393,8 +1653,38 @@ mod tests {
         let cli = Cli::try_parse_from(["systemw", "app", "build", "--manifest", "x.toml"]).unwrap();
         match cli.command {
             Command::App {
-                command: AppCommand::Build { manifest },
-            } => assert_eq!(manifest, PathBuf::from("x.toml")),
+                command:
+                    AppCommand::Build {
+                        manifest,
+                        allow_extension,
+                    },
+            } => {
+                assert_eq!(manifest, PathBuf::from("x.toml"));
+                assert!(allow_extension.is_empty());
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "systemw",
+            "app",
+            "publish",
+            "--allow-extension",
+            "harmion",
+            "--allow-extension",
+            "other",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::App {
+                command:
+                    AppCommand::Publish {
+                        allow_extension, ..
+                    },
+            } => assert_eq!(
+                allow_extension,
+                vec!["harmion".to_owned(), "other".to_owned()]
+            ),
             other => panic!("unexpected parse: {other:?}"),
         }
 
@@ -1463,5 +1753,95 @@ mod tests {
         // Without a terminal `tcgetattr` fails, so no guard is created and the
         // SIGINT handler is never installed.
         assert!(disable_terminal_echo().is_none());
+    }
+
+    #[test]
+    fn bundled_allowlist_comes_from_the_extension_declaration() {
+        let bundled = bundled_extensions();
+        let allowlist =
+            ExtensionAllowlist::new(bundled.iter().collect(), Vec::new(), "test".to_owned())
+                .unwrap();
+        let (imports, exports) = systemw_ext_harmion::declared_wit();
+        assert_eq!(
+            allowlist
+                .imports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            imports
+        );
+        assert_eq!(
+            allowlist
+                .exports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            exports
+        );
+        assert_eq!(
+            bundled_interface_owner(&WitInterfaceRef::parse(&imports[0]).unwrap()),
+            Some(systemw_ext_harmion::EXTENSION_ID)
+        );
+        assert_eq!(
+            bundled_interface_owner(&WitInterfaceRef::parse("unknown:thing/iface@1.0.0").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rejected_extension_interface_names_the_reason_and_the_valid_set() {
+        let bundled = bundled_extensions();
+        let interface = WitInterfaceRef::parse("other:thing/iface@1.0.0").unwrap();
+        let allowed =
+            ExtensionAllowlist::new(bundled.iter().collect(), Vec::new(), "test".to_owned())
+                .unwrap();
+        let message = allowed
+            .explain(WitPolicyError::DisallowedImport(interface))
+            .to_string();
+        assert!(message.contains("other:thing/iface@1.0.0"));
+        assert!(message.contains("allowed Extension imports"));
+        assert!(message.contains(systemw_ext_harmion::config::CONTENT_INTERFACE));
+
+        // A bundled Extension the daemon does not register is called out by
+        // name instead of only being missing from the allowed set.
+        let harmion_import =
+            WitInterfaceRef::parse(systemw_ext_harmion::config::CONTENT_INTERFACE).unwrap();
+        let filtered =
+            ExtensionAllowlist::new(Vec::new(), bundled.iter().collect(), "test".to_owned())
+                .unwrap();
+        let message = filtered
+            .explain(WitPolicyError::DisallowedImport(harmion_import))
+            .to_string();
+        assert!(message.contains(systemw_ext_harmion::EXTENSION_ID));
+        assert!(message.contains("does not register"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_falls_back_to_the_bundled_declarations() {
+        let allowlist = resolve_extension_allowlist(
+            Some(PathBuf::from("/nonexistent/systemw-control.sock")),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            allowlist
+                .included
+                .contains(&systemw_ext_harmion::EXTENSION_ID)
+        );
+        assert!(allowlist.excluded.is_empty());
+        assert!(allowlist.imports.contains(
+            &WitInterfaceRef::parse(systemw_ext_harmion::config::CONTENT_INTERFACE).unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_requested_extension_is_rejected() {
+        let error = resolve_extension_allowlist(None, &["nope".to_owned()])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown bundled Extension `nope`"));
+        assert!(error.contains(systemw_ext_harmion::EXTENSION_ID));
     }
 }

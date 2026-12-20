@@ -14,6 +14,19 @@ pub const CONTENT_INTERFACE: &str = "harmion:content/content@0.1.0";
 /// WIT trigger interface exported by guest components using subscribe.
 pub const SUBSCRIBE_TRIGGER_INTERFACE: &str = "harmion:subscribe/trigger@0.1.0";
 
+/// WIT interfaces declared by this Extension, as `(imports, exports)`.
+///
+/// This is the single source of truth for what the bundled Harmion Extension
+/// allows: [`crate::extension::HarmionExtension::wit_imports`] /
+/// `wit_exports` and the CLI's `app build` / `app publish` validation policy
+/// both read it, so the two can no longer drift apart.
+pub fn declared_wit() -> (Vec<String>, Vec<String>) {
+    (
+        vec![CONTENT_INTERFACE.to_owned()],
+        vec![SUBSCRIBE_TRIGGER_INTERFACE.to_owned()],
+    )
+}
+
 /// Maximum number of entries in one filter list.
 const MAX_FILTER_ITEMS: usize = 256;
 /// Maximum UTF-8 byte length of one filter entry.

@@ -176,13 +176,14 @@ pub trait CapabilityRegistry: Send {
 }
 
 /// External trigger event delivered by an extension trigger source (hook 2).
+///
+/// There is deliberately no generic "named trigger" variant. An
+/// extension-defined trigger has no WIT contract to dispatch to yet, so such a
+/// variant could only be dropped by the host — which silently loses events an
+/// extension author believed they had emitted. A named variant should be added
+/// together with its `wit/` interface and a host entry point that runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerEvent {
-    /// Named trigger endpoint passed to a future generic extension export.
-    Named {
-        /// Trigger endpoint name.
-        trigger: String,
-    },
     /// Host-managed Harmion Subscribe event for
     /// `harmion:subscribe/trigger@0.1.0`.
     Subscribe(SubscribeEvent),

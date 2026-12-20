@@ -137,17 +137,9 @@ impl Node {
             let id = instance_id.clone();
             handles.push(tokio::spawn(async move {
                 while let Some(event) = source.next_event().await {
-                    let event = match event {
-                        TriggerEvent::Subscribe(event) => event,
-                        TriggerEvent::Named { trigger } => {
-                            tracing::warn!(
-                                instance = %id,
-                                trigger = %trigger,
-                                "named extension trigger events are not wired yet"
-                            );
-                            continue;
-                        }
-                    };
+                    // `TriggerEvent` has a single variant by design; see its
+                    // doc for why there is no generic named-trigger event.
+                    let TriggerEvent::Subscribe(event) = event;
                     let success = match node.run_extension_subscribe(&id, event).await {
                         Ok(_) => true,
                         Err(err) => {

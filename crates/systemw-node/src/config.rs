@@ -21,6 +21,21 @@ pub const DEFAULT_ALARM_BACKOFF_BASE: Duration = Duration::from_secs(2);
 /// Default ceiling for the alarm retry delay (systemw.md §4.7).
 pub const DEFAULT_ALARM_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
+/// Default ceiling for the outgoing-HTTP connect phase of one invocation.
+///
+/// The invocation budget itself lives in `systemw_runtime::RuntimeConfig`; the
+/// connect phase is a node-side slice of it. It is a named constant rather than
+/// a `RuntimeConfig` field because `systemw-runtime` is outside this change's
+/// edit scope, and a `NodeConfig` field could not reach `service.rs` without
+/// adding a field to `Node` (also out of scope). The default matches the
+/// previous literal exactly.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default lower bound for the ownership-lease renewal interval.
+pub const DEFAULT_LEASE_RENEW_INTERVAL_MIN: Duration = Duration::from_millis(20);
+/// Default upper bound for the ownership-lease renewal interval.
+pub const DEFAULT_LEASE_RENEW_INTERVAL_MAX: Duration = Duration::from_secs(5);
+
 /// Configurable dynamic-alarm retry policy (systemw.md §4.7).
 ///
 /// The retry budget is `max_retries` consecutive failures; the delay before

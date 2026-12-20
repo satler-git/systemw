@@ -71,20 +71,26 @@ fn register_extensions(_node: &Arc<Node>) -> ExtensionHandles {
 }
 
 #[cfg(feature = "ext-harmion")]
-fn spawn_health_refresh(handles: &ExtensionHandles) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_health_refresh(
+    handles: &ExtensionHandles,
+    interval: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
     let manager = handles.harmion.clone()?;
     Some(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            ticker.tick().await;
             manager.refresh_health().await;
         }
     }))
 }
 
 #[cfg(not(feature = "ext-harmion"))]
-fn spawn_health_refresh(_handles: &ExtensionHandles) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_health_refresh(
+    _handles: &ExtensionHandles,
+    _interval: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
     None
 }
 
@@ -137,6 +143,39 @@ struct Args {
     /// `[triggers.http].ingress = "local"` are reachable.
     #[arg(long, default_value = "127.0.0.1:47821")]
     surface_addr: SocketAddr,
+
+    /// Maximum request-line + header bytes accepted on the Surface.
+    #[arg(long, default_value_t = 64 * 1024)]
+    surface_max_header_bytes: usize,
+
+    /// Maximum number of request headers accepted on the Surface.
+    #[arg(long, default_value_t = 100)]
+    surface_max_headers: usize,
+
+    /// Maximum request body bytes accepted on the Surface.
+    #[arg(long, default_value_t = 16 * 1024 * 1024)]
+    surface_max_body_bytes: usize,
+
+    /// Budget for reading Surface request headers, in seconds.
+    #[arg(long, default_value_t = 5)]
+    surface_header_timeout_secs: u64,
+
+    /// Budget for reading one Surface request-body chunk, in seconds.
+    #[arg(long, default_value_t = 10)]
+    surface_body_timeout_secs: u64,
+
+    /// Interval of the node tick / cluster-maintenance loop, in milliseconds.
+    #[arg(long, default_value_t = 500)]
+    tick_interval_ms: u64,
+
+    /// Interval of the Extension health refresh loop, in seconds.
+    #[arg(long, default_value_t = 10)]
+    health_probe_interval_secs: u64,
+
+    /// Overall budget for the graceful shutdown handoff + leave sequence, in
+    /// seconds.
+    #[arg(long, default_value_t = 20)]
+    shutdown_budget_secs: u64,
 
     /// Start (or resume) a Phase 3 cluster node and bootstrap a single-node
     /// Raft cluster if this node is pristine.
@@ -461,7 +500,12 @@ async fn main() -> Result<()> {
         node
     };
     let handles = register_extensions(&node);
-    let health_task = spawn_health_refresh(&handles);
+    // `tokio::time::interval` panics on a zero period, so a zero CLI value is
+    // clamped to the smallest positive interval rather than aborting the daemon.
+    let health_task = spawn_health_refresh(
+        &handles,
+        Duration::from_secs(args.health_probe_interval_secs.max(1)),
+    );
     let listener = bind_control_socket(&socket_path)?;
     let daemon_uid = current_euid()?;
 
@@ -479,10 +523,18 @@ async fn main() -> Result<()> {
         surface_listener,
         Arc::clone(&node),
         surface_port,
+        surface::SurfaceLimits {
+            max_header_bytes: args.surface_max_header_bytes,
+            max_headers: args.surface_max_headers,
+            max_body_bytes: args.surface_max_body_bytes,
+            header_timeout: Duration::from_secs(args.surface_header_timeout_secs),
+            body_timeout: Duration::from_secs(args.surface_body_timeout_secs),
+        },
     ));
     let tick_node = Arc::clone(&node);
+    let tick_interval = Duration::from_millis(args.tick_interval_ms.max(1));
     let tick_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut interval = tokio::time::interval(tick_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -531,7 +583,7 @@ async fn main() -> Result<()> {
             .as_ref()
             .is_some_and(|members| members.len() > 1 && members.contains(&node_id))
         {
-            let _ = tokio::time::timeout(Duration::from_secs(20), async {
+            let _ = tokio::time::timeout(Duration::from_secs(args.shutdown_budget_secs), async {
                 if let Ok(records) = node.list_instances() {
                     for record in records {
                         if let Ok(Some(state)) =
