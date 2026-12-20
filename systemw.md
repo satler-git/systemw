@@ -237,6 +237,7 @@ node_types = ["linux"]
 | `systemw instance <ps\|logs\|handoff\|stop\|kv>` | 稼働ノード確認、ログ追従、手動移管、停止、KV のダンプ・操作。 |
 | `systemw instance run <instance> --trigger <name>` | 名前付き oneshot トリガーを手動実行する。 |
 | `systemw secret <set\|list\|rm>` | Secret Store への登録・一覧・削除（生値は TOML に書かず別経路で管理）。 |
+| `systemw cluster <status\|members\|leave\|endpoint-id>` | クラスタの role / leader / Active Membership / peer 一覧・手動正常離脱（所有インスタンスを移管後、Raft 構成変更で Active から外す）・peer 設定用 endpoint id 生成。`--json` で機械可読出力。 |
 
 ---
 
@@ -577,7 +578,7 @@ WASI Component Model に基づき **Deny by default** とする。
   - 復帰したノードは非投票（learner 相当）のまま追いつき、Raft の構成変更で Active 集合へ戻す。
   - 除名済みノードからの Raft RPC はクラスタ層で拒否する。
   - Active 2 台の過半数は 2/2 なので、片方の突然死で `strict` は停止する（仕様どおり）。可用性を上げるには Active 3 台以上が必要。
-- KV 本体は Raft ログに載せない。`strict` のチェックポイント複製 ACK は別経路で集め、Raft で確定した所有権・epoch と整合させる。
+- KV 本体は Raft ログに載せない。`strict` のチェックポイント複製 ACK は別経路で集め、Raft で確定した所有権・epoch と整合させる。過半数 ACK が取れない場合はローカル実行をフェンス（新規トリガー拒否・resident 停止）し、レプリカへの全量スナップショット再同期が成功するまで再開しない。bounded-lease/optimistic は非同期に差分と定期全量スナップショットを複製する。
 - **所有権リースと自己フェンシング**: 確定済み制御状態は `owner`・`epoch`・`lease_until` を持つ。`lease_until` は制御プレーンの権威時刻（Raft がコミットした時刻）を基準にした UTC マイクロ秒で、各ノードのローカル時計とは区別する。オーナーは Raft にリース更新をコミットできている間だけ実行を続け、届かなくなったら**自分のローカル時計が `lease_until` に達した時点**（`local_now < lease_until` の間のみ実行可）でトリガー受付・外部 I/O・checkpoint を停止する（自己フェンシング）。各ノードのローカル時計が制御プレーン時刻から最大 `S` ずれるとすると、旧オーナーは制御時刻で最大 `lease_until + S` まで実行し得る。他ノードは**自分のローカル時計が `lease_until + 2S` 以上**になるまで（制御時刻で最大 `lease_until + S` 早くても）`epoch + 1` の引き継ぎを Raft にコミットしてはならない。これにより旧オーナーの実行可能期間（制御時刻 `< lease_until + S`）と新オーナーの開始可能期間（`>= lease_until + S`）は重ならない。リース更新・移管 Commit・takeover の新しい `lease_until` はノードのローカル時刻ではなく制御プレーン時刻で計算する。新オーナーは線形化読み出しで所有権・epoch・リースを確認してから実行を開始する。Graceful Handoff の Commit は旧オーナーが Frozen で実行を止めていることを前提に `epoch + 1` と新リースをコミットする。
 
 ### 7.2 State Bundle
@@ -598,9 +599,9 @@ StateBundle {
 
 | ポリシー | リース獲得条件 | KV 複製条件 | 突然死・分断時の挙動 |
 |---|---|---|---|
-| **`strict`** | Raft で確定したアクティブ集合の過半数承認が必須 | 他アクティブノードへの同期複製後に確定 | 孤立ノードでは起動しない（停止許容） |
-| **`bounded-lease`** | 正常時はハンドオフ。通信断は新オーナーのローカル時計で `lease_until + 2×時計ズレ許容` 到達後に引き継ぎ | 非同期複製 | 直前数秒の KV 欠損を許容（冪等キーで吸収） |
-| **`optimistic`** | 孤立状態でもローカル最新 KV で即起動可 | 非同期複製 | オフライン単体ノードでも即座に応答 |
+| **`strict`** | Raft で確定したアクティブ集合の過半数承認が必須 | 他アクティブノードへの同期複製後に確定。失敗時はローカル実行をフェンスし、過半数への全量スナップショット再同期後に再開 | 孤立ノードでは起動しない（停止許容） |
+| **`bounded-lease`** | 正常時はハンドオフ。通信断は新オーナーのローカル時計で `lease_until + 2×時計ズレ許容` 到達後に引き継ぎ | 非同期複製（差分 + 定期全量スナップショット） | 直前数秒の KV 欠損を許容（冪等キーで吸収） |
+| **`optimistic`** | 制御 quorum から孤立した場合、ローカル複製済みの最新 KV とローカル epoch で即起動可。quorum 回復後、Raft の takeover または権威状態へ調停する | 非同期複製（差分 + 定期全量スナップショット） | オフライン単体ノードでも即座に応答。旧オーナーと並行実行し得る（単一実行の保証は relaxed。形式モデルで `Policy = "Optimistic"` の条件付き不変条件として検証） |
 
 ### 7.4 移管プロトコル（Graceful Handoff）
 
@@ -614,13 +615,14 @@ StateBundle {
 
 - **Commit 前の失敗**: 所有権は A のまま。A は Raft への線形化読み出しで自分が現在もオーナーで epoch が変わっていないことを確認できた場合に限り `Frozen` を解除して再開する。タイムアウトや B の否定応答だけでは再開しない。B はステージングを破棄する。
 - **Commit 後の ACK 喪失**: A は `Frozen` 後、明示的な中止またはクラスタへの `epoch` 確認なしに再開せず、`epoch + 1` 検知時に降伏する。
+- **Commit 後の Activate 遅延・lease 失効**: `handoff` が `Committed` の間は他ノードの takeover が禁止されている。B は線形化読み出しで所有権・epoch・旧リースを観測した後、`Activate` が権威時刻で新しい `lease_until` を再発行して handoff を解除する。これにより B が `lease_ttl` を超えて停止しても復旧できる（TLA+ の `Activate` で検証済み）。
 - **移管中の HTTP プロキシ**: `Draining` を受けたプロキシは数秒間リクエストをホールドし、オーナー切替後に B へ転送する。
 
 所有権切替のコミット結果は Raft ログを正本とし、A・B は `epoch` 確認時に Raft の確定状態を参照する。
 
 ### 7.5 移管の発動トリガーと安定化
 
-- **正常離脱フック**: Linux は systemd / D-Bus の `PrepareForSleep`・シャットダウンシグナル、Android は OS ホストからのライフサイクル停止・バックグラウンド移行通知で自動移管を発動する。
+- **正常離脱フック**: Linux は systemd / D-Bus の `PrepareForSleep`・シャットダウンシグナル、Android は OS ホストからのライフサイクル停止・バックグラウンド移行通知で自動移管を発動する。`systemwd` は SIGINT/SIGTERM で所有インスタンスの handoff と Active Membership からの離脱を期限付きで試行し、失敗時は通常のフェンス（停止 + リース失効）へフォールバックする。
 - **手動移管**: CLI（`systemw instance handoff`）や管理 UI からの明示指示。
 - **リバランスとクールダウン**: 優先ノード復帰時に自動で実行権を戻す場合、回線不安定時のピンポン往復を防ぐため最低滞在時間（クールダウン、例: 5 分）を設ける。
 

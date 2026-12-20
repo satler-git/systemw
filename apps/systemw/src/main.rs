@@ -45,6 +45,13 @@ enum Command {
     /// Show node status via the local management API.
     Status,
 
+    /// Cluster utilities (endpoint identity for Phase 3).
+    Cluster {
+        /// Cluster subcommand.
+        #[command(subcommand)]
+        command: ClusterCommand,
+    },
+
     /// Run an instance locally without a cluster (ephemeral KV store).
     Dev {
         /// Instance manifest to load (defaults to `instance.toml`).
@@ -108,6 +115,30 @@ enum AppCommand {
         #[arg(long)]
         no_build: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterCommand {
+    /// Derive the Iroh endpoint id for a 64-hex-character secret key.
+    EndpointId {
+        /// 32-byte Iroh secret key as 64 hex characters.
+        #[arg(long)]
+        secret_key: String,
+    },
+    /// Show cluster role, leader, Active Membership and known peers.
+    Status {
+        /// Print the full status snapshot as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List cluster members and their Active Membership state.
+    Members {
+        /// Print the full status snapshot as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand off owned instances and leave the Active Membership.
+    Leave,
 }
 
 #[derive(Debug, Subcommand)]
@@ -197,6 +228,23 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Status => status(cli.socket).await,
+        Command::Cluster { command } => match command {
+            ClusterCommand::EndpointId { secret_key } => {
+                if secret_key.len() != 64 {
+                    bail!("--secret-key must be 64 hex characters");
+                }
+                let mut key = [0u8; 32];
+                for (index, chunk) in secret_key.as_bytes().chunks(2).enumerate() {
+                    let text = std::str::from_utf8(chunk).context("invalid secret key hex")?;
+                    key[index] = u8::from_str_radix(text, 16).context("invalid secret key hex")?;
+                }
+                println!("{}", systemw_cluster::endpoint_id_from_secret(&key));
+                Ok(())
+            }
+            ClusterCommand::Status { json } => cluster_status(cli.socket, json).await,
+            ClusterCommand::Members { json } => cluster_members(cli.socket, json).await,
+            ClusterCommand::Leave => cluster_leave(cli.socket).await,
+        },
         Command::Dev {
             instance,
             app_manifest,
@@ -1080,6 +1128,94 @@ async fn dev(
     Ok(())
 }
 
+async fn fetch_cluster_status(
+    socket: Option<PathBuf>,
+) -> Result<systemw_protocol::admin::ClusterStatusInfo> {
+    let mut client = connect_client(socket).await?;
+    match client.request_ok(&AdminRequest::ClusterStatus).await? {
+        AdminResponse::ClusterStatus { status } => Ok(status),
+        other => bail!("unexpected cluster status response: {other:?}"),
+    }
+}
+
+async fn cluster_status(socket: Option<PathBuf>, json: bool) -> Result<()> {
+    let status = fetch_cluster_status(socket).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!("node: {} (endpoint {})", status.node_id, status.endpoint_id);
+    println!("role: {}", status.role);
+    println!(
+        "leader: {}",
+        status
+            .leader
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "-".to_owned())
+    );
+    println!(
+        "active members: {}",
+        status
+            .active_members
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("known peers:");
+    for peer in &status.peers {
+        println!(
+            "  {} active={} self={} endpoint={} addrs={}",
+            peer.node_id,
+            peer.active,
+            peer.is_self,
+            peer.endpoint_id,
+            if peer.direct_addrs.is_empty() {
+                "-".to_owned()
+            } else {
+                peer.direct_addrs.join(",")
+            }
+        );
+    }
+    Ok(())
+}
+
+async fn cluster_members(socket: Option<PathBuf>, json: bool) -> Result<()> {
+    let status = fetch_cluster_status(socket).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!("NODE\tACTIVE\tSELF\tENDPOINT\tADDRESSES");
+    for peer in &status.peers {
+        println!(
+            "{}\t{}\t{}\t{}\t{}",
+            peer.node_id,
+            peer.active,
+            peer.is_self,
+            peer.endpoint_id,
+            if peer.direct_addrs.is_empty() {
+                "-".to_owned()
+            } else {
+                peer.direct_addrs.join(",")
+            }
+        );
+    }
+    Ok(())
+}
+
+async fn cluster_leave(socket: Option<PathBuf>) -> Result<()> {
+    let mut client = connect_client(socket).await?;
+    match client.request_ok(&AdminRequest::ClusterLeave).await? {
+        AdminResponse::Ack { message } => {
+            println!("{message}");
+            Ok(())
+        }
+        other => bail!("unexpected cluster leave response: {other:?}"),
+    }
+}
+
 async fn status(socket: Option<PathBuf>) -> Result<()> {
     let mut client = connect_client(socket).await?;
     let response = client
@@ -1098,6 +1234,31 @@ async fn status(socket: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_cluster_commands() {
+        let cli = Cli::try_parse_from(["systemw", "cluster", "status", "--json"]).unwrap();
+        match cli.command {
+            Command::Cluster {
+                command: ClusterCommand::Status { json },
+            } => assert!(json),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["systemw", "cluster", "members"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Cluster {
+                command: ClusterCommand::Members { json: false }
+            }
+        ));
+        let cli = Cli::try_parse_from(["systemw", "cluster", "leave"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Cluster {
+                command: ClusterCommand::Leave
+            }
+        ));
+    }
 
     #[test]
     fn parses_documented_cli_commands() {

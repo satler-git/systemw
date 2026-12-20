@@ -123,8 +123,9 @@ impl MemorySink {
     }
 }
 
+#[async_trait::async_trait]
 impl CheckpointSink for MemorySink {
-    fn persist(
+    async fn persist(
         &self,
         _instance_id: &InstanceId,
         _epoch: Epoch,

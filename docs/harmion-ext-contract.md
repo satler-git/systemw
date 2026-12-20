@@ -329,8 +329,10 @@ Harmion 側の `POST /app/v1/frontier` / `frontier-wait` は Harmion `ad37357` �
 
 1. **Frontier / 移管ポリシー**: `bounded-lease` で frontier を待つか、`ext_state` のエンコード形式、
    `strict` で `ext_state` 欠落・不正時の FAIL CLOSED 扱い、`Prepare` 温め待機の有無。
-2. **Phase 3 health 駆動移管**: まず手動移管だけにするか、最初から自動移管（クールダウン付き）も入れるか。
-   health 状態をノード間でどう共有するか。移管先がないときのインスタンス状態。
+2. **Phase 3 health 駆動移管**: 決定・実装済み（[phase3.md §1](phase3.md)）。手動移管に加え、
+   ローカル Extension health が Ready でない所有インスタンスを他ノードへ自動移管する。health は
+   ノードローカルに主権があり、移管先は Prepare 時に自分の provisioning / health / Secret / node_types を確認する。
+   移管先がなければ admission gate を閉じて停止し、health 回復で再開する。リバランス用クールダウンは未実装。
 3. **Interpreter 将来契約**: `harmion:interpreter` WIT、`call` / `provide` grant、Provider 名とルーティング、
    Provider WS の再接続・タイムアウト・キャンセル。追加時の grant 再認可を許容する。
 4. **Harmion 側の進行待ち**: 2 ノード同期・OAuth 短縮テスト環境。固定 rev は frontier ラッパー・

@@ -6,6 +6,7 @@
 //! serialization, checkpoint orchestration, and handoff orchestration land in
 //! Steps 2–3 without changing the crate dependency direction.
 
+pub mod cluster_handler;
 pub mod config;
 mod extension_runtime;
 pub mod node;

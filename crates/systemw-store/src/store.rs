@@ -802,6 +802,266 @@ impl Store {
         Ok(())
     }
 
+    /// Installs a full State Bundle cut transferred during graceful handoff.
+    ///
+    /// The target must already have the new committed control record in
+    /// `raft_control` (epoch `committed_epoch`). The cut was produced under
+    /// `bundle_epoch` (normally `committed_epoch - 1`) and atomically replaces
+    /// the instance KV map, `kv_seq`, and alarm reservation.
+    pub fn install_state_bundle(
+        &mut self,
+        instance_id: &InstanceId,
+        committed_epoch: Epoch,
+        bundle_epoch: Epoch,
+        kv_seq: u64,
+        kv: &BTreeMap<String, Vec<u8>>,
+        alarm: Option<UnixMicros>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let control_epoch = tx
+            .query_row(
+                "SELECT epoch FROM raft_control WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        let control_epoch = control_epoch.map(parse_epoch).transpose()?.ok_or_else(|| {
+            StoreError::InvalidData(format!(
+                "no committed control record for instance {instance_id}"
+            ))
+        })?;
+        if control_epoch != committed_epoch {
+            return Err(StoreError::StaleEpoch {
+                instance_id: instance_id.to_string(),
+                current: control_epoch.get(),
+                given: committed_epoch.get(),
+            });
+        }
+        if bundle_epoch.get() > committed_epoch.get() {
+            return Err(StoreError::EpochNotCommitted {
+                instance_id: instance_id.to_string(),
+                committed: control_epoch.get(),
+                given: bundle_epoch.get(),
+            });
+        }
+        tx.execute(
+            "DELETE FROM kv WHERE instance_id = ?1",
+            params![instance_id.as_str()],
+        )?;
+        {
+            let mut put =
+                tx.prepare("INSERT INTO kv (instance_id, key, value) VALUES (?1, ?2, ?3)")?;
+            for (key, value) in kv {
+                put.execute(params![instance_id.as_str(), key, value])?;
+            }
+        }
+        if kv_seq == 0 {
+            tx.execute(
+                "DELETE FROM kv_meta WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO kv_meta (instance_id, kv_seq, epoch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(instance_id) DO UPDATE SET
+                     kv_seq = excluded.kv_seq, epoch = excluded.epoch",
+                params![
+                    instance_id.as_str(),
+                    u64_to_i64(kv_seq, "kv_seq")?,
+                    u64_to_i64(bundle_epoch.get(), "epoch")?
+                ],
+            )?;
+        }
+        match alarm {
+            Some(at) => tx.execute(
+                "INSERT INTO alarms (instance_id, alarm_at) VALUES (?1, ?2)
+                 ON CONFLICT(instance_id) DO UPDATE SET alarm_at = excluded.alarm_at",
+                params![instance_id.as_str(), u64_to_i64(at.get(), "alarm_at")?],
+            )?,
+            None => tx.execute(
+                "DELETE FROM alarms WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+            )?,
+        };
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Applies a checkpoint delta replicated by the current owner (strict
+    /// replication). Replica state is fenced by `(epoch, kv_seq)` but does not
+    /// require a local `raft_control` row: the replica is not the owner until
+    /// activation/takeover commits ownership in the control plane.
+    pub fn apply_replica_checkpoint(
+        &mut self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        new_kv_seq: u64,
+        delta: &KvDelta,
+        alarm: Option<AlarmUpdate>,
+    ) -> Result<(), StoreError> {
+        if new_kv_seq == 0 {
+            return Err(StoreError::InvalidData(
+                "kv_seq must be greater than zero".to_owned(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT kv_seq, epoch FROM kv_meta WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        if let Some((current_seq, current_epoch)) = current {
+            let current_epoch = parse_epoch(current_epoch)?;
+            let current_seq = i64_to_u64(current_seq, "kv_seq")?;
+            if epoch.get() < current_epoch.get() {
+                return Err(StoreError::StaleEpoch {
+                    instance_id: instance_id.to_string(),
+                    current: current_epoch.get(),
+                    given: epoch.get(),
+                });
+            }
+            if epoch == current_epoch && new_kv_seq == current_seq {
+                return Ok(());
+            }
+            if epoch == current_epoch && new_kv_seq < current_seq {
+                return Err(StoreError::SequenceRegression {
+                    instance_id: instance_id.to_string(),
+                    current: current_seq,
+                    given: new_kv_seq,
+                });
+            }
+        }
+        {
+            let mut put = tx.prepare(
+                "INSERT INTO kv (instance_id, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(instance_id, key) DO UPDATE SET value = excluded.value",
+            )?;
+            let mut delete = tx.prepare("DELETE FROM kv WHERE instance_id = ?1 AND key = ?2")?;
+            for mutation in &delta.mutations {
+                match mutation {
+                    KvMutation::Put { key, value } => {
+                        put.execute(params![instance_id.as_str(), key, value])?;
+                    }
+                    KvMutation::Delete { key } => {
+                        delete.execute(params![instance_id.as_str(), key])?;
+                    }
+                }
+            }
+        }
+        match alarm {
+            Some(AlarmUpdate::Set(at)) => {
+                tx.execute(
+                    "INSERT INTO alarms (instance_id, alarm_at) VALUES (?1, ?2)
+                     ON CONFLICT(instance_id) DO UPDATE SET alarm_at = excluded.alarm_at",
+                    params![instance_id.as_str(), u64_to_i64(at.get(), "alarm_at")?],
+                )?;
+            }
+            Some(AlarmUpdate::Clear) => {
+                tx.execute(
+                    "DELETE FROM alarms WHERE instance_id = ?1",
+                    params![instance_id.as_str()],
+                )?;
+            }
+            None => {}
+        }
+        tx.execute(
+            "INSERT INTO kv_meta (instance_id, kv_seq, epoch) VALUES (?1, ?2, ?3)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 kv_seq = excluded.kv_seq, epoch = excluded.epoch",
+            params![
+                instance_id.as_str(),
+                u64_to_i64(new_kv_seq, "kv_seq")?,
+                u64_to_i64(epoch.get(), "epoch")?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replaces replica state with a full snapshot from the current owner.
+    ///
+    /// Used by periodic asynchronous replication (bounded-lease / optimistic)
+    /// and strict resynchronization after missed deltas. Fenced by
+    /// `(epoch, kv_seq)` monotonicity.
+    pub fn install_replica_snapshot(
+        &mut self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        kv_seq: u64,
+        kv: &BTreeMap<String, Vec<u8>>,
+        alarm: Option<UnixMicros>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT kv_seq, epoch FROM kv_meta WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        if let Some((current_seq, current_epoch)) = current {
+            let current_epoch = parse_epoch(current_epoch)?;
+            let current_seq = i64_to_u64(current_seq, "kv_seq")?;
+            if epoch.get() < current_epoch.get() {
+                return Err(StoreError::StaleEpoch {
+                    instance_id: instance_id.to_string(),
+                    current: current_epoch.get(),
+                    given: epoch.get(),
+                });
+            }
+            if epoch == current_epoch && kv_seq < current_seq {
+                return Err(StoreError::SequenceRegression {
+                    instance_id: instance_id.to_string(),
+                    current: current_seq,
+                    given: kv_seq,
+                });
+            }
+        }
+        tx.execute(
+            "DELETE FROM kv WHERE instance_id = ?1",
+            params![instance_id.as_str()],
+        )?;
+        {
+            let mut put =
+                tx.prepare("INSERT INTO kv (instance_id, key, value) VALUES (?1, ?2, ?3)")?;
+            for (key, value) in kv {
+                put.execute(params![instance_id.as_str(), key, value])?;
+            }
+        }
+        if kv_seq == 0 {
+            tx.execute(
+                "DELETE FROM kv_meta WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO kv_meta (instance_id, kv_seq, epoch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(instance_id) DO UPDATE SET
+                     kv_seq = excluded.kv_seq, epoch = excluded.epoch",
+                params![
+                    instance_id.as_str(),
+                    u64_to_i64(kv_seq, "kv_seq")?,
+                    u64_to_i64(epoch.get(), "epoch")?
+                ],
+            )?;
+        }
+        match alarm {
+            Some(at) => tx.execute(
+                "INSERT INTO alarms (instance_id, alarm_at) VALUES (?1, ?2)
+                 ON CONFLICT(instance_id) DO UPDATE SET alarm_at = excluded.alarm_at",
+                params![instance_id.as_str(), u64_to_i64(at.get(), "alarm_at")?],
+            )?,
+            None => tx.execute(
+                "DELETE FROM alarms WHERE instance_id = ?1",
+                params![instance_id.as_str()],
+            )?,
+        };
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Convenience wrapper for a KV-only checkpoint (no alarm update).
     pub fn apply_kv_checkpoint(
         &mut self,

@@ -1,12 +1,12 @@
 //! Node startup and the shared service handle.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
-use systemw_cluster::{ClusterError, ControlPlane, StandaloneControlPlane};
-use systemw_domain::{ExtId, InstanceId, NodeId, NodeType};
+use systemw_cluster::{ClusterError, ClusterNode, ControlPlane, StandaloneControlPlane};
+use systemw_domain::{CommittedControl, ExtId, InstanceId, NodeId, NodeType, UnixMicros};
 use systemw_protocol::admin::{ADMIN_PROTOCOL_VERSION, ExtensionHealthStatus, NodeStatus};
 use systemw_runtime::{CompiledComponent, ComponentInterfaces, Extension, HealthStatus, Runtime};
 use systemw_store::{Store, StoreError};
@@ -75,6 +75,9 @@ pub enum NodeError {
     /// Control-plane operation failed.
     #[error("control plane error: {0}")]
     Control(String),
+    /// Temporarily unavailable (for example a handoff proxy hold timeout).
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     /// JSON serialization of internal records failed.
     #[error("serialization error: {0}")]
     Serialization(String),
@@ -119,6 +122,40 @@ pub struct Node {
     pub(crate) extension_reconcile_lock: Mutex<()>,
     pub(crate) internal_waits: Arc<Mutex<HashMap<InstanceId, Vec<InstanceId>>>>,
     pub(crate) self_ref: OnceLock<Weak<Node>>,
+    /// Phase 3 cluster handle, attached after opens when running clustered.
+    pub(crate) cluster: RwLock<Option<Arc<ClusterNode>>>,
+    /// Admission gate for handoff/unhealthy migration.
+    pub(crate) cluster_gate: Mutex<ClusterGate>,
+    /// Per-instance activation serialization (RPC activation vs. maintenance
+    /// recovery vs. duplicate requests).
+    pub(crate) activation_locks: Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Optimistic local ownership overrides (isolated immediate start),
+    /// reconciled with Raft when quorum returns.
+    pub(crate) optimistic_owners: RwLock<HashMap<InstanceId, CommittedControl>>,
+    /// Ownership lease TTL for optimistic local leases.
+    pub(crate) lease_ttl_micros: u64,
+}
+
+/// Per-instance admission gate used by Phase 3 handoff and health migration.
+#[derive(Debug, Default)]
+pub(crate) struct ClusterGate {
+    /// New triggers are rejected while draining/frozen for handoff.
+    pub(crate) draining: BTreeSet<InstanceId>,
+    /// Local execution is released after a committed handoff.
+    pub(crate) frozen: BTreeSet<InstanceId>,
+    /// Local extension health is degraded and no healthy target was found.
+    pub(crate) unhealthy: BTreeSet<InstanceId>,
+    /// Last time a health-driven handoff was attempted while blocked.
+    pub(crate) unhealthy_retry_at: HashMap<InstanceId, std::time::Instant>,
+    /// Strict replication failed; local execution stays fenced until a full
+    /// replica resynchronization succeeds.
+    pub(crate) strict_blocked: BTreeSet<InstanceId>,
+    /// Last full replica snapshot attempt.
+    pub(crate) replica_sync_at: HashMap<InstanceId, std::time::Instant>,
+    /// Last package distribution attempt.
+    pub(crate) package_sync_at: HashMap<InstanceId, std::time::Instant>,
+    /// Last strict-resync attempt while blocked.
+    pub(crate) strict_resync_at: HashMap<InstanceId, std::time::Instant>,
 }
 
 /// Retry state for a failed alarm handler invocation.
@@ -180,6 +217,7 @@ impl Node {
             None => store.set_setting(NODE_TYPE_SETTING, config.node_type.as_str())?,
         }
         let runtime = Runtime::new(config.runtime)?;
+        let lease_ttl_micros = config.lease_ttl_micros;
         let mut stopped_set = HashSet::new();
         for record in store.list_instances()? {
             if store
@@ -209,6 +247,11 @@ impl Node {
             extension_reconcile_lock: Mutex::new(()),
             internal_waits: Arc::new(Mutex::new(HashMap::new())),
             self_ref: OnceLock::new(),
+            cluster: RwLock::new(None),
+            cluster_gate: Mutex::new(ClusterGate::default()),
+            activation_locks: Mutex::new(HashMap::new()),
+            optimistic_owners: RwLock::new(HashMap::new()),
+            lease_ttl_micros,
         })
     }
 
@@ -251,6 +294,86 @@ impl Node {
     /// Committed control-plane handle (Phase 1: stand-alone).
     pub fn control_plane(&self) -> &Arc<dyn ControlPlane> {
         &self.control
+    }
+
+    /// Attaches the running Phase 3 cluster node to this service node.
+    ///
+    /// The cluster must already have been passed to [`Self::open_with_control`]
+    /// as the control plane.
+    pub fn attach_cluster(&self, cluster: Arc<ClusterNode>) {
+        *self
+            .cluster
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cluster);
+    }
+
+    /// Returns the attached cluster node, if this node runs clustered.
+    pub fn cluster(&self) -> Option<Arc<ClusterNode>> {
+        self.cluster
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reason a new trigger must be rejected, if the gate is closed.
+    pub(crate) fn trigger_block_reason(&self, instance_id: &InstanceId) -> Option<&'static str> {
+        let gate = self
+            .cluster_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gate.draining.contains(instance_id) {
+            Some("instance is draining for handoff")
+        } else if gate.frozen.contains(instance_id) {
+            Some("instance is frozen after handoff")
+        } else if gate.unhealthy.contains(instance_id) {
+            Some("instance is blocked because local extension health is degraded")
+        } else if gate.strict_blocked.contains(instance_id) {
+            Some("instance is fenced because strict replication failed; waiting for replica resync")
+        } else {
+            None
+        }
+    }
+
+    /// Returns the local optimistic ownership override when its local lease is
+    /// still valid.
+    pub(crate) fn optimistic_owner(&self, instance: &InstanceId) -> Option<CommittedControl> {
+        let now = UnixMicros::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+                .unwrap_or(0),
+        );
+        let control = self
+            .optimistic_owners
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance)
+            .cloned()?;
+        (control.owner == self.node_id && control.lease_until > now).then_some(control)
+    }
+
+    /// Returns the per-instance activation mutex, creating it on demand.
+    pub(crate) fn activation_lock(&self, instance_id: &InstanceId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.activation_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(instance_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// True when this node may run triggers for the instance based on the
+    /// node-local committed control record (standalone nodes always own local
+    /// instances).
+    pub(crate) fn locally_owns_instance(&self, instance_id: &InstanceId) -> bool {
+        if self.cluster().is_none() {
+            return true;
+        }
+        self.with_store(|store| store.load_control(instance_id))
+            .ok()
+            .flatten()
+            .is_some_and(|control| control.owner == self.node_id)
     }
 
     /// Registers an enabled Extension for this node.

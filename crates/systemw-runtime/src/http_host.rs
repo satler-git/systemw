@@ -117,7 +117,7 @@ pub(crate) async fn run_http(
     if trap.is_some() {
         store.data_mut().trap_rollback();
     } else {
-        let checkpoint_error = store.data_mut().persist_pending().err();
+        let checkpoint_error = store.data_mut().persist_pending().await.err();
         if checkpoint_error.is_some() {
             trap = Some("auto-checkpoint failed".to_owned());
             store.data_mut().trap_rollback();

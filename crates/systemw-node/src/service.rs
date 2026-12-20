@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use systemw_cluster::{ControlPlane as _, ProxyError, ProxyRequest};
 use systemw_domain::{AppId, Epoch, ExtId, InstanceId, NodeType, TriggerName, UnixMicros};
 use systemw_protocol::admin::{ArtifactRef, CapabilityApproval, InstancePlan, InstanceSummary};
 use systemw_protocol::capability::EffectiveCapabilities;
@@ -168,6 +169,32 @@ impl InternalHttpRouter for NodeInternalHttpRouter {
             headers,
             body,
         };
+        if let Some(cluster) = node.cluster() {
+            let proxy_request = ProxyRequest {
+                instance_id: instance_id.clone(),
+                chain: chain.iter().cloned().collect(),
+                method: request.method,
+                path_with_query: request.path_with_query,
+                headers: request.headers,
+                body: request.body,
+            };
+            let response = cluster
+                .proxy_http(&instance_id, proxy_request)
+                .await
+                .map_err(|error| match error {
+                    ProxyError::RetryAfter => {
+                        "internal mesh target is in handoff; retry shortly".to_owned()
+                    }
+                    ProxyError::Unavailable(message) => {
+                        format!("internal target unavailable: {message}")
+                    }
+                })?;
+            return Ok(InternalHttpResponse {
+                status: response.status,
+                headers: response.headers,
+                body: response.body,
+            });
+        }
         let timeout = node
             .runtime
             .config()
@@ -328,52 +355,103 @@ fn validate_trigger_exports(
 struct StoreCheckpointSink {
     store: Arc<Mutex<systemw_store::Store>>,
     node_id: systemw_domain::NodeId,
+    cluster: Option<Arc<systemw_cluster::ClusterNode>>,
+    node: Option<Weak<Node>>,
 }
 
+#[async_trait::async_trait]
 impl CheckpointSink for StoreCheckpointSink {
-    fn persist(
+    async fn persist(
         &self,
         instance_id: &InstanceId,
         epoch: Epoch,
         delta: &systemw_domain::KvDelta,
         alarm: Option<systemw_domain::AlarmUpdate>,
     ) -> Result<(), String> {
-        let mut store = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Self-fencing: only the committed owner may checkpoint, and only
-        // while its local clock is inside the committed lease.
-        let Some(control) = store.load_control(instance_id).map_err(|e| e.to_string())? else {
-            return Err("no committed control record for instance".to_owned());
+        let result = self.persist_inner(instance_id, epoch, delta, alarm).await;
+        if let Err(error) = &result {
+            tracing::warn!(error = %error, "checkpoint persist failed");
+        }
+        result
+    }
+}
+
+impl StoreCheckpointSink {
+    async fn persist_inner(
+        &self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        delta: &systemw_domain::KvDelta,
+        alarm: Option<systemw_domain::AlarmUpdate>,
+    ) -> Result<(), String> {
+        let (strict, next) = {
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(control) = store.load_control(instance_id).map_err(|e| e.to_string())? else {
+                return Err("no committed control record for instance".to_owned());
+            };
+            if control.owner != self.node_id {
+                return Err(format!(
+                    "node `{}` is not the committed owner (owner: `{}`)",
+                    self.node_id, control.owner
+                ));
+            }
+            if control.epoch != epoch {
+                return Err(format!(
+                    "control epoch changed from {:?} to {:?}",
+                    epoch, control.epoch
+                ));
+            }
+            let now = UnixMicros::new(now_micros() as u64);
+            if now >= control.lease_until {
+                return Err("ownership lease has expired".to_owned());
+            }
+            let current = store
+                .load_kv_meta(instance_id)
+                .map_err(|e| e.to_string())?
+                .map(|meta| meta.kv_seq)
+                .unwrap_or(0);
+            let next = current
+                .checked_add(1)
+                .ok_or_else(|| "kv_seq overflow".to_owned())?;
+            store
+                .apply_checkpoint(instance_id, epoch, next, delta, alarm)
+                .map_err(|e| e.to_string())?;
+            let strict = store
+                .load_instance(instance_id)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|record| {
+                    record.consistency == systemw_domain::ConsistencyPolicy::Strict
+                });
+            (strict, next)
         };
-        if control.owner != self.node_id {
-            return Err(format!(
-                "node `{}` is not the committed owner (owner: `{}`)",
-                self.node_id, control.owner
-            ));
+        if let Some(cluster) = &self.cluster {
+            if strict {
+                if let Err(error) = cluster
+                    .replicate_checkpoint(instance_id, epoch, next, delta, alarm)
+                    .await
+                {
+                    if let Some(node) = self.node.as_ref().and_then(Weak::upgrade) {
+                        node.fence_strict_failure(instance_id).await;
+                    }
+                    return Err(format!("strict replication failed: {error}"));
+                }
+            } else {
+                // Non-strict policies replicate asynchronously; missed deltas
+                // are repaired by periodic full snapshots in maintenance.
+                let cluster = Arc::clone(cluster);
+                let instance = instance_id.clone();
+                let delta = delta.clone();
+                tokio::spawn(async move {
+                    let _ = cluster
+                        .replicate_checkpoint(&instance, epoch, next, &delta, alarm)
+                        .await;
+                });
+            }
         }
-        if control.epoch != epoch {
-            return Err(format!(
-                "control epoch changed from {:?} to {:?}",
-                epoch, control.epoch
-            ));
-        }
-        let now = UnixMicros::new(now_micros() as u64);
-        if now >= control.lease_until {
-            return Err("ownership lease has expired".to_owned());
-        }
-        let current = store
-            .load_kv_meta(instance_id)
-            .map_err(|e| e.to_string())?
-            .map(|meta| meta.kv_seq)
-            .unwrap_or(0);
-        let next = current
-            .checked_add(1)
-            .ok_or_else(|| "kv_seq overflow".to_owned())?;
-        store
-            .apply_checkpoint(instance_id, epoch, next, delta, alarm)
-            .map_err(|e| e.to_string())
+        Ok(())
     }
 }
 
@@ -771,6 +849,17 @@ impl Node {
         instance_toml: &str,
         approval: Option<CapabilityApproval>,
     ) -> Result<InstancePlan, NodeError> {
+        let parsed = parse_instance_manifest(instance_toml)
+            .map_err(|e| NodeError::Manifest(e.to_string()))?;
+        if let Some(cluster) = self.cluster()
+            && let Ok(Some(state)) = cluster.read_control_state(&parsed.instance.id).await
+            && state.handoff().is_some()
+        {
+            return Err(NodeError::Conflict(format!(
+                "instance `{}` has a handoff in progress",
+                parsed.instance.id
+            )));
+        }
         let resolved = self.resolve_instance(instance_toml)?;
         let plan = self.plan_from_resolved(&resolved)?;
         if let Some(approval) = &approval {
@@ -876,6 +965,15 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&instance_id);
+        {
+            let mut gate = self
+                .cluster_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.draining.remove(&instance_id);
+            gate.frozen.remove(&instance_id);
+            gate.unhealthy.remove(&instance_id);
+        }
         self.alarm_backoff
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -959,7 +1057,7 @@ impl Node {
         Ok(self.with_store(|store| store.secret_remove(name))?)
     }
 
-    fn runtime_http_policy(
+    pub(crate) fn runtime_http_policy(
         &self,
         resolved: &ResolvedInstance,
     ) -> Result<OutgoingHttpPolicy, NodeError> {
@@ -1091,9 +1189,36 @@ impl Node {
     }
 
     async fn current_epoch(&self, instance_id: &InstanceId) -> Result<Epoch, NodeError> {
-        let now = UnixMicros::new(now_micros() as u64);
-        let control = match self.control.read_control(instance_id).await? {
-            Some(control) => control,
+        let now = UnixMicros::new(now_micros().max(0) as u64);
+        let optimistic = self
+            .optimistic_owners
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(instance_id)
+            .cloned();
+        if let Some(mut control) = optimistic
+            && control.owner == self.node_id
+        {
+            if control.lease_until <= UnixMicros::new(now.get().saturating_add(1_000_000)) {
+                control.lease_until =
+                    UnixMicros::new(now.get().saturating_add(self.lease_ttl_micros));
+                self.with_store(|store| store.commit_control(instance_id, &control))?;
+                self.optimistic_owners
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(instance_id.clone(), control.clone());
+            }
+            return Ok(control.epoch);
+        }
+        let control = match self.control.read_control_state(instance_id).await? {
+            Some(state) => {
+                if state.handoff().is_some() {
+                    return Err(NodeError::Control(format!(
+                        "instance `{instance_id}` has a handoff in progress; triggers are rejected"
+                    )));
+                }
+                state.committed().clone()
+            }
             None => {
                 self.control
                     .ensure_initial_owner(instance_id, &self.node_id, now)
@@ -1160,6 +1285,11 @@ impl Node {
     ) -> Result<NodeRunSummary, NodeError> {
         self.ensure_capabilities_covered(resolved)?;
         let instance_id = resolved.instance.instance.id.clone();
+        if let Some(reason) = self.trigger_block_reason(&instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is not accepting triggers: {reason}"
+            )));
+        }
         let runtime_config = self.runtime.config().clone();
         let lock_wait = runtime_config
             .invocation_timeout
@@ -1185,6 +1315,11 @@ impl Node {
         if self.is_stopped(&instance_id) {
             return Err(NodeError::Conflict(format!(
                 "instance `{instance_id}` is stopped"
+            )));
+        }
+        if let Some(reason) = self.trigger_block_reason(&instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is not accepting triggers: {reason}"
             )));
         }
         let epoch = self.current_epoch(&instance_id).await?;
@@ -1218,6 +1353,8 @@ impl Node {
             Arc::new(StoreCheckpointSink {
                 store: Arc::clone(&self.store),
                 node_id: self.node_id.clone(),
+                cluster: self.cluster(),
+                node: self.self_ref.get().cloned(),
             }),
         );
         config.kv_committed = kv_committed;
@@ -1437,17 +1574,50 @@ impl Node {
     }
 
     /// Handles an incoming HTTP request for an instance's exported
-    /// `wasi:http/handler`.
+    /// `wasi:http/handler`, proxying to the current owner when clustered.
     pub async fn handle_http(
         &self,
         instance_id: &InstanceId,
         request: HttpRequestData,
     ) -> Result<NodeRunSummary, NodeError> {
+        if self.optimistic_owner(instance_id).is_some() {
+            return self
+                .handle_http_with_chain(instance_id, request, Arc::new(BTreeSet::new()))
+                .await;
+        }
+        if let Some(cluster) = self.cluster() {
+            let proxy_request = ProxyRequest {
+                instance_id: instance_id.clone(),
+                chain: vec![instance_id.clone()],
+                method: request.method,
+                path_with_query: request.path_with_query,
+                headers: request.headers,
+                body: request.body,
+            };
+            return match cluster.proxy_http(instance_id, proxy_request).await {
+                Ok(response) => Ok(NodeRunSummary {
+                    logs: Vec::new(),
+                    checkpoints: 0,
+                    http_events: Vec::new(),
+                    http_response: Some(HttpResponseData {
+                        status: response.status,
+                        headers: response.headers,
+                        body: response.body,
+                    }),
+                }),
+                Err(ProxyError::RetryAfter) => Err(NodeError::ServiceUnavailable(format!(
+                    "instance `{instance_id}` is in handoff; retry after the listed delay"
+                ))),
+                Err(ProxyError::Unavailable(message)) => Err(NodeError::ServiceUnavailable(
+                    format!("HTTP proxy unavailable: {message}"),
+                )),
+            };
+        }
         self.handle_http_with_chain(instance_id, request, Arc::new(BTreeSet::new()))
             .await
     }
 
-    async fn handle_http_with_chain(
+    pub(crate) async fn handle_http_with_chain(
         &self,
         instance_id: &InstanceId,
         request: HttpRequestData,
@@ -1503,7 +1673,9 @@ impl Node {
         &self,
         instance_id: &InstanceId,
     ) -> Result<ResolvedInstance, NodeError> {
-        if self.is_stopped(instance_id) {
+        // In cluster mode a handoff moves execution to another node while this
+        // node keeps serving its loopback Surface as an ingress proxy.
+        if self.cluster().is_none() && self.is_stopped(instance_id) {
             return Err(NodeError::Conflict(format!(
                 "instance `{instance_id}` is stopped"
             )));

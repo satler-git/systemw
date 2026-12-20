@@ -11,6 +11,17 @@ publish.workspace = true
 systemw-domain = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net", "io-util"] }
+tracing = { workspace = true }
+rusqlite = { workspace = true }
+openraft = { workspace = true }
+iroh = { workspace = true }
+iroh-blobs = { workspace = true }
+bincode = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tempfile = { workspace = true }
+rand = { workspace = true }

@@ -21,10 +21,12 @@ use crate::kv::KvLimits;
 /// Durable checkpoint target supplied by the node orchestrator. The sink must
 /// persist the KV delta and alarm update atomically under the given epoch
 /// before returning `Ok`.
+#[async_trait::async_trait]
 pub trait CheckpointSink: Send + Sync {
-    /// Persists one checkpoint. Returning an error leaves the guest's pending
-    /// buffer intact (the guest sees `state::error::unavailable`).
-    fn persist(
+    /// Persists (and, for `strict`, replicates) one checkpoint before the
+    /// guest is told it succeeded. Returning an error leaves the guest's
+    /// pending buffer intact (the guest sees `state::error::unavailable`).
+    async fn persist(
         &self,
         instance_id: &InstanceId,
         epoch: Epoch,
@@ -373,7 +375,7 @@ impl Runtime {
             .await;
         match result {
             Ok(Ok(())) => {
-                let checkpoint_error = store.data_mut().persist_pending().err();
+                let checkpoint_error = store.data_mut().persist_pending().await.err();
                 let trap = checkpoint_error.map(|e| format!("auto-checkpoint failed: {e:?}"));
                 if trap.is_some() {
                     store.data_mut().trap_rollback();
@@ -420,6 +422,7 @@ impl Runtime {
                 let trap = store
                     .data_mut()
                     .persist_pending()
+                    .await
                     .err()
                     .map(|e| format!("auto-checkpoint failed: {e:?}"));
                 if trap.is_some() {
@@ -476,6 +479,7 @@ impl Runtime {
                 let trap = store
                     .data_mut()
                     .persist_pending()
+                    .await
                     .err()
                     .map(|e| format!("auto-checkpoint failed: {e:?}"));
                 if trap.is_some() {
@@ -529,6 +533,7 @@ impl Runtime {
                 let trap = store
                     .data_mut()
                     .persist_pending()
+                    .await
                     .err()
                     .map(|e| format!("auto-checkpoint failed: {e:?}"));
                 if trap.is_some() {
@@ -603,6 +608,7 @@ impl Runtime {
                 let trap = store
                     .data_mut()
                     .persist_pending()
+                    .await
                     .err()
                     .map(|e| format!("auto-checkpoint failed: {e:?}"));
                 if trap.is_some() {

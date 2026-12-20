@@ -15,7 +15,8 @@ nix develop --command tlc -config formal/systemw_control.cfg -workers auto forma
 
 ## 検証範囲
 
-- 1 インスタンス、3 ノード（`Nodes = {n1, n2, n3}`）
+- 1 インスタンス、3 ノード（`Nodes = {n1, n2, n3}`）、整合性ポリシーは定数 `Policy`
+  (`Strict` / `BoundedLease` / `Optimistic`) で切り替え
 - 制御プレーンは Raft の実装自体を再モデル化せず、次の抽象として扱う:
   - 確定済み制御状態は線形化可能に読み出せる
   - コミット操作は現在の Active 集合の過半数が到達可能な場合のみ実行できる
@@ -25,6 +26,11 @@ nix develop --command tlc -config formal/systemw_control.cfg -workers auto forma
   - Commit 前の中止と、線形化読み出しで所有権・epoch・リースを確認してからの再開
   - 所有権リースの更新と失効、時計ズレ許容（`Skew`）を用いた自己フェンシング
   - リース失効後の引き継ぎ（`epoch + 1` のコミット、線形化読み出し後の新オーナー起動 `StartOwner`）
+    - `Strict` では takeover を許可しない
+  - Commit 後に lease が失効していても `Activate` が権威時刻で lease を再発行してよい
+    （handoff が Committed の間は競合 takeover がブロックされる）
+  - `Optimistic` では孤立ノードの `OptimisticLocalStart`（ローカル最新状態とローカル epoch で
+    即起動）を許可し、`AtMostOneExecutable` を `Policy # "Optimistic"` の条件付き不変条件にする
   - ノードのクラッシュ・分離・復帰、時刻経過
   - Active Membership の追加・正常離脱（離脱ノードはオンラインかつ非オーナー）
 - 検証する不変条件（`systemw_control.cfg`）:
@@ -69,11 +75,16 @@ nix develop --command tlc -config formal/systemw_control.cfg -workers auto forma
 
 ## 現在の結果
 
-`formal/systemw_control.cfg`（`Nodes = {n1, n2, n3}`, `MaxTime = 4`, `MaxEpoch = 3`,
-`LeaseLen = 2`, `Skew = 1`）で TLC を実行し、エラーなしで全到達状態を探索した
-（2026-12-19、TLC 2.19 / TLA+ 1.7.4）。
+`formal/run-tlc.sh` は 3 つの設定を順に実行し、いずれもエラーなしで全到達状態を探索した
+（2026-12-20、TLC 2.19 / TLA+ 1.7.4、16 workers）。
 
-- 生成状態数: 26,921,687
-- 固有状態数: 4,688,226
-- 完了状態グラフ深さ: 33
-- 実行時間: 約 27 秒（16 workers）
+- `BoundedLease` (`systemw_control.cfg`, `MaxTime = 4`): 26,899,315 generated / 4,688,226 distinct、
+  深さ 33、約 23 秒
+- `Strict` (`systemw_control_strict.cfg`, `MaxTime = 4`): 25,755,373 generated / 4,486,212 distinct、
+  深さ 33、約 22 秒
+- `Optimistic` (`systemw_control_optimistic.cfg`, `MaxTime = 3`): 24,092,819 generated / 4,131,378 distinct、
+  深さ 36、約 21 秒
+
+`Optimistic` では旧オーナーと新オーナーの並行実行を許容するため、`AtMostOneExecutable` は
+`Policy # "Optimistic"` の条件付きで検証する。それ以外の不変条件（型、所有者の Active 所属、
+handoff の整合、LeaseStateWellFormed 等）は全ポリシーで検証する。

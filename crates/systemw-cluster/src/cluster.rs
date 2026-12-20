@@ -1,0 +1,2512 @@
+//! Iroh cluster node: Raft control plane, membership, handoff, replication
+//! and the draining HTTP proxy.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use iroh_blobs::BlobsProtocol;
+use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::type_config::async_runtime::WatchReceiver;
+use openraft::{BasicNode, Raft, ReadPolicy, ServerState};
+use serde::{Deserialize, Serialize};
+use systemw_domain::{
+    ActiveMembership, AlarmUpdate, CommittedControl, ControlState, Epoch, InstanceId, KvDelta,
+    NodeId, UnixMicros,
+};
+
+use crate::host::{Artifact, HandoffPackage, HostReadiness, NodeHost, ProxyRequest, ProxyResponse};
+use crate::raft::{
+    ControlCommand, ControlReply, LogStore, RaftNetworkFactory, RaftWireRpc, StateMachineStore,
+    TypeConfig, WireAppendResult, WireInstallSnapshot, WireSnapshotResponse,
+    WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
+};
+use crate::transport::{
+    ALPN_CONTROL, ALPN_HTTP, ALPN_STATE, PeerDirectory, Transport, WireReply, endpoint_addr,
+    ok_reply, read_frame, write_frame,
+};
+use crate::{ClusterError, ControlPlane};
+
+/// Configuration for one cluster node.
+#[derive(Debug, Clone)]
+pub struct ClusterConfig {
+    /// Domain node identifier.
+    pub node_id: NodeId,
+    /// Directory for node-local cluster state (`raft.sqlite3`, `iroh.key`,
+    /// `iroh-blobs/`).
+    pub data_dir: PathBuf,
+    /// Listen address; defaults to `0.0.0.0:0`.
+    pub listen_addr: Option<SocketAddr>,
+    /// Use the n0 relay + discovery defaults instead of direct-only Iroh.
+    pub use_n0_discovery: bool,
+    /// Lease TTL for committed ownership records.
+    pub lease_ttl_micros: u64,
+    /// Maximum clock skew allowance between nodes.
+    pub max_skew_micros: u64,
+    /// Maximum time a proxy holds a request during a handoff.
+    pub proxy_hold_timeout: Duration,
+    /// Static peer list.
+    pub peers: Vec<PeerConfig>,
+    /// Optional fixed Iroh secret key (32 bytes). When absent a key is
+    /// generated and persisted under `data_dir/iroh.key`.
+    pub secret_key: Option<[u8; 32]>,
+    /// Optional Raft snapshot threshold (logs since last snapshot).
+    pub snapshot_logs: Option<u64>,
+}
+
+/// A statically configured peer.
+#[derive(Debug, Clone)]
+pub struct PeerConfig {
+    /// Domain node id.
+    pub node_id: NodeId,
+    /// Iroh endpoint id string.
+    pub endpoint_id: String,
+    /// Optional direct IP addresses.
+    pub direct_addrs: Vec<String>,
+}
+
+impl ClusterConfig {
+    /// Creates a direct-only local cluster configuration.
+    pub fn new(node_id: NodeId, data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            node_id,
+            data_dir: data_dir.into(),
+            listen_addr: None,
+            use_n0_discovery: false,
+            lease_ttl_micros: 30_000_000,
+            max_skew_micros: 1_000_000,
+            proxy_hold_timeout: Duration::from_secs(5),
+            peers: Vec::new(),
+            secret_key: None,
+            snapshot_logs: None,
+        }
+    }
+
+    /// Sets the listen address.
+    pub fn with_listen_addr(mut self, addr: SocketAddr) -> Self {
+        self.listen_addr = Some(addr);
+        self
+    }
+
+    /// Uses the n0 discovery/relay defaults.
+    pub fn with_n0_discovery(mut self, enabled: bool) -> Self {
+        self.use_n0_discovery = enabled;
+        self
+    }
+
+    /// Sets the lease TTL in microseconds.
+    pub fn with_lease_ttl_micros(mut self, micros: u64) -> Self {
+        self.lease_ttl_micros = micros;
+        self
+    }
+
+    /// Sets the maximum clock skew allowance.
+    pub fn with_max_skew_micros(mut self, micros: u64) -> Self {
+        self.max_skew_micros = micros;
+        self
+    }
+
+    /// Sets the proxy hold timeout.
+    pub fn with_proxy_hold_timeout(mut self, timeout: Duration) -> Self {
+        self.proxy_hold_timeout = timeout;
+        self
+    }
+
+    /// Sets the Raft snapshot threshold (number of logs).
+    pub fn with_snapshot_logs(mut self, logs: u64) -> Self {
+        self.snapshot_logs = Some(logs);
+        self
+    }
+
+    /// Adds a static peer.
+    pub fn with_peer(mut self, peer: PeerConfig) -> Self {
+        self.peers.push(peer);
+        self
+    }
+
+    /// Replaces the static peer list.
+    pub fn with_peers(mut self, peers: impl IntoIterator<Item = PeerConfig>) -> Self {
+        self.peers = peers.into_iter().collect();
+        self
+    }
+
+    /// Sets a fixed Iroh secret key.
+    pub fn with_secret_key(mut self, key: [u8; 32]) -> Self {
+        self.secret_key = Some(key);
+        self
+    }
+
+    /// Sets a fixed Iroh secret key when provided.
+    pub fn with_optional_secret(mut self, key: Option<[u8; 32]>) -> Self {
+        self.secret_key = key;
+        self
+    }
+}
+
+/// Returns the Iroh endpoint id string for a secret key.
+pub fn endpoint_id_from_secret(secret: &[u8; 32]) -> String {
+    SecretKey::from_bytes(secret).public().to_string()
+}
+
+/// Generates a new random secret key.
+pub fn generate_secret_key() -> [u8; 32] {
+    SecretKey::generate().to_bytes()
+}
+
+fn now_micros() -> UnixMicros {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0);
+    UnixMicros::new(micros)
+}
+
+fn load_or_create_key(config: &ClusterConfig) -> Result<[u8; 32], ClusterError> {
+    if let Some(key) = config.secret_key {
+        return Ok(key);
+    }
+    let path = config.data_dir.join("iroh.key");
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+        Ok(_) => {
+            return Err(ClusterError::Unavailable(format!(
+                "invalid Iroh key file {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ClusterError::Unavailable(format!("read Iroh key: {error}")));
+        }
+    }
+    let key = generate_secret_key();
+    use std::io::Write;
+    let tmp = config
+        .data_dir
+        .join(format!(".iroh.key.tmp-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| ClusterError::Unavailable(format!("create Iroh key: {error}")))?;
+        file.write_all(&key)
+            .map_err(|error| ClusterError::Unavailable(format!("write Iroh key: {error}")))?;
+        file.sync_all()
+            .map_err(|error| ClusterError::Unavailable(format!("sync Iroh key: {error}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, key)
+            .map_err(|error| ClusterError::Unavailable(format!("write Iroh key: {error}")))?;
+    }
+    std::fs::rename(&tmp, &path)
+        .map_err(|error| ClusterError::Unavailable(format!("commit Iroh key: {error}")))?;
+    Ok(key)
+}
+
+/// Outcome of a local Raft client write.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ForwardWriteOutcome {
+    /// The command committed and applied on this node.
+    Applied(crate::raft::ControlResponse),
+    /// This node is not the leader; the known leader (if any).
+    NotLeader(Option<String>),
+    /// Raft core reported a fatal error.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArtifactRef {
+    digest: String,
+    hash: String,
+}
+
+/// Bincode-compatible KV delta (internally tagged `KvMutation` cannot be
+/// deserialized by non-self-describing formats).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WireKvDelta {
+    mutations: Vec<WireKvMutation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum WireKvMutation {
+    Put { key: String, value: Vec<u8> },
+    Delete { key: String },
+}
+
+impl From<&KvDelta> for WireKvDelta {
+    fn from(delta: &KvDelta) -> Self {
+        Self {
+            mutations: delta
+                .mutations
+                .iter()
+                .map(|mutation| match mutation {
+                    systemw_domain::KvMutation::Put { key, value } => WireKvMutation::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                    systemw_domain::KvMutation::Delete { key } => {
+                        WireKvMutation::Delete { key: key.clone() }
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl WireKvDelta {
+    fn into_domain(self) -> KvDelta {
+        KvDelta::new(
+            self.mutations
+                .into_iter()
+                .map(|mutation| match mutation {
+                    WireKvMutation::Put { key, value } => {
+                        systemw_domain::KvMutation::Put { key, value }
+                    }
+                    WireKvMutation::Delete { key } => systemw_domain::KvMutation::Delete { key },
+                })
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct JoinRequest {
+    node_id: NodeId,
+    endpoint_id: String,
+    direct_addrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JoinResponse {
+    peers: Vec<MemberInfo>,
+}
+
+/// Cluster membership information surfaced to operators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberInfo {
+    /// Domain node id.
+    pub node_id: NodeId,
+    /// Iroh endpoint id.
+    pub endpoint_id: String,
+    /// Direct addresses.
+    pub direct_addrs: Vec<String>,
+}
+
+/// Cluster status snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterInfo {
+    /// This node.
+    pub node_id: NodeId,
+    /// Iroh endpoint id.
+    pub endpoint_id: String,
+    /// Raft role string.
+    pub role: String,
+    /// Current leader, if known.
+    pub leader: Option<NodeId>,
+    /// Committed Active Membership (Raft voters).
+    pub active_members: Vec<NodeId>,
+    /// Known peer endpoints.
+    pub peers: Vec<MemberInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum ControlRequest {
+    Raft(RaftWireRpc),
+    ForwardWrite(ControlCommand),
+    ReadState(InstanceId),
+    Prepare {
+        instance: InstanceId,
+        source: NodeId,
+        metadata: Vec<u8>,
+        artifacts: Vec<ArtifactRef>,
+    },
+    Activate {
+        instance: InstanceId,
+        committed: CommittedControl,
+        from_handoff: bool,
+    },
+    Discard {
+        instance: InstanceId,
+    },
+    Probe {
+        instance: InstanceId,
+    },
+    Replicate {
+        instance: InstanceId,
+        epoch: Epoch,
+        kv_seq: u64,
+        delta: WireKvDelta,
+        alarm: Option<AlarmUpdate>,
+    },
+    ReplicateSnapshot {
+        instance: InstanceId,
+        epoch: Epoch,
+        kv_seq: u64,
+        kv: BTreeMap<String, Vec<u8>>,
+        alarm: Option<AlarmUpdate>,
+    },
+    AddMember(JoinRequest),
+    RemoveMember {
+        node_id: NodeId,
+    },
+    Join(JoinRequest),
+    RegisterPeer(JoinRequest),
+    ClusterStatus,
+    Handoff {
+        instance: InstanceId,
+        target: Option<NodeId>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum StateRequest {
+    Stage {
+        instance: InstanceId,
+        epoch: Epoch,
+        bundle: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum ProxyRouteResult {
+    Handled(ProxyResponse),
+    NotOwner { owner: Option<NodeId> },
+    Unavailable(String),
+}
+
+/// Error from proxying an HTTP request to the current owner.
+#[derive(Debug, Clone)]
+pub enum ProxyError {
+    /// The handoff did not complete within the hold budget; respond 503 +
+    /// `Retry-After`.
+    RetryAfter,
+    /// The target or owner was unreachable / failed.
+    Unavailable(String),
+}
+
+/// A running Phase 3 cluster node.
+pub struct ClusterNode {
+    node_id: NodeId,
+    config: ClusterConfig,
+    endpoint: Endpoint,
+    transport: Arc<Transport>,
+    blobs: BlobsProtocol,
+    raft: Raft<TypeConfig, StateMachineStore>,
+    state_machine: StateMachineStore,
+    handler: RwLock<Option<Arc<dyn NodeHost>>>,
+    /// Nodes explicitly removed from the Active Membership. They may not
+    /// re-join via the Join RPC without an explicit add_member operation.
+    removed: RwLock<BTreeSet<String>>,
+    /// Handoffs currently executing in this process (for crash-recovery
+    /// distinction by node maintenance).
+    local_handoffs: RwLock<BTreeSet<String>>,
+}
+
+struct LocalHandoffGuard<'a> {
+    set: &'a RwLock<BTreeSet<String>>,
+    instance: String,
+}
+
+impl Drop for LocalHandoffGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.instance);
+    }
+}
+
+impl ClusterNode {
+    /// Starts the node: binds Iroh, opens Raft storage, and spawns the accept
+    /// loop. The node is not part of a cluster until [`Self::bootstrap`],
+    /// [`Self::join`], or membership replication puts it in the Active set.
+    pub async fn start(config: ClusterConfig) -> Result<Arc<Self>, ClusterError> {
+        std::fs::create_dir_all(&config.data_dir)
+            .map_err(|error| ClusterError::Unavailable(format!("create data dir: {error}")))?;
+        let key = load_or_create_key(&config)?;
+        let secret = SecretKey::from_bytes(&key);
+        let builder = if config.use_n0_discovery {
+            Endpoint::builder(presets::N0)
+        } else {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+        };
+        let builder = builder.secret_key(secret).alpns(vec![
+            ALPN_CONTROL.to_vec(),
+            ALPN_STATE.to_vec(),
+            ALPN_HTTP.to_vec(),
+            iroh_blobs::ALPN.to_vec(),
+        ]);
+        let bind_addr = config
+            .listen_addr
+            .unwrap_or_else(|| "0.0.0.0:0".parse().expect("valid default listen addr"));
+        let builder = builder
+            .bind_addr(bind_addr)
+            .map_err(|error| ClusterError::InvalidState(format!("invalid listen addr: {error}")))?;
+        let endpoint = builder
+            .bind()
+            .await
+            .map_err(|error| ClusterError::Unavailable(format!("bind Iroh endpoint: {error}")))?;
+
+        let blobs = iroh_blobs::store::fs::FsStore::load(config.data_dir.join("iroh-blobs"))
+            .await
+            .map_err(|error| ClusterError::Unavailable(format!("open blob store: {error}")))?;
+        let peer_entries = config
+            .peers
+            .iter()
+            .map(|peer| {
+                endpoint_addr(&peer.endpoint_id, &peer.direct_addrs)
+                    .map(|addr| (peer.node_id.clone(), addr))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let peers = Arc::new(PeerDirectory::new(peer_entries));
+        let transport = Arc::new(Transport::new(endpoint.clone(), peers, blobs));
+        let blobs_protocol = BlobsProtocol::new(&transport.blobs, None);
+
+        let db = crate::raft::RaftDb::open(config.data_dir.join("raft.sqlite3"))?;
+        let log_store = LogStore::new(db.clone());
+        let state_machine = StateMachineStore::new(db)?;
+        let raft = Raft::new(
+            raft_id(&config.node_id),
+            raft_config(config.snapshot_logs)?,
+            RaftNetworkFactory::new(Arc::clone(&transport)),
+            log_store,
+            state_machine.clone(),
+        )
+        .await
+        .map_err(|error| ClusterError::Unavailable(format!("start raft: {error}")))?;
+
+        let node = Arc::new(Self {
+            node_id: config.node_id.clone(),
+            config,
+            endpoint: endpoint.clone(),
+            transport,
+            blobs: blobs_protocol,
+            raft,
+            state_machine,
+            handler: RwLock::new(None),
+            removed: RwLock::new(BTreeSet::new()),
+            local_handoffs: RwLock::new(BTreeSet::new()),
+        });
+        let weak = Arc::downgrade(&node);
+        tokio::spawn(async move {
+            accept_loop(weak, endpoint).await;
+        });
+        Ok(node)
+    }
+
+    /// This node's identifier.
+    pub fn node_id(&self) -> &NodeId {
+        &self.node_id
+    }
+
+    /// This node's Iroh endpoint id string.
+    pub fn endpoint_id(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    /// This node's full Iroh address.
+    pub fn endpoint_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    /// Direct IP addresses this node is listening on.
+    pub fn direct_addrs(&self) -> Vec<String> {
+        self.endpoint
+            .addr()
+            .addrs
+            .iter()
+            .filter_map(|addr| match addr {
+                iroh::TransportAddr::Ip(socket) => Some(socket.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Attaches the node-service callbacks used by handoff and proxying.
+    pub fn attach_host(&self, host: Arc<dyn NodeHost>) {
+        *self
+            .handler
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    }
+
+    /// Returns the attached node host, if any.
+    pub fn host_handle(&self) -> Result<Arc<dyn NodeHost>, ClusterError> {
+        self.handler
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| ClusterError::Unavailable("node host is not attached".to_owned()))
+    }
+
+    /// Lease TTL configured for committed ownership records.
+    pub fn lease_ttl_micros(&self) -> u64 {
+        self.config.lease_ttl_micros
+    }
+
+    /// True when this processes is currently executing a handoff for the
+    /// instance (used to distinguish an active handoff from crash recovery).
+    pub fn is_handoff_running(&self, instance: &InstanceId) -> bool {
+        self.local_handoffs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(instance.as_str())
+    }
+
+    /// Asks a target node to discard its staged handoff bundle.
+    pub async fn discard_staged_on(&self, target: &NodeId, instance: &InstanceId) {
+        let _ = self
+            .transport
+            .call::<_, ()>(
+                target,
+                ALPN_CONTROL,
+                &ControlRequest::Discard {
+                    instance: instance.clone(),
+                },
+            )
+            .await;
+    }
+
+    /// Checks that a forwarded control command acts on behalf of the caller
+    /// node and is consistent with the current committed handoff state.
+    async fn forwarded_write_allowed(
+        &self,
+        command: &ControlCommand,
+        remote: &NodeId,
+    ) -> Result<(), String> {
+        use ControlCommand as Cmd;
+        let instance = match command {
+            Cmd::EnsureInitialOwner { instance, .. }
+            | Cmd::RenewLease { instance, .. }
+            | Cmd::BeginHandoff { instance, .. }
+            | Cmd::FinishDrain { instance, .. }
+            | Cmd::StageBundle { instance, .. }
+            | Cmd::CommitHandoff { instance, .. }
+            | Cmd::Activate { instance, .. }
+            | Cmd::AbortHandoff { instance, .. }
+            | Cmd::Takeover { instance, .. } => instance,
+        };
+        match command {
+            Cmd::EnsureInitialOwner { owner, .. } => {
+                if owner != remote {
+                    return Err("EnsureInitialOwner must be proposed by the owner".to_owned());
+                }
+                return Ok(());
+            }
+            Cmd::RenewLease { owner, .. } => {
+                if owner != remote {
+                    return Err("RenewLease must be proposed by the owner".to_owned());
+                }
+            }
+            Cmd::Takeover { new_owner, .. } => {
+                if new_owner != remote {
+                    return Err("Takeover must be proposed by the new owner".to_owned());
+                }
+            }
+            Cmd::BeginHandoff { from, .. } => {
+                if from != remote {
+                    return Err("BeginHandoff must be proposed by the source".to_owned());
+                }
+            }
+            _ => {}
+        }
+        let state = self
+            .read_state_linearizable(instance)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("instance `{instance}` has no control state"))?;
+        let handoff = state.handoff();
+        let allowed = match command {
+            Cmd::EnsureInitialOwner { owner, .. } | Cmd::RenewLease { owner, .. } => {
+                state.committed().owner == *owner && handoff.is_none()
+            }
+            Cmd::BeginHandoff { from, .. } => handoff.is_none() && state.committed().owner == *from,
+            Cmd::Takeover { new_owner, .. } => {
+                handoff.is_none() && state.committed().owner != *new_owner
+            }
+            Cmd::FinishDrain { .. } | Cmd::StageBundle { .. } | Cmd::AbortHandoff { .. } => {
+                handoff.is_some_and(|h| h.from == *remote)
+            }
+            Cmd::CommitHandoff { .. } => {
+                handoff.is_some_and(|h| h.from == *remote || h.to == *remote)
+            }
+            Cmd::Activate { to, .. } => {
+                handoff.is_some_and(|h| h.to == *to && h.to == *remote)
+                    || (handoff.is_none() && state.committed().owner == *to)
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!(
+                "node `{remote}` is not authorized to propose this control transition"
+            ))
+        }
+    }
+
+    /// Registers a peer's endpoint address (operator/configuration path).
+    pub fn register_peer(
+        &self,
+        node_id: &NodeId,
+        endpoint_id: &str,
+        direct_addrs: &[String],
+    ) -> Result<(), ClusterError> {
+        let addr = endpoint_addr(endpoint_id, direct_addrs)?;
+        self.transport.peers.insert(node_id, addr);
+        Ok(())
+    }
+
+    /// Registers a peer without allowing an existing node identity to be
+    /// rebound to a different Iroh endpoint id.
+    fn register_peer_compatible(
+        &self,
+        node_id: &NodeId,
+        endpoint_id: &str,
+        direct_addrs: &[String],
+    ) -> Result<(), ClusterError> {
+        let parsed = crate::transport::parse_endpoint_id(endpoint_id)?;
+        if let Some(existing) = self.transport.peers.get(node_id.as_str())
+            && existing.id != parsed
+        {
+            return Err(ClusterError::InvalidState(format!(
+                "peer `{node_id}` is already bound to a different endpoint id"
+            )));
+        }
+        self.register_peer(node_id, endpoint_id, direct_addrs)
+    }
+
+    fn peer_endpoint_id(&self, node_id: &NodeId) -> Option<String> {
+        self.transport
+            .peers
+            .get(node_id.as_str())
+            .map(|addr| addr.id.to_string())
+    }
+
+    fn is_removed(&self, node_id: &NodeId) -> bool {
+        self.removed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(node_id.as_str())
+    }
+
+    /// Initialises a single-node Raft cluster if this node is pristine.
+    pub async fn bootstrap(&self) -> Result<(), ClusterError> {
+        let initialized = {
+            let metrics = self.raft.metrics();
+            let guard = metrics.borrow_watched();
+            guard
+                .membership_config
+                .membership()
+                .voter_ids()
+                .next()
+                .is_some()
+        };
+        if !initialized {
+            let mut members = BTreeMap::new();
+            members.insert(
+                raft_id(&self.node_id),
+                BasicNode::new(self.endpoint.id().to_string()),
+            );
+            self.raft
+                .initialize(members)
+                .await
+                .map_err(|error| ClusterError::Unavailable(format!("initialize raft: {error}")))?;
+        }
+        self.wait_for_leader(Duration::from_secs(10)).await?;
+        Ok(())
+    }
+
+    /// Waits for a known leader and returns its node id.
+    pub async fn wait_for_leader(&self, timeout: Duration) -> Result<NodeId, ClusterError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(leader) = self.raft.current_leader().await {
+                return node_from_raft(&leader);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Unavailable(
+                    "timed out waiting for a Raft leader".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Waits until this node is the Raft leader.
+    pub async fn wait_until_leader(&self, timeout: Duration) -> Result<(), ClusterError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.raft.is_leader() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Unavailable(
+                    "timed out waiting to become Raft leader".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Current committed Raft membership as an [`ActiveMembership`].
+    pub fn active_membership(&self) -> Result<ActiveMembership, ClusterError> {
+        let metrics = self.raft.metrics();
+        let guard = metrics.borrow_watched();
+        let membership = guard.committed_membership_config.membership();
+        let voters = membership
+            .voter_ids()
+            .filter_map(|id| NodeId::new(id).ok())
+            .collect::<Vec<_>>();
+        ActiveMembership::new(voters).map_err(|error| ClusterError::InvalidState(error.to_string()))
+    }
+
+    /// Returns a status snapshot.
+    pub async fn cluster_info(&self) -> ClusterInfo {
+        let role = match self.raft.metrics().borrow_watched().state {
+            ServerState::Leader => "leader",
+            ServerState::Follower => "follower",
+            ServerState::Candidate => "candidate",
+            ServerState::Learner => "learner",
+            ServerState::Shutdown => "shutdown",
+        };
+        let leader = self
+            .raft
+            .current_leader()
+            .await
+            .and_then(|id| NodeId::new(id).ok());
+        let peers = self
+            .transport
+            .peers
+            .all()
+            .into_iter()
+            .map(|(node_id, addr)| {
+                let direct_addrs = addr
+                    .addrs
+                    .iter()
+                    .filter_map(|a| match a {
+                        iroh::TransportAddr::Ip(s) => Some(s.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                MemberInfo {
+                    node_id,
+                    endpoint_id: addr.id.to_string(),
+                    direct_addrs,
+                }
+            })
+            .collect();
+        let active_members = self
+            .active_membership()
+            .map(|members| members.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        ClusterInfo {
+            node_id: self.node_id.clone(),
+            endpoint_id: self.endpoint.id().to_string(),
+            role: role.to_owned(),
+            leader,
+            active_members,
+            peers,
+        }
+    }
+
+    fn stamp_and_configure(&self, command: &mut ControlCommand) {
+        command.stamp_control_now(now_micros());
+        if let Ok(active) = self.active_membership() {
+            command.set_active(active);
+        }
+    }
+
+    async fn propose_local(&self, mut command: ControlCommand) -> ForwardWriteOutcome {
+        if !self.raft.is_leader() {
+            return ForwardWriteOutcome::NotLeader(self.raft.current_leader().await);
+        }
+        self.stamp_and_configure(&mut command);
+        match self.raft.client_write(command).await {
+            Ok(response) => ForwardWriteOutcome::Applied(response.data),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
+                ForwardWriteOutcome::NotLeader(forward.leader_id)
+            }
+            Err(error) => ForwardWriteOutcome::Failed(error.to_string()),
+        }
+    }
+
+    async fn propose(&self, command: ControlCommand) -> Result<ControlReply, ClusterError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.raft.is_leader() {
+                match self.propose_local(command.clone()).await {
+                    ForwardWriteOutcome::Applied(response) => match response.result {
+                        Ok(reply) => return Ok(reply),
+                        Err(error) => return Err(ClusterError::Rejected(error)),
+                    },
+                    ForwardWriteOutcome::NotLeader(_) => {}
+                    ForwardWriteOutcome::Failed(error) => {
+                        return Err(ClusterError::Unavailable(error));
+                    }
+                }
+            } else if let Some(leader) = self.raft.current_leader().await {
+                if let Ok(leader_node) = node_from_raft(&leader)
+                    && leader_node != self.node_id
+                {
+                    match self
+                        .transport
+                        .call::<_, ForwardWriteOutcome>(
+                            &leader_node,
+                            ALPN_CONTROL,
+                            &ControlRequest::ForwardWrite(command.clone()),
+                        )
+                        .await
+                    {
+                        Ok(ForwardWriteOutcome::Applied(response)) => match response.result {
+                            Ok(reply) => return Ok(reply),
+                            Err(error) => return Err(ClusterError::Rejected(error)),
+                        },
+                        Ok(ForwardWriteOutcome::Failed(error)) => {
+                            return Err(ClusterError::Unavailable(error));
+                        }
+                        Ok(ForwardWriteOutcome::NotLeader(_)) | Err(_) => {}
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Unavailable(
+                    "no Raft leader or quorum available".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    /// Linearizable read of the full control state.
+    pub async fn read_state_linearizable(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<Option<ControlState>, ClusterError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.raft.is_leader() {
+                match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+                    Ok(_) => return Ok(self.state_machine.control_state(instance)),
+                    Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(_))) => {}
+                    Err(RaftError::APIError(error)) => {
+                        return Err(ClusterError::Unavailable(error.to_string()));
+                    }
+                    Err(RaftError::Fatal(error)) => {
+                        return Err(ClusterError::Unavailable(error.to_string()));
+                    }
+                }
+            } else if let Some(leader) = self.raft.current_leader().await {
+                if let Ok(leader_node) = node_from_raft(&leader)
+                    && leader_node != self.node_id
+                {
+                    match self
+                        .transport
+                        .call::<_, Option<ControlState>>(
+                            &leader_node,
+                            ALPN_CONTROL,
+                            &ControlRequest::ReadState(instance.clone()),
+                        )
+                        .await
+                    {
+                        Ok(state) => return Ok(state),
+                        Err(error) if error.not_leader.is_none() => {
+                            return Err(error.into());
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Unavailable(
+                    "cannot reach a Raft leader for a linearizable read".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    async fn read_state_leader_only(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<Option<ControlState>, ClusterError> {
+        match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+            Ok(_) => Ok(self.state_machine.control_state(instance)),
+            Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(forward))) => Err(
+                ClusterError::Unavailable(format!("not leader (leader: {:?})", forward.leader_id)),
+            ),
+            Err(error) => Err(ClusterError::Unavailable(error.to_string())),
+        }
+    }
+
+    /// Adds a learner and promotes it into the Active Membership via a Raft
+    /// (joint) configuration change.
+    pub async fn add_member(
+        &self,
+        node_id: NodeId,
+        endpoint_id: &str,
+        direct_addrs: &[String],
+    ) -> Result<(), ClusterError> {
+        self.register_peer_compatible(&node_id, endpoint_id, direct_addrs)?;
+        self.removed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(node_id.as_str());
+        let request = JoinRequest {
+            node_id,
+            endpoint_id: endpoint_id.to_owned(),
+            direct_addrs: direct_addrs.to_vec(),
+        };
+        if self.raft.is_leader() {
+            return self.add_member_local(request).await;
+        }
+        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        self.transport
+            .call::<_, ()>(&leader, ALPN_CONTROL, &ControlRequest::AddMember(request))
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn add_member_local(&self, request: JoinRequest) -> Result<(), ClusterError> {
+        if !self.raft.is_leader() {
+            return Err(ClusterError::Unavailable(
+                "only the Raft leader can change membership".to_owned(),
+            ));
+        }
+        self.raft
+            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .await
+            .map_err(|error| ClusterError::Unavailable(error.to_string()))?;
+        for instance in self.state_machine.instances() {
+            if let Some(state) = self.state_machine.control_state(&instance)
+                && state.handoff().is_some()
+            {
+                return Err(ClusterError::InvalidState(format!(
+                    "instance `{instance}` has a handoff in progress; finish it before changing membership"
+                )));
+            }
+        }
+        self.register_peer_compatible(
+            &request.node_id,
+            &request.endpoint_id,
+            &request.direct_addrs,
+        )?;
+        self.removed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(request.node_id.as_str());
+        let target = raft_id(&request.node_id);
+        self.raft
+            .add_learner(
+                target.clone(),
+                BasicNode::new(request.endpoint_id.clone()),
+                true,
+            )
+            .await
+            .map_err(|error| ClusterError::Unavailable(format!("add_learner: {error}")))?;
+        let current = self.active_membership()?;
+        let mut voters: BTreeSet<String> = current.iter().map(raft_id).collect();
+        voters.insert(target);
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map_err(|error| ClusterError::Unavailable(format!("change_membership: {error}")))?;
+        // Tell every member about the new peer's addresses so any future
+        // leader can reach it.
+        let peers = self.transport.peers.all();
+        for (peer_id, _) in peers {
+            if peer_id == self.node_id || peer_id == request.node_id {
+                continue;
+            }
+            let _ = self
+                .transport
+                .call::<_, ()>(
+                    &peer_id,
+                    ALPN_CONTROL,
+                    &ControlRequest::RegisterPeer(request.clone()),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Removes a non-owner node from the Active Membership.
+    pub async fn remove_member(&self, node_id: &NodeId) -> Result<(), ClusterError> {
+        if self.raft.is_leader() {
+            return self.remove_member_local(node_id).await;
+        }
+        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        self.transport
+            .call::<_, ()>(
+                &leader,
+                ALPN_CONTROL,
+                &ControlRequest::RemoveMember {
+                    node_id: node_id.clone(),
+                },
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn remove_member_local(&self, node_id: &NodeId) -> Result<(), ClusterError> {
+        if !self.raft.is_leader() {
+            return Err(ClusterError::Unavailable(
+                "only the Raft leader can change membership".to_owned(),
+            ));
+        }
+        // Use a linearizable view before changing membership.
+        self.raft
+            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .await
+            .map_err(|error| ClusterError::Unavailable(error.to_string()))?;
+        for instance in self.state_machine.instances() {
+            if let Some(state) = self.state_machine.control_state(&instance) {
+                if state.handoff().is_some() {
+                    return Err(ClusterError::InvalidState(format!(
+                        "instance `{instance}` has a handoff in progress; finish it before changing membership"
+                    )));
+                }
+                if state.committed().owner == *node_id {
+                    return Err(ClusterError::InvalidState(format!(
+                        "node `{node_id}` still owns instance `{instance}`; complete handoff first"
+                    )));
+                }
+            }
+        }
+        let current = self.active_membership()?;
+        let target = raft_id(node_id);
+        let voters: BTreeSet<String> = current
+            .iter()
+            .map(raft_id)
+            .filter(|id| id != &target)
+            .collect();
+        if voters.is_empty() {
+            return Err(ClusterError::InvalidState(
+                "cannot remove the last Active member".to_owned(),
+            ));
+        }
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map_err(|error| ClusterError::Unavailable(format!("change_membership: {error}")))?;
+        self.removed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node_id.as_str().to_owned());
+        Ok(())
+    }
+
+    /// Joins an existing cluster through the given leader node. The leader
+    /// must already know this node's endpoint id (or learn it from this RPC)
+    /// and this node must know the leader's endpoint address.
+    pub async fn join(&self, leader: &NodeId) -> Result<(), ClusterError> {
+        let request = JoinRequest {
+            node_id: self.node_id.clone(),
+            endpoint_id: self.endpoint_id(),
+            direct_addrs: self.direct_addrs(),
+        };
+        let response: JoinResponse = self
+            .transport
+            .call(leader, ALPN_CONTROL, &ControlRequest::Join(request))
+            .await
+            .map_err(ClusterError::from)?;
+        for member in response.peers {
+            self.register_peer(&member.node_id, &member.endpoint_id, &member.direct_addrs)?;
+        }
+        Ok(())
+    }
+
+    /// Executes the five-step graceful handoff of `instance` to `target` (or
+    /// to the first eligible Active member when `target` is `None`).
+    pub async fn handoff(
+        &self,
+        instance: &InstanceId,
+        target: Option<NodeId>,
+    ) -> Result<CommittedControl, ClusterError> {
+        let _handoff_guard = {
+            self.local_handoffs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(instance.as_str().to_owned());
+            LocalHandoffGuard {
+                set: &self.local_handoffs,
+                instance: instance.as_str().to_owned(),
+            }
+        };
+        let state = self
+            .read_state_linearizable(instance)
+            .await?
+            .ok_or_else(|| ClusterError::NotFound(instance.clone()))?;
+        let source = self.node_id.clone();
+        let observed = state.committed().clone();
+        if observed.owner != source {
+            return Err(ClusterError::NotOwner {
+                expected: observed.owner,
+                actual: source,
+            });
+        }
+        if state.handoff().is_some() {
+            return Err(ClusterError::InvalidState(
+                "handoff already in progress".to_owned(),
+            ));
+        }
+        let active = self.active_membership()?;
+        let host = self.host_handle()?;
+        let package: HandoffPackage = host
+            .export_package(instance)
+            .await
+            .map_err(ClusterError::Rejected)?;
+        let mut artifact_refs = Vec::new();
+        for artifact in &package.artifacts {
+            let hash = self
+                .transport
+                .add_blob(
+                    &format!("artifact-{}", artifact.digest),
+                    artifact.bytes.clone(),
+                )
+                .await?;
+            artifact_refs.push(ArtifactRef {
+                digest: artifact.digest.clone(),
+                hash: hash.to_hex(),
+            });
+        }
+        let candidates: Vec<NodeId> = match target {
+            Some(target) => vec![target],
+            None => active
+                .iter()
+                .filter(|node| **node != source)
+                .cloned()
+                .collect(),
+        };
+        if candidates.is_empty() {
+            return Err(ClusterError::InvalidState(
+                "no eligible handoff target".to_owned(),
+            ));
+        }
+        let mut chosen = None;
+        let mut last_reason = "no node could host the instance".to_owned();
+        for candidate in candidates {
+            if candidate == source || !active.contains(&candidate) {
+                continue;
+            }
+            let readiness: HostReadiness = self
+                .transport
+                .call(
+                    &candidate,
+                    ALPN_CONTROL,
+                    &ControlRequest::Prepare {
+                        instance: instance.clone(),
+                        source: source.clone(),
+                        metadata: package.metadata.clone(),
+                        artifacts: artifact_refs.clone(),
+                    },
+                )
+                .await
+                .map_err(ClusterError::from)?;
+            match readiness {
+                HostReadiness::Ready => {
+                    chosen = Some(candidate);
+                    break;
+                }
+                HostReadiness::Unavailable(reason) => last_reason = reason,
+            }
+        }
+        let Some(target_node) = chosen else {
+            return Err(ClusterError::Rejected(format!(
+                "handoff prepare failed: {last_reason}"
+            )));
+        };
+
+        // Step 2: Draining. Lease renewal may have committed while Prepare
+        // was running, so re-read the linearizable view and retry a few times
+        // until BeginHandoff succeeds with the current observed lease.
+        let mut observed = observed;
+        let mut began = false;
+        let mut last_error = None;
+        for _ in 0..10 {
+            let fresh = self
+                .read_state_linearizable(instance)
+                .await?
+                .ok_or_else(|| ClusterError::NotFound(instance.clone()))?;
+            if fresh.committed().owner != source || fresh.handoff().is_some() {
+                return Err(ClusterError::InvalidState(
+                    "ownership or handoff state changed during prepare".to_owned(),
+                ));
+            }
+            observed = fresh.committed().clone();
+            let local_now = now_micros();
+            match self
+                .begin_handoff(instance, &source, &target_node, &observed, local_now)
+                .await
+            {
+                Ok(()) => {
+                    began = true;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        }
+        if !began {
+            return Err(last_error
+                .unwrap_or_else(|| ClusterError::Rejected("failed to begin handoff".to_owned())));
+        }
+
+        // Step 3: freeze local state.
+        let epoch = observed.epoch;
+        let bundle = match host.freeze_instance(instance, epoch).await {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                let _ = self.abort_and_resume(instance, &observed).await;
+                return Err(ClusterError::Rejected(format!(
+                    "drain/freeze failed: {error}"
+                )));
+            }
+        };
+        if let Err(error) = self.finish_drain(instance, &source).await {
+            let _ = self.abort_and_resume(instance, &observed).await;
+            return Err(error);
+        }
+
+        // Step 4: transfer the State Bundle over the state ALPN. The wait for
+        // `on_before_resume` (for example Harmion frontier catch-up) must fit
+        // inside the proxy hold budget; on timeout the handoff is aborted
+        // before Commit.
+        let stage_result = match tokio::time::timeout(
+            self.config.proxy_hold_timeout.max(Duration::from_secs(1)),
+            self.transport.call::<_, ()>(
+                &target_node,
+                ALPN_STATE,
+                &StateRequest::Stage {
+                    instance: instance.clone(),
+                    epoch,
+                    bundle,
+                },
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(crate::transport::RpcCallError {
+                message: "state transfer / on_before_resume exceeded the hold budget".to_owned(),
+                not_leader: None,
+            }),
+        };
+        if let Err(error) = stage_result {
+            let _ = self.discard_on_target(&target_node, instance).await;
+            let _ = self.abort_and_resume(instance, &observed).await;
+            return Err(error.into());
+        }
+        if let Err(error) = self.stage_bundle(instance, &target_node).await {
+            let _ = self.discard_on_target(&target_node, instance).await;
+            let _ = self.abort_and_resume(instance, &observed).await;
+            return Err(error);
+        }
+
+        // Step 5 (Commit): single ownership switch point.
+        let committed = match self.commit_handoff(instance, &observed).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                let _ = self.discard_on_target(&target_node, instance).await;
+                let _ = self.abort_and_resume(instance, &observed).await;
+                return Err(error);
+            }
+        };
+
+        // Step 5 (Resume & Release): target activates; source fences.
+        let activation = self
+            .transport
+            .call::<_, ()>(
+                &target_node,
+                ALPN_CONTROL,
+                &ControlRequest::Activate {
+                    instance: instance.clone(),
+                    committed: committed.clone(),
+                    from_handoff: true,
+                },
+            )
+            .await;
+        if let Err(error) = activation {
+            let _ = host.release_instance(instance, committed.clone()).await;
+            return Err(ClusterError::Unavailable(format!(
+                "ownership committed to `{target_node}` but activation failed: {}",
+                error.message
+            )));
+        }
+        if let Err(error) = host.release_instance(instance, committed.clone()).await {
+            tracing::warn!(
+                instance = %instance,
+                error = %error,
+                "source release failed after committed handoff"
+            );
+        }
+        Ok(committed)
+    }
+
+    /// Requests a graceful handoff; when this node is not the current owner
+    /// the request is forwarded to the owner over the control ALPN.
+    pub async fn request_handoff(
+        &self,
+        instance: &InstanceId,
+        target: Option<NodeId>,
+    ) -> Result<CommittedControl, ClusterError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = self
+                .read_state_linearizable(instance)
+                .await?
+                .ok_or_else(|| ClusterError::NotFound(instance.clone()))?;
+            let owner = state.committed().owner.clone();
+            if owner == self.node_id {
+                return self.handoff(instance, target).await;
+            }
+            let result = self
+                .transport
+                .call::<_, CommittedControl>(
+                    &owner,
+                    ALPN_CONTROL,
+                    &ControlRequest::Handoff {
+                        instance: instance.clone(),
+                        target: target.clone(),
+                    },
+                )
+                .await;
+            match result {
+                Ok(committed) => return Ok(committed),
+                Err(error) if error.not_leader.is_some() => {}
+                Err(error) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ClusterError::Unavailable(format!(
+                            "handoff request to owner `{owner}` failed: {}",
+                            error.message
+                        )));
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterError::Unavailable(
+                    "timed out requesting handoff from the owner".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn abort_and_resume(
+        &self,
+        instance: &InstanceId,
+        observed: &CommittedControl,
+    ) -> Result<(), ClusterError> {
+        self.abort_handoff(instance, observed).await?;
+        let host = self.host_handle()?;
+        host.resume_after_abort(instance)
+            .await
+            .map_err(ClusterError::Rejected)
+    }
+
+    async fn discard_on_target(&self, target: &NodeId, instance: &InstanceId) {
+        let _ = self
+            .transport
+            .call::<_, ()>(
+                target,
+                ALPN_CONTROL,
+                &ControlRequest::Discard {
+                    instance: instance.clone(),
+                },
+            )
+            .await;
+    }
+
+    /// Replicates one checkpoint delta to a strict-replication quorum of the
+    /// committed Active Membership (self counts as one acknowledgement).
+    pub async fn replicate_checkpoint(
+        &self,
+        instance: &InstanceId,
+        epoch: Epoch,
+        kv_seq: u64,
+        delta: &KvDelta,
+        alarm: Option<AlarmUpdate>,
+    ) -> Result<(), ClusterError> {
+        let active = self.active_membership()?;
+        let total = active.len();
+        if total <= 1 {
+            return Ok(());
+        }
+        let peers: Vec<NodeId> = active
+            .iter()
+            .filter(|node| **node != self.node_id)
+            .cloned()
+            .collect();
+        let needed = total / 2;
+        let request = ControlRequest::Replicate {
+            instance: instance.clone(),
+            epoch,
+            kv_seq,
+            delta: WireKvDelta::from(delta),
+            alarm,
+        };
+        let transport = Arc::clone(&self.transport);
+        let futures = peers.into_iter().map(|peer| {
+            let transport = Arc::clone(&transport);
+            let request = request.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    transport.call::<_, ()>(&peer, ALPN_CONTROL, &request),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .is_some()
+            }
+        });
+        let results = futures_util::future::join_all(futures).await;
+        let acks = results.into_iter().filter(|ok| *ok).count();
+        if acks >= needed {
+            Ok(())
+        } else {
+            Err(ClusterError::Unavailable(format!(
+                "strict replication quorum not reached: {acks} of {needed} required peer acks"
+            )))
+        }
+    }
+
+    /// Sends a full replica snapshot to every other Active member and succeeds
+    /// when a strict majority acknowledges. Used for async replication,
+    /// post-failure resync and strict recovery.
+    pub async fn sync_full_state(
+        &self,
+        instance: &InstanceId,
+        epoch: Epoch,
+        kv_seq: u64,
+        kv: &BTreeMap<String, Vec<u8>>,
+        alarm: Option<AlarmUpdate>,
+    ) -> Result<(), ClusterError> {
+        let active = self.active_membership()?;
+        let total = active.len();
+        if total <= 1 {
+            return Ok(());
+        }
+        let peers: Vec<NodeId> = active
+            .iter()
+            .filter(|node| **node != self.node_id)
+            .cloned()
+            .collect();
+        let needed = total / 2;
+        let request = ControlRequest::ReplicateSnapshot {
+            instance: instance.clone(),
+            epoch,
+            kv_seq,
+            kv: kv.clone(),
+            alarm,
+        };
+        let transport = Arc::clone(&self.transport);
+        let futures = peers.into_iter().map(|peer| {
+            let transport = Arc::clone(&transport);
+            let request = request.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    transport.call::<_, ()>(&peer, ALPN_CONTROL, &request),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .is_some()
+            }
+        });
+        let results = futures_util::future::join_all(futures).await;
+        let acks = results.into_iter().filter(|ok| *ok).count();
+        if acks >= needed {
+            Ok(())
+        } else {
+            Err(ClusterError::Unavailable(format!(
+                "replica snapshot quorum not reached: {acks} of {needed} required peer acks"
+            )))
+        }
+    }
+
+    /// Distributes the current instance package and artifact blobs to other
+    /// Active members so they can host it after an owner failure.
+    pub async fn replicate_package_to_peers(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<(), ClusterError> {
+        let state = self
+            .read_state_linearizable(instance)
+            .await?
+            .ok_or_else(|| ClusterError::NotFound(instance.clone()))?;
+        if state.handoff().is_some()
+            || state.committed().owner != self.node_id
+            || self.is_handoff_running(instance)
+        {
+            return Ok(());
+        }
+        let active = self.active_membership()?;
+        let source = self.node_id.clone();
+        let host = self.host_handle()?;
+        let package: HandoffPackage = host
+            .export_package(instance)
+            .await
+            .map_err(ClusterError::Rejected)?;
+        let mut artifact_refs = Vec::new();
+        for artifact in &package.artifacts {
+            let hash = self
+                .transport
+                .add_blob(
+                    &format!("artifact-{}", artifact.digest),
+                    artifact.bytes.clone(),
+                )
+                .await?;
+            artifact_refs.push(ArtifactRef {
+                digest: artifact.digest.clone(),
+                hash: hash.to_hex(),
+            });
+        }
+        for peer in active.iter().filter(|node| **node != source) {
+            let _ = self
+                .transport
+                .call::<_, HostReadiness>(
+                    peer,
+                    ALPN_CONTROL,
+                    &ControlRequest::Prepare {
+                        instance: instance.clone(),
+                        source: source.clone(),
+                        metadata: package.metadata.clone(),
+                        artifacts: artifact_refs.clone(),
+                    },
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Proxies an internal HTTP request to the current owner, holding the
+    /// request through a handoff up to the configured budget.
+    pub async fn proxy_http(
+        &self,
+        instance: &InstanceId,
+        request: ProxyRequest,
+    ) -> Result<ProxyResponse, ProxyError> {
+        let deadline = tokio::time::Instant::now() + self.config.proxy_hold_timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ProxyError::RetryAfter);
+            }
+            let state =
+                match tokio::time::timeout(remaining, self.read_state_linearizable(instance)).await
+                {
+                    Ok(result) => {
+                        result.map_err(|error| ProxyError::Unavailable(error.to_string()))?
+                    }
+                    Err(_) => return Err(ProxyError::RetryAfter),
+                };
+            let Some(state) = state else {
+                return Err(ProxyError::Unavailable(format!(
+                    "instance `{instance}` has no committed owner"
+                )));
+            };
+            let owner = state.committed().owner.clone();
+            if state.handoff().is_none() {
+                if owner == self.node_id {
+                    let host = self
+                        .host_handle()
+                        .map_err(|error| ProxyError::Unavailable(error.to_string()))?;
+                    return host
+                        .handle_proxy(request)
+                        .await
+                        .map_err(ProxyError::Unavailable);
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(
+                    remaining,
+                    self.transport
+                        .call::<_, ProxyRouteResult>(&owner, ALPN_HTTP, &request),
+                )
+                .await
+                {
+                    Ok(Ok(ProxyRouteResult::Handled(response))) => return Ok(response),
+                    Ok(Ok(ProxyRouteResult::NotOwner { .. })) => {}
+                    Ok(Ok(ProxyRouteResult::Unavailable(message))) => {
+                        return Err(ProxyError::Unavailable(message));
+                    }
+                    Ok(Err(error)) => return Err(ProxyError::Unavailable(error.message)),
+                    Err(_) => {
+                        return Err(ProxyError::Unavailable(
+                            "proxy request to the owner timed out".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProxyError::RetryAfter);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Attempts a failure takeover of `instance` (bounded-lease/optimistic)
+    /// once `lease_until + 2 * max_skew` has passed on the local clock, then
+    /// activates replicated state.
+    pub async fn try_takeover(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<Option<CommittedControl>, ClusterError> {
+        let Some(state) = self.read_state_linearizable(instance).await? else {
+            return Ok(None);
+        };
+        if state.handoff().is_some() {
+            return Ok(None);
+        }
+        let committed = state.committed().clone();
+        if committed.owner == self.node_id {
+            return Ok(None);
+        }
+        let active = self.active_membership()?;
+        if !active.contains(&self.node_id) {
+            return Ok(None);
+        }
+        let local_now = now_micros();
+        if !committed.takeover_allowed_at(local_now, self.config.max_skew_micros) {
+            return Ok(None);
+        }
+        let host = self.host_handle()?;
+        // Do not commit ownership unless the local node can actually host the
+        // instance (package present, secrets, extension health, node type).
+        match host.probe_readiness(instance).await {
+            Ok(HostReadiness::Ready) => {}
+            Ok(HostReadiness::Unavailable(_)) | Err(_) => return Ok(None),
+        }
+        let new_committed = self
+            .takeover(instance, &self.node_id, &committed, local_now)
+            .await?;
+        host.activate_instance(instance, new_committed.clone(), false)
+            .await
+            .map_err(ClusterError::Rejected)?;
+        Ok(Some(new_committed))
+    }
+
+    /// Stops background Raft work and closes the endpoint.
+    pub async fn shutdown(&self) {
+        let _ = self.raft.shutdown().await;
+        self.endpoint.close().await;
+    }
+}
+
+#[async_trait]
+impl ControlPlane for ClusterNode {
+    async fn read_control(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<CommittedControl>, ClusterError> {
+        Ok(self
+            .read_state_linearizable(instance_id)
+            .await?
+            .map(|state| state.committed().clone()))
+    }
+
+    async fn read_control_state(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<ControlState>, ClusterError> {
+        self.read_state_linearizable(instance_id).await
+    }
+
+    async fn ensure_initial_owner(
+        &self,
+        instance_id: &InstanceId,
+        owner: &NodeId,
+        _now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        let active = self.active_membership()?;
+        let reply = self
+            .propose(ControlCommand::EnsureInitialOwner {
+                instance: instance_id.clone(),
+                owner: owner.clone(),
+                active,
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        match reply {
+            ControlReply::Committed(committed) => Ok(committed),
+            _ => Err(ClusterError::InvalidState(
+                "unexpected reply for ensure_initial_owner".to_owned(),
+            )),
+        }
+    }
+
+    async fn renew_lease(
+        &self,
+        instance_id: &InstanceId,
+        owner: &NodeId,
+        epoch: Epoch,
+        _now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        let state = self
+            .read_state_linearizable(instance_id)
+            .await?
+            .ok_or_else(|| ClusterError::NotFound(instance_id.clone()))?;
+        let committed = state.committed().clone();
+        if committed.owner != *owner {
+            return Err(ClusterError::NotOwner {
+                expected: committed.owner,
+                actual: owner.clone(),
+            });
+        }
+        if committed.epoch != epoch {
+            return Err(ClusterError::EpochMismatch {
+                expected: committed.epoch,
+                actual: epoch,
+            });
+        }
+        let active = self.active_membership()?;
+        let reply = self
+            .propose(ControlCommand::RenewLease {
+                instance: instance_id.clone(),
+                owner: owner.clone(),
+                epoch,
+                active,
+                observed: committed,
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        match reply {
+            ControlReply::Committed(committed) => Ok(committed),
+            _ => Err(ClusterError::InvalidState(
+                "unexpected reply for renew_lease".to_owned(),
+            )),
+        }
+    }
+
+    async fn active_members(&self) -> Result<ActiveMembership, ClusterError> {
+        self.active_membership()
+    }
+
+    async fn begin_handoff(
+        &self,
+        instance_id: &InstanceId,
+        from: &NodeId,
+        to: &NodeId,
+        observed: &CommittedControl,
+        local_now: UnixMicros,
+    ) -> Result<(), ClusterError> {
+        let active = self.active_membership()?;
+        self.propose(ControlCommand::BeginHandoff {
+            instance: instance_id.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            active,
+            observed: observed.clone(),
+            local_now,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn finish_drain(
+        &self,
+        instance_id: &InstanceId,
+        from: &NodeId,
+    ) -> Result<(), ClusterError> {
+        self.propose(ControlCommand::FinishDrain {
+            instance: instance_id.clone(),
+            from: from.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn stage_bundle(
+        &self,
+        instance_id: &InstanceId,
+        to: &NodeId,
+    ) -> Result<(), ClusterError> {
+        self.propose(ControlCommand::StageBundle {
+            instance: instance_id.clone(),
+            to: to.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn commit_handoff(
+        &self,
+        instance_id: &InstanceId,
+        observed: &CommittedControl,
+    ) -> Result<CommittedControl, ClusterError> {
+        let active = self.active_membership()?;
+        let reply = self
+            .propose(ControlCommand::CommitHandoff {
+                instance: instance_id.clone(),
+                active,
+                observed: observed.clone(),
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        match reply {
+            ControlReply::Committed(committed) => Ok(committed),
+            _ => Err(ClusterError::InvalidState(
+                "unexpected reply for commit_handoff".to_owned(),
+            )),
+        }
+    }
+
+    async fn activate(
+        &self,
+        instance_id: &InstanceId,
+        to: &NodeId,
+        observed: &CommittedControl,
+        local_now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        let reply = self
+            .propose(ControlCommand::Activate {
+                instance: instance_id.clone(),
+                to: to.clone(),
+                observed: observed.clone(),
+                local_now,
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        match reply {
+            ControlReply::Committed(committed) => Ok(committed),
+            _ => Err(ClusterError::InvalidState(
+                "unexpected reply for activate".to_owned(),
+            )),
+        }
+    }
+
+    async fn abort_handoff(
+        &self,
+        instance_id: &InstanceId,
+        observed: &CommittedControl,
+    ) -> Result<(), ClusterError> {
+        self.propose(ControlCommand::AbortHandoff {
+            instance: instance_id.clone(),
+            observed: observed.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn takeover(
+        &self,
+        instance_id: &InstanceId,
+        new_owner: &NodeId,
+        observed: &CommittedControl,
+        local_now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        let active = self.active_membership()?;
+        let reply = self
+            .propose(ControlCommand::Takeover {
+                instance: instance_id.clone(),
+                new_owner: new_owner.clone(),
+                active,
+                observed: observed.clone(),
+                local_now,
+                max_skew_micros: self.config.max_skew_micros,
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        match reply {
+            ControlReply::Committed(committed) => Ok(committed),
+            _ => Err(ClusterError::InvalidState(
+                "unexpected reply for takeover".to_owned(),
+            )),
+        }
+    }
+}
+
+async fn accept_loop(weak: Weak<ClusterNode>, endpoint: Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let Some(node) = weak.upgrade() else {
+            endpoint.close().await;
+            return;
+        };
+        tokio::spawn(async move {
+            let connection = match incoming.await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::debug!(error = %error, "cluster connection handshake failed");
+                    return;
+                }
+            };
+            let remote = connection.remote_id();
+            let Some(remote_node) = node.transport.peers.node_for_endpoint(&remote) else {
+                tracing::warn!(remote = %remote, "rejecting unknown cluster peer");
+                connection.close(2u32.into(), b"unknown peer");
+                return;
+            };
+            let alpn = connection.alpn().to_vec();
+            if alpn == ALPN_CONTROL {
+                serve_control(node, connection, remote_node).await;
+            } else if alpn == ALPN_STATE {
+                if !node.peer_is_member(&remote_node) {
+                    connection.close(3u32.into(), b"not a member");
+                    return;
+                }
+                serve_state(node, connection, remote_node).await;
+            } else if alpn == ALPN_HTTP {
+                if !node.peer_is_member(&remote_node) {
+                    connection.close(3u32.into(), b"not a member");
+                    return;
+                }
+                serve_http(node, connection).await;
+            } else if alpn == iroh_blobs::ALPN {
+                if !node.peer_is_member(&remote_node) {
+                    connection.close(3u32.into(), b"not a member");
+                    return;
+                }
+                let blobs = Arc::new(node.blobs.clone());
+                if let Err(error) =
+                    iroh::protocol::ProtocolHandler::accept(&*blobs, connection).await
+                {
+                    tracing::debug!(error = %error, "blob protocol error");
+                }
+            } else {
+                connection.close(4u32.into(), b"unsupported alpn");
+            }
+        });
+    }
+}
+
+impl ClusterNode {
+    fn peer_is_member(&self, remote: &NodeId) -> bool {
+        let metrics = self.raft.metrics();
+        let guard = metrics.borrow_watched();
+        let membership = guard.committed_membership_config.membership();
+        let mut any = false;
+        for id in membership.voter_ids() {
+            any = true;
+            if id == remote.as_str() {
+                return true;
+            }
+        }
+        // Before the first membership entry is applied, allow known peers so
+        // a joining learner can receive the initial log.
+        !any
+    }
+}
+
+async fn serve_control(
+    node: Arc<ClusterNode>,
+    connection: iroh::endpoint::Connection,
+    remote: NodeId,
+) {
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let node = Arc::clone(&node);
+        let remote = remote.clone();
+        tokio::spawn(async move {
+            let reply = match read_frame(&mut recv).await {
+                Ok(bytes) => match bincode::deserialize::<ControlRequest>(&bytes) {
+                    Ok(request) => dispatch_control(&node, &remote, request).await,
+                    Err(error) => WireReply::Err(format!("decode control request: {error}")),
+                },
+                Err(error) => WireReply::Err(format!("read control request: {error}")),
+            };
+            if let Ok(bytes) = bincode::serialize(&reply) {
+                let _ = write_frame(&mut send, &bytes).await;
+            }
+            let _ = send.finish();
+        });
+    }
+}
+
+async fn serve_state(
+    node: Arc<ClusterNode>,
+    connection: iroh::endpoint::Connection,
+    remote: NodeId,
+) {
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let node = Arc::clone(&node);
+        let remote = remote.clone();
+        tokio::spawn(async move {
+            let reply = match read_frame(&mut recv).await {
+                Ok(bytes) => match bincode::deserialize::<StateRequest>(&bytes) {
+                    Ok(request) => dispatch_state(&node, &remote, request).await,
+                    Err(error) => WireReply::Err(format!("decode state request: {error}")),
+                },
+                Err(error) => WireReply::Err(format!("read state request: {error}")),
+            };
+            if let Ok(bytes) = bincode::serialize(&reply) {
+                let _ = write_frame(&mut send, &bytes).await;
+            }
+            let _ = send.finish();
+        });
+    }
+}
+
+async fn serve_http(node: Arc<ClusterNode>, connection: iroh::endpoint::Connection) {
+    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let node = Arc::clone(&node);
+        tokio::spawn(async move {
+            let reply = match read_frame(&mut recv).await {
+                Ok(bytes) => match bincode::deserialize::<ProxyRequest>(&bytes) {
+                    Ok(request) => match dispatch_proxy(&node, request).await {
+                        Ok(result) => ok_reply(&result),
+                        Err(error) => WireReply::Err(error.to_string()),
+                    },
+                    Err(error) => WireReply::Err(format!("decode proxy request: {error}")),
+                },
+                Err(error) => WireReply::Err(format!("read proxy request: {error}")),
+            };
+            if let Ok(bytes) = bincode::serialize(&reply) {
+                let _ = write_frame(&mut send, &bytes).await;
+            }
+            let _ = send.finish();
+        });
+    }
+}
+
+async fn dispatch_proxy(
+    node: &Arc<ClusterNode>,
+    request: ProxyRequest,
+) -> Result<ProxyRouteResult, ClusterError> {
+    let instance = request.instance_id.clone();
+    let Some(state) = node.read_state_linearizable(&instance).await? else {
+        return Ok(ProxyRouteResult::Unavailable(format!(
+            "instance `{instance}` has no committed owner"
+        )));
+    };
+    let local_now = now_micros();
+    if state.handoff().is_none() && state.can_execute(&node.node_id, local_now) {
+        let host = node.host_handle()?;
+        return match host.handle_proxy(request).await {
+            Ok(response) => Ok(ProxyRouteResult::Handled(response)),
+            Err(error) => Ok(ProxyRouteResult::Unavailable(error)),
+        };
+    }
+    Ok(ProxyRouteResult::NotOwner {
+        owner: Some(state.committed().owner.clone()),
+    })
+}
+
+async fn dispatch_state(
+    node: &Arc<ClusterNode>,
+    remote: &NodeId,
+    request: StateRequest,
+) -> WireReply {
+    match request {
+        StateRequest::Stage {
+            instance,
+            epoch,
+            bundle,
+        } => {
+            // The target must be the current handoff destination, the sender
+            // must be the handoff source (current owner), and the bundle epoch
+            // must match the authoritative committed epoch.
+            let state = match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => state,
+                Ok(None) => return WireReply::Err("instance has no control state".to_owned()),
+                Err(error) => return WireReply::Err(error.to_string()),
+            };
+            let Some(handoff) = state.handoff() else {
+                return WireReply::Err("no handoff is in progress for this instance".to_owned());
+            };
+            if handoff.stage != systemw_domain::HandoffStage::Frozen
+                || handoff.from != *remote
+                || handoff.to != node.node_id
+                || epoch != state.committed().epoch
+            {
+                return WireReply::Err(
+                    "state transfer does not match the committed handoff".to_owned(),
+                );
+            }
+            match node.host_handle() {
+                Ok(host) => match host.stage_bundle(&instance, epoch, bundle).await {
+                    Ok(()) => ok_reply(&()),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+    }
+}
+
+async fn dispatch_control(
+    node: &Arc<ClusterNode>,
+    remote: &NodeId,
+    request: ControlRequest,
+) -> WireReply {
+    let allow_non_member = matches!(
+        request,
+        ControlRequest::Join(_) | ControlRequest::ClusterStatus
+    );
+    if !allow_non_member && !node.peer_is_member(remote) {
+        return WireReply::Err(format!("node `{remote}` is not an Active member"));
+    }
+    match request {
+        ControlRequest::Raft(rpc) => dispatch_raft(node, rpc).await,
+        ControlRequest::ForwardWrite(command) => {
+            if let Err(error) = node.forwarded_write_allowed(&command, remote).await {
+                return WireReply::Err(error);
+            }
+            ok_reply(&node.propose_local(command).await)
+        }
+        ControlRequest::ReadState(instance) => {
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.read_state_leader_only(&instance).await {
+                Ok(state) => ok_reply(&state),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::Prepare {
+            instance,
+            source,
+            metadata,
+            artifacts,
+        } => {
+            if source != *remote {
+                return WireReply::Err("Prepare source must be the caller".to_owned());
+            }
+            match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => {
+                    if state.committed().owner != source || state.handoff().is_some() {
+                        return WireReply::Err(
+                            "Prepare must come from the current owner with no handoff in progress"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return WireReply::Err("instance has no control state".to_owned());
+                }
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            let mut fetched = Vec::new();
+            for artifact in artifacts {
+                let hash: iroh_blobs::Hash = match artifact.hash.parse() {
+                    Ok(hash) => hash,
+                    Err(error) => {
+                        return WireReply::Err(format!("invalid blob hash: {error}"));
+                    }
+                };
+                let name = format!("artifact-{}", artifact.digest);
+                match node.transport.fetch_blob(&source, hash, &name).await {
+                    Ok(bytes) => fetched.push(Artifact {
+                        digest: artifact.digest,
+                        bytes,
+                    }),
+                    Err(error) => return WireReply::Err(error.to_string()),
+                }
+            }
+            match node.host_handle() {
+                Ok(host) => match host.prepare_package(&instance, metadata, fetched).await {
+                    Ok(readiness) => ok_reply(&readiness),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::Activate {
+            instance,
+            committed,
+            from_handoff,
+        } => {
+            match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => {
+                    let allowed = state
+                        .handoff()
+                        .is_some_and(|h| h.from == *remote || h.to == *remote)
+                        || state.committed().owner == *remote;
+                    if !allowed {
+                        return WireReply::Err(
+                            "Activate must come from the handoff source or target".to_owned(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return WireReply::Err("instance has no control state".to_owned());
+                }
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            match node.host_handle() {
+                Ok(host) => match host
+                    .activate_instance(&instance, committed, from_handoff)
+                    .await
+                {
+                    Ok(()) => ok_reply(&()),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::Discard { instance } => {
+            match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => {
+                    let allowed = state.handoff().is_some_and(|h| h.from == *remote)
+                        || state.committed().owner == *remote;
+                    if !allowed {
+                        return WireReply::Err(
+                            "Discard must come from the handoff source".to_owned(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return WireReply::Err("instance has no control state".to_owned());
+                }
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            match node.host_handle() {
+                Ok(host) => match host.discard_staged(&instance).await {
+                    Ok(()) => ok_reply(&()),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::Probe { instance } => match node.host_handle() {
+            Ok(host) => match host.probe_readiness(&instance).await {
+                Ok(readiness) => ok_reply(&readiness),
+                Err(error) => WireReply::Err(error),
+            },
+            Err(error) => WireReply::Err(error.to_string()),
+        },
+        ControlRequest::Replicate {
+            instance,
+            epoch,
+            kv_seq,
+            delta,
+            alarm,
+        } => {
+            match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => {
+                    let committed = state.committed();
+                    let handoff_ok = state
+                        .handoff()
+                        .is_none_or(|h| h.stage.is_pre_commit() && h.from == committed.owner);
+                    if committed.owner != *remote || committed.epoch != epoch || !handoff_ok {
+                        return WireReply::Err(
+                            "replication must come from the current owner at the committed epoch"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return WireReply::Err("instance has no control state".to_owned());
+                }
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            match node.host_handle() {
+                Ok(host) => match host
+                    .replicate_checkpoint(&instance, epoch, kv_seq, delta.into_domain(), alarm)
+                    .await
+                {
+                    Ok(()) => ok_reply(&()),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::AddMember(request) => {
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.add_member_local(request).await {
+                Ok(()) => ok_reply(&()),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::RemoveMember { node_id } => {
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.remove_member_local(&node_id).await {
+                Ok(()) => ok_reply(&()),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::ReplicateSnapshot {
+            instance,
+            epoch,
+            kv_seq,
+            kv,
+            alarm,
+        } => {
+            match node.read_state_linearizable(&instance).await {
+                Ok(Some(state)) => {
+                    let committed = state.committed();
+                    let handoff_ok = state
+                        .handoff()
+                        .is_none_or(|h| h.stage.is_pre_commit() && h.from == committed.owner);
+                    if committed.owner != *remote || committed.epoch != epoch || !handoff_ok {
+                        return WireReply::Err(
+                            "snapshot replication must come from the current owner at the committed epoch"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return WireReply::Err("instance has no control state".to_owned());
+                }
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            match node.host_handle() {
+                Ok(host) => match host
+                    .replicate_snapshot(&instance, epoch, kv_seq, kv, alarm)
+                    .await
+                {
+                    Ok(()) => ok_reply(&()),
+                    Err(error) => WireReply::Err(error),
+                },
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::Join(request) => {
+            if request.node_id != *remote {
+                return WireReply::Err("Join node id must match the caller".to_owned());
+            }
+            if node.peer_endpoint_id(remote).as_deref() != Some(request.endpoint_id.as_str()) {
+                return WireReply::Err(
+                    "Join endpoint id must match the registered endpoint".to_owned(),
+                );
+            }
+            if node.is_removed(remote) {
+                return WireReply::Err(
+                    "removed node must be re-added explicitly before joining".to_owned(),
+                );
+            }
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.add_member_local(request).await {
+                Ok(()) => {
+                    let peers = node
+                        .transport
+                        .peers
+                        .all()
+                        .into_iter()
+                        .map(|(node_id, addr)| MemberInfo {
+                            node_id,
+                            endpoint_id: addr.id.to_string(),
+                            direct_addrs: addr
+                                .addrs
+                                .iter()
+                                .filter_map(|a| match a {
+                                    iroh::TransportAddr::Ip(socket) => Some(socket.to_string()),
+                                    _ => None,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    ok_reply(&JoinResponse { peers })
+                }
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::RegisterPeer(request) => {
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.register_peer_compatible(
+                &request.node_id,
+                &request.endpoint_id,
+                &request.direct_addrs,
+            ) {
+                Ok(()) => ok_reply(&()),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        ControlRequest::ClusterStatus => ok_reply(&node.cluster_info().await),
+        ControlRequest::Handoff { instance, target } => match node.handoff(&instance, target).await
+        {
+            Ok(committed) => ok_reply(&committed),
+            Err(error) => WireReply::Err(error.to_string()),
+        },
+    }
+}
+
+async fn dispatch_raft(node: &Arc<ClusterNode>, rpc: RaftWireRpc) -> WireReply {
+    match rpc {
+        RaftWireRpc::Append(request) => match node.raft.append_entries(request).await {
+            Ok(result) => ok_reply(&WireAppendResult {
+                result: result.map_err(Into::into),
+            }),
+            Err(error) => WireReply::Err(error.to_string()),
+        },
+        RaftWireRpc::Vote(request) => match node.raft.vote(request).await {
+            Ok(response) => ok_reply(&WireVoteResponse { response }),
+            Err(error) => WireReply::Err(error.to_string()),
+        },
+        RaftWireRpc::PreVote(request) => match node.raft.pre_vote(request).await {
+            Ok(response) => ok_reply(&WireVoteResponse { response }),
+            Err(error) => WireReply::Err(error.to_string()),
+        },
+        RaftWireRpc::InstallSnapshot(WireInstallSnapshot { vote, meta, data }) => {
+            let snapshot = openraft::storage::Snapshot {
+                meta,
+                snapshot: data,
+            };
+            match node.raft.install_full_snapshot(vote, snapshot).await {
+                Ok(response) => ok_reply(&WireSnapshotResponse { response }),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+        RaftWireRpc::TransferLeader(request) => {
+            match node.raft.handle_transfer_leader(request).await {
+                Ok(response) => ok_reply(&WireTransferLeaderResponse { response }),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn control_request_roundtrip_variants() {
+        let vote = openraft::Vote::new(0u64, "node-a".to_owned());
+        let req = ControlRequest::Raft(RaftWireRpc::Vote(openraft::raft::VoteRequest::new(
+            vote, None,
+        )));
+        let bytes = bincode::serialize(&req).unwrap();
+        eprintln!("vote bytes: {bytes:?}");
+        let _: ControlRequest = bincode::deserialize(&bytes).unwrap();
+
+        let req = ControlRequest::ForwardWrite(ControlCommand::FinishDrain {
+            instance: InstanceId::parse("mote").unwrap(),
+            from: NodeId::new("node-a").unwrap(),
+        });
+        let bytes = bincode::serialize(&req).unwrap();
+        let _: ControlRequest = bincode::deserialize(&bytes).unwrap();
+
+        let delta = systemw_domain::KvDelta::new(vec![systemw_domain::KvMutation::Put {
+            key: "seed_count".to_owned(),
+            value: b"1".to_vec(),
+        }]);
+        let req = ControlRequest::Replicate {
+            instance: InstanceId::parse("demo").unwrap(),
+            epoch: Epoch::INITIAL,
+            kv_seq: 1,
+            delta: WireKvDelta::from(&delta),
+            alarm: None,
+        };
+        let bytes = bincode::serialize(&req).unwrap();
+        let _: ControlRequest = bincode::deserialize(&bytes).unwrap();
+    }
+}

@@ -1,0 +1,560 @@
+//! Phase 3 integration: Node + Cluster handoff, state transfer, strict
+//! replication and health-driven migration.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+use systemw_cluster::{
+    ClusterConfig, ClusterNode, ControlPlane, endpoint_id_from_secret, generate_secret_key,
+};
+use systemw_domain::{InstanceId, NodeId, TriggerName};
+use systemw_node::cluster_handler::NodeClusterHost;
+use systemw_node::{Node, NodeConfig};
+use systemw_protocol::admin::{ArtifactRef, CapabilityApproval};
+use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
+use systemw_runtime::extension::ExtensionError;
+use systemw_runtime::{Extension, ExtensionContext, HealthStatus};
+
+const APP: &str = r#"
+[app]
+id = "acceptance"
+wasm = "guest_acceptance.wasm"
+
+[config]
+required = ["prompt_name"]
+
+[capabilities]
+http_outgoing = ["https://api.example.test/*"]
+secrets = ["OPENAI_API_KEY"]
+
+[[capabilities.secret_headers]]
+secret = "OPENAI_API_KEY"
+header = "Authorization"
+template = "Bearer {secret}"
+hosts = ["api.example.test"]
+"#;
+
+const INSTANCE: &str = r#"
+[instance]
+id = "demo"
+app = "acceptance"
+consistency = "strict"
+
+[config]
+prompt_name = "cluster-prompt"
+
+[secrets]
+OPENAI_API_KEY = "openai-personal"
+
+[triggers.oneshot.seed]
+
+[triggers.http]
+ingress = "none"
+"#;
+
+fn fixture() -> Option<Vec<u8>> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../fixtures/guests/acceptance/target/wasm32-wasip3/release/guest_acceptance.wasm",
+    );
+    std::fs::read(path).ok()
+}
+
+fn digest_hex(bytes: &[u8]) -> ContentDigest {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::new();
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    ContentDigest::parse(format!("sha256:{hex}")).unwrap()
+}
+
+async fn start_node(
+    name: &str,
+    secret: [u8; 32],
+    peer: Option<(NodeId, String, Vec<String>)>,
+) -> (Arc<Node>, Arc<ClusterNode>) {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let node_id = NodeId::new(name).unwrap();
+    let mut cluster_config = ClusterConfig::new(node_id.clone(), dir.join("cluster"))
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret)
+        .with_lease_ttl_micros(30_000_000)
+        .with_max_skew_micros(1_000);
+    if let Some((peer_node, peer_endpoint, peer_addrs)) = peer {
+        cluster_config = cluster_config.with_peer(systemw_cluster::PeerConfig {
+            node_id: peer_node,
+            endpoint_id: peer_endpoint,
+            direct_addrs: peer_addrs,
+        });
+    }
+    let cluster = ClusterNode::start(cluster_config).await.unwrap();
+    let node = Arc::new(
+        Node::open_with_control(
+            NodeConfig::new(node_id, &dir).with_lease_ttl_micros(30_000_000),
+            cluster.clone(),
+        )
+        .unwrap(),
+    );
+    node.bind_self();
+    node.attach_cluster(cluster.clone());
+    cluster.attach_host(Arc::new(NodeClusterHost::new(Arc::downgrade(&node))));
+    (node, cluster)
+}
+
+async fn wait_until<F: Fn() -> bool>(what: &str, condition: F) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if condition() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn artifact(digest: &ContentDigest, bytes: &[u8]) -> ArtifactRef {
+    ArtifactRef {
+        digest: digest.clone(),
+        blob: BlobId::parse(digest.to_string()).unwrap(),
+        size_bytes: bytes.len() as u64,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_node_node_handoff_and_strict_replication() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a_id = NodeId::new("node-a").unwrap();
+    let node_b_id = NodeId::new("node-b").unwrap();
+
+    let (node_a, cluster_a) = start_node("node-a", secret_a, None).await;
+    let (node_b, cluster_b) = start_node("node-b", secret_b, None).await;
+    let a_addrs = cluster_a.direct_addrs();
+    let b_addrs = cluster_b.direct_addrs();
+    cluster_a
+        .register_peer(&node_b_id, &endpoint_b, &b_addrs)
+        .unwrap();
+    cluster_b
+        .register_peer(&node_a_id, &endpoint_a, &a_addrs)
+        .unwrap();
+
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+    // B joins through the leader RPC (leader already knows B's endpoint).
+    cluster_b.join(&node_a_id).await.unwrap();
+    wait_until("two-node membership", || {
+        cluster_b
+            .active_membership()
+            .map(|members| members.len() == 2)
+            .unwrap_or(false)
+    })
+    .await;
+
+    // Publish and apply on A (owner), and provision the node-local secret on
+    // both nodes before handoff Prepare.
+    let digest = digest_hex(&wasm);
+    node_a.put_blob(&digest, &wasm).unwrap();
+    let wasm_ref = artifact(&digest, &wasm);
+    let revision_id = compute_revision_id(APP, &digest, None);
+    node_a
+        .publish_app(APP, revision_id, wasm_ref, None)
+        .unwrap();
+    let plan = node_a.plan_instance(INSTANCE).unwrap();
+    let approval = CapabilityApproval {
+        fingerprint: plan.capability_fingerprint.clone(),
+        approved_by: "owner".to_owned(),
+        approved_at_micros: 1,
+    };
+    node_a
+        .apply_instance(INSTANCE, Some(approval))
+        .await
+        .unwrap();
+    node_a.secret_set("openai-personal", b"secret-a").unwrap();
+    node_b.secret_set("openai-personal", b"secret-b").unwrap();
+
+    let instance = InstanceId::parse("demo").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+    node_a.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_a.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"1".as_slice())
+    );
+    // Strict replication should have pushed the checkpoint to B (replica).
+    wait_until("replica checkpoint", || {
+        node_b
+            .kv_get(&instance, "seed_count")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(b"1".as_slice())
+    })
+    .await;
+
+    // Handoff A -> B: package, state bundle, commit and activation.
+    let committed = node_a
+        .handoff_instance(&instance, Some(node_b_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(committed.owner, node_b_id);
+    assert_eq!(committed.epoch.get(), 2);
+    assert_eq!(
+        node_b.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"1".as_slice())
+    );
+    // The new owner continues from the transferred state.
+    node_b.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_b.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"2".as_slice())
+    );
+    wait_until("strict replication back to A", || {
+        node_a
+            .kv_get(&instance, "seed_count")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(b"2".as_slice())
+    })
+    .await;
+    // The old owner is fenced: its trigger fails.
+    assert!(node_a.run_oneshot(&instance, &seed).await.is_err());
+
+    // Handoff back B -> A (request forwarded from a non-owner node).
+    let back = node_b
+        .handoff_instance(&instance, Some(node_a_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(back.owner, node_a_id);
+    assert_eq!(back.epoch.get(), 3);
+    node_a.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_a.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"3".as_slice())
+    );
+
+    cluster_a.shutdown().await;
+    cluster_b.shutdown().await;
+}
+
+struct ToggleExtension {
+    id: systemw_domain::ExtId,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Extension for ToggleExtension {
+    fn id(&self) -> &systemw_domain::ExtId {
+        &self.id
+    }
+    fn validate_config(&self, _ctx: &ExtensionContext) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+    fn health(&self) -> HealthStatus {
+        if self.healthy.load(std::sync::atomic::Ordering::SeqCst) {
+            HealthStatus::Ready
+        } else {
+            HealthStatus::degraded("test_unhealthy", "simulated health degradation")
+        }
+    }
+}
+
+const EXT_INSTANCE: &str = r#"
+[instance]
+id = "migrated"
+app = "acceptance"
+consistency = "bounded-lease"
+
+[config]
+prompt_name = "migration-prompt"
+
+[secrets]
+OPENAI_API_KEY = "openai-personal"
+
+[triggers.oneshot.seed]
+
+[triggers.http]
+ingress = "none"
+
+[ext.toggle]
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_driven_handoff_migrates_to_healthy_node() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a_id = NodeId::new("node-a").unwrap();
+    let node_b_id = NodeId::new("node-b").unwrap();
+    let (node_a, cluster_a) = start_node("node-a", secret_a, None).await;
+    let (node_b, cluster_b) = start_node("node-b", secret_b, None).await;
+    let healthy_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let healthy_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ext_id = systemw_domain::ExtId::parse("toggle").unwrap();
+    node_a.register_extension(Arc::new(ToggleExtension {
+        id: ext_id.clone(),
+        healthy: Arc::clone(&healthy_a),
+    }));
+    node_b.register_extension(Arc::new(ToggleExtension {
+        id: ext_id,
+        healthy: Arc::clone(&healthy_b),
+    }));
+    let a_addrs = cluster_a.direct_addrs();
+    let b_addrs = cluster_b.direct_addrs();
+    cluster_a
+        .register_peer(&node_b_id, &endpoint_b, &b_addrs)
+        .unwrap();
+    cluster_b
+        .register_peer(&node_a_id, &endpoint_a, &a_addrs)
+        .unwrap();
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+    cluster_b.join(&node_a_id).await.unwrap();
+    wait_until("two-node membership", || {
+        cluster_a
+            .active_membership()
+            .map(|members| members.len() == 2)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let digest = digest_hex(&wasm);
+    node_a.put_blob(&digest, &wasm).unwrap();
+    let wasm_ref = artifact(&digest, &wasm);
+    let revision_id = compute_revision_id(APP, &digest, None);
+    node_a
+        .publish_app(APP, revision_id, wasm_ref, None)
+        .unwrap();
+    let plan = node_a.plan_instance(EXT_INSTANCE).unwrap();
+    let approval = CapabilityApproval {
+        fingerprint: plan.capability_fingerprint.clone(),
+        approved_by: "owner".to_owned(),
+        approved_at_micros: 1,
+    };
+    node_a
+        .apply_instance(EXT_INSTANCE, Some(approval))
+        .await
+        .unwrap();
+    node_a.secret_set("openai-personal", b"secret-a").unwrap();
+    node_b.secret_set("openai-personal", b"secret-b").unwrap();
+    let instance = InstanceId::parse("migrated").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+    node_a.run_oneshot(&instance, &seed).await.unwrap();
+
+    // Degrade A: maintenance drains A and hands the instance to healthy B.
+    healthy_a.store(false, std::sync::atomic::Ordering::SeqCst);
+    node_a.maintain_cluster().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = cluster_a
+            .read_control_state(&instance)
+            .await
+            .unwrap()
+            .unwrap();
+        if state.committed().owner == node_b_id && state.is_running_normally() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health-driven handoff did not commit"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(node_a.run_oneshot(&instance, &seed).await.is_err());
+    node_b.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_b.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"2".as_slice())
+    );
+    // With only the unhealthy A left as target, migration refuses and the
+    // instance stops accepting triggers on B.
+    healthy_b.store(false, std::sync::atomic::Ordering::SeqCst);
+    node_b.maintain_cluster().await;
+    assert!(
+        cluster_b
+            .read_control_state(&instance)
+            .await
+            .unwrap()
+            .unwrap()
+            .committed()
+            .owner
+            == node_b_id,
+        "no healthy target: ownership must not move to unhealthy A"
+    );
+    assert!(node_b.run_oneshot(&instance, &seed).await.is_err());
+
+    cluster_a.shutdown().await;
+    cluster_b.shutdown().await;
+}
+
+const OPTIMISTIC_INSTANCE: &str = r#"
+[instance]
+id = "opt"
+app = "acceptance"
+consistency = "optimistic"
+
+[config]
+prompt_name = "optimistic-prompt"
+
+[secrets]
+OPENAI_API_KEY = "openai-personal"
+
+[triggers.oneshot.seed]
+
+[triggers.http]
+ingress = "none"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_strict_replication_and_optimistic_isolated_start() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+    let (a, cluster_a) = start_node("node-a", secret_a, None).await;
+    let (b, cluster_b) = start_node("node-b", secret_b, None).await;
+    let (c, cluster_c) = start_node("node-c", secret_c, None).await;
+    let spawn_maintenance = |node: Arc<Node>| {
+        tokio::spawn(async move {
+            loop {
+                node.maintain_cluster().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    };
+    let maint_a = spawn_maintenance(Arc::clone(&a));
+    let maint_b = spawn_maintenance(Arc::clone(&b));
+    let maint_c = spawn_maintenance(Arc::clone(&c));
+    let a_addrs = cluster_a.direct_addrs();
+    let b_addrs = cluster_b.direct_addrs();
+    let c_addrs = cluster_c.direct_addrs();
+    cluster_a
+        .register_peer(&node_b, &endpoint_b, &b_addrs)
+        .unwrap();
+    cluster_a
+        .register_peer(&node_c, &endpoint_c, &c_addrs)
+        .unwrap();
+    cluster_b
+        .register_peer(&node_a, &endpoint_a, &a_addrs)
+        .unwrap();
+    cluster_b
+        .register_peer(&node_c, &endpoint_c, &c_addrs)
+        .unwrap();
+    cluster_c
+        .register_peer(&node_a, &endpoint_a, &a_addrs)
+        .unwrap();
+    cluster_c
+        .register_peer(&node_b, &endpoint_b, &b_addrs)
+        .unwrap();
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+    cluster_b.join(&node_a).await.unwrap();
+    cluster_c.join(&node_a).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if cluster_a.active_membership().map(|m| m.len()).unwrap_or(0) == 3
+            && cluster_b.active_membership().map(|m| m.len()).unwrap_or(0) == 3
+            && cluster_c.active_membership().map(|m| m.len()).unwrap_or(0) == 3
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "membership did not converge"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let digest = digest_hex(&wasm);
+    a.put_blob(&digest, &wasm).unwrap();
+    let wasm_ref = artifact(&digest, &wasm);
+    let revision_id = compute_revision_id(APP, &digest, None);
+    a.publish_app(APP, revision_id, wasm_ref, None).unwrap();
+    let plan = a.plan_instance(OPTIMISTIC_INSTANCE).unwrap();
+    let approval = CapabilityApproval {
+        fingerprint: plan.capability_fingerprint.clone(),
+        approved_by: "owner".to_owned(),
+        approved_at_micros: 1,
+    };
+    a.apply_instance(OPTIMISTIC_INSTANCE, Some(approval))
+        .await
+        .unwrap();
+    a.secret_set("openai-personal", b"secret-a").unwrap();
+    b.secret_set("openai-personal", b"secret-b").unwrap();
+    c.secret_set("openai-personal", b"secret-c").unwrap();
+    let instance = InstanceId::parse("opt").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+    a.run_oneshot(&instance, &seed).await.unwrap();
+    // Wait for asynchronous package + state replication to reach B.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let replicated =
+            b.kv_get(&instance, "seed_count").ok().flatten().as_deref() == Some(b"1".as_slice());
+        let packaged = b.resolve_stored_instance(&instance).is_ok();
+        if replicated && packaged {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "async replica did not receive package and state"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Isolate B by stopping A and C, then it starts immediately from its
+    // local replica under the optimistic policy.
+    cluster_a.shutdown().await;
+    cluster_c.shutdown().await;
+    drop(a);
+    drop(c);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut started = false;
+    while std::time::Instant::now() < deadline {
+        if b.run_oneshot(&instance, &seed).await.is_ok() {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(started, "optimistic node did not start while isolated");
+    assert_eq!(
+        b.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"2".as_slice())
+    );
+    maint_a.abort();
+    maint_b.abort();
+    maint_c.abort();
+    cluster_b.shutdown().await;
+}

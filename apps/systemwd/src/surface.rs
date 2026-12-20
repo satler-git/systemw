@@ -324,6 +324,13 @@ async fn handle_request(node: &Arc<Node>, port: u16, request: IncomingRequest) -
         Err(systemw_node::NodeError::ApprovalRequired) => {
             SurfaceResponse::text(503, "instance is awaiting owner approval")
         }
+        Err(systemw_node::NodeError::ServiceUnavailable(message)) => {
+            let mut response = SurfaceResponse::text(503, &message);
+            response
+                .headers
+                .push(("retry-after".to_owned(), "1".to_owned()));
+            response
+        }
         Err(_) => SurfaceResponse::text(500, "handler failed"),
     }
 }

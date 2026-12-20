@@ -24,7 +24,10 @@ impl Node {
         self: &Arc<Self>,
         instance_id: &InstanceId,
     ) -> Result<(), NodeError> {
-        if self.is_stopped(instance_id) {
+        if self.is_stopped(instance_id) || !self.locally_owns_instance(instance_id) {
+            return Ok(());
+        }
+        if self.trigger_block_reason(instance_id).is_some() {
             return Ok(());
         }
         let record = self
@@ -171,7 +174,10 @@ impl Node {
         let utc_minute = now_secs.div_euclid(60);
         for record in records {
             let instance_id = record.instance_id.clone();
-            if self.is_stopped(&instance_id) {
+            if self.is_stopped(&instance_id)
+                || !self.locally_owns_instance(&instance_id)
+                || self.trigger_block_reason(&instance_id).is_some()
+            {
                 continue;
             }
             let Ok(resolved) = self.resolve_stored_instance(&instance_id) else {

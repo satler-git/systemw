@@ -25,6 +25,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use systemw_cluster::ControlPlane as _;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -108,6 +109,74 @@ struct Args {
     /// `[triggers.http].ingress = "local"` are reachable.
     #[arg(long, default_value = "127.0.0.1:47821")]
     surface_addr: SocketAddr,
+
+    /// Start (or resume) a Phase 3 cluster node and bootstrap a single-node
+    /// Raft cluster if this node is pristine.
+    #[arg(long)]
+    cluster_bootstrap: bool,
+
+    /// Join an existing cluster through this leader node id. The leader must
+    /// be configured with `--cluster-peer` from this node's point of view.
+    #[arg(long)]
+    cluster_join: Option<String>,
+
+    /// Static cluster peer: `<node-id>=<endpoint-id>[@addr1,addr2]`. Repeatable.
+    #[arg(long = "cluster-peer")]
+    cluster_peers: Vec<String>,
+
+    /// Cluster Iroh listen address.
+    #[arg(long, default_value = "0.0.0.0:0")]
+    cluster_listen: SocketAddr,
+
+    /// Use n0 relay/discovery defaults instead of direct-only Iroh.
+    #[arg(long)]
+    cluster_n0: bool,
+
+    /// Optional fixed 32-byte Iroh secret key as 64 hex characters.
+    #[arg(long)]
+    cluster_secret_key: Option<String>,
+}
+
+fn parse_cluster_peers(peers: &[String]) -> Result<Vec<systemw_cluster::PeerConfig>> {
+    let mut out = Vec::new();
+    for raw in peers {
+        let (node, rest) = raw.split_once('=').ok_or_else(|| {
+            anyhow::anyhow!("invalid --cluster-peer `{raw}` (expected node-id=endpoint-id[@addrs])")
+        })?;
+        let (endpoint_id, addrs_text) = match rest.split_once('@') {
+            Some((endpoint, addrs)) => (endpoint, Some(addrs)),
+            None => (rest, None),
+        };
+        let direct_addrs = addrs_text
+            .map(|text| {
+                text.split(',')
+                    .filter(|part| !part.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(systemw_cluster::PeerConfig {
+            node_id: NodeId::new(node).map_err(|e| anyhow::anyhow!("invalid peer node id: {e}"))?,
+            endpoint_id: endpoint_id.to_owned(),
+            direct_addrs,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_cluster_secret_key(raw: &Option<String>) -> Result<Option<[u8; 32]>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.len() != 64 {
+        bail!("--cluster-secret-key must be 64 hex characters");
+    }
+    let mut key = [0u8; 32];
+    for (index, chunk) in raw.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(chunk).context("invalid secret key hex")?;
+        key[index] = u8::from_str_radix(text, 16).context("invalid secret key hex")?;
+    }
+    Ok(Some(key))
 }
 
 fn env_data_dir() -> Option<PathBuf> {
@@ -286,10 +355,71 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let config = NodeConfig::new(node_id, &data_dir)
+    let config = NodeConfig::new(node_id.clone(), &data_dir)
         .with_drain_timeout(Duration::from_secs(args.drain_timeout_secs));
-    let node = Arc::new(Node::open(config).context("failed to open systemw node")?);
-    node.bind_self();
+    let cluster_enabled =
+        args.cluster_bootstrap || args.cluster_join.is_some() || !args.cluster_peers.is_empty();
+    // Never silently restart a member/owner as a stand-alone node: the local
+    // raft_control row would otherwise permit execution without cluster
+    // fencing.
+    if !cluster_enabled && data_dir.join("cluster").join("raft.sqlite3").exists() {
+        bail!(
+            "cluster state exists under `{}` but no cluster flags were given; \
+             pass --cluster-bootstrap/--cluster-join/--cluster-peer to resume cluster mode",
+            data_dir.join("cluster").display()
+        );
+    }
+    let mut cluster_node = None;
+    let node = if cluster_enabled {
+        let mut cluster_config =
+            systemw_cluster::ClusterConfig::new(node_id.clone(), data_dir.join("cluster"))
+                .with_listen_addr(args.cluster_listen)
+                .with_n0_discovery(args.cluster_n0)
+                .with_peers(parse_cluster_peers(&args.cluster_peers)?)
+                .with_optional_secret(parse_cluster_secret_key(&args.cluster_secret_key)?);
+        let lease_ttl_micros = config.lease_ttl_micros;
+        cluster_config.lease_ttl_micros = lease_ttl_micros;
+        let cluster = systemw_cluster::ClusterNode::start(cluster_config)
+            .await
+            .map_err(|err| anyhow::anyhow!("failed to start cluster node: {err}"))?;
+        let node = Arc::new(
+            Node::open_with_control(config, cluster.clone())
+                .context("failed to open systemw node")?,
+        );
+        node.bind_self();
+        node.attach_cluster(cluster.clone());
+        cluster.attach_host(Arc::new(
+            systemw_node::cluster_handler::NodeClusterHost::new(Arc::downgrade(&node)),
+        ));
+        tracing::info!(
+            node_id = %node_id,
+            endpoint_id = %cluster.endpoint_id(),
+            direct_addrs = ?cluster.direct_addrs(),
+            "cluster transport started"
+        );
+        if args.cluster_bootstrap {
+            cluster
+                .bootstrap()
+                .await
+                .map_err(|err| anyhow::anyhow!("cluster bootstrap failed: {err}"))?;
+            tracing::info!(node_id = %node_id, "cluster bootstrap complete");
+        }
+        if let Some(join) = &args.cluster_join {
+            let leader = NodeId::new(join.clone())
+                .map_err(|err| anyhow::anyhow!("invalid --cluster-join node id: {err}"))?;
+            cluster
+                .join(&leader)
+                .await
+                .map_err(|err| anyhow::anyhow!("cluster join failed: {err}"))?;
+            tracing::info!(node_id = %node_id, leader = %leader, "cluster join complete");
+        }
+        cluster_node = Some(cluster);
+        node
+    } else {
+        let node = Arc::new(Node::open(config).context("failed to open systemw node")?);
+        node.bind_self();
+        node
+    };
     let handles = register_extensions(&node);
     let health_task = spawn_health_refresh(&handles);
     let listener = bind_control_socket(&socket_path)?;
@@ -321,6 +451,7 @@ async fn main() -> Result<()> {
                 .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
             tick_node.tick(now).await;
+            tick_node.maintain_cluster().await;
         }
     });
     node.reconcile_all_residents().await;
@@ -342,7 +473,37 @@ async fn main() -> Result<()> {
     if let Some(task) = health_task {
         task.abort();
     }
+    if let Some(cluster) = &cluster_node {
+        // Graceful shutdown: hand off owned instances, then leave the Active
+        // Membership if a quorum is reachable. Failures fall back to normal
+        // fencing (the node stops executing and lease expiry protects peers).
+        let node_id = node.node_id().clone();
+        let membership = cluster.active_membership().ok();
+        if membership
+            .as_ref()
+            .is_some_and(|members| members.len() > 1 && members.contains(&node_id))
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(20), async {
+                if let Ok(records) = node.list_instances() {
+                    for record in records {
+                        if let Ok(Some(state)) =
+                            cluster.read_control_state(&record.instance_id).await
+                            && state.committed().owner == node_id
+                            && state.handoff().is_none()
+                        {
+                            let _ = node.handoff_instance(&record.instance_id, None).await;
+                        }
+                    }
+                }
+                let _ = cluster.remove_member(&node_id).await;
+            })
+            .await;
+        }
+    }
     node.stop_all_residents().await;
+    if let Some(cluster) = cluster_node {
+        cluster.shutdown().await;
+    }
 
     if let Err(err) = std::fs::remove_file(&socket_path) {
         tracing::debug!(error = %err, socket = %socket_path.display(), "failed to remove control socket");
@@ -535,6 +696,7 @@ fn node_error(err: NodeError) -> AdminError {
             "internal".to_owned()
         }
         NodeError::Control(_) => "control_unavailable".to_owned(),
+        NodeError::ServiceUnavailable(_) => "unavailable".to_owned(),
         NodeError::Serialization(_) => "internal".to_owned(),
         NodeError::ExtensionUnavailable { reason, .. } => reason
             .split_once(':')
@@ -620,15 +782,17 @@ async fn handle_request(
                 Err(err) => error_response(err),
             }
         }
-        AdminRequest::HandoffInstance { instance, .. } => {
-            if let Err(err) = node.resolve_stored_instance(&instance) {
-                return error_response(err);
-            }
-            AdminResponse::Error {
-                error: AdminError::new(
-                    "not_supported",
-                    "graceful handoff requires a multi-node cluster (Phase 3); this node is stand-alone",
-                ),
+        AdminRequest::HandoffInstance { instance, target } => {
+            match node.handoff_instance(&instance, target).await {
+                Ok(committed) => AdminResponse::Ack {
+                    message: format!(
+                        "handoff committed: owner={} epoch={} lease_until={}",
+                        committed.owner,
+                        committed.epoch.get(),
+                        committed.lease_until.get()
+                    ),
+                },
+                Err(err) => error_response(err),
             }
         }
         AdminRequest::StopInstance { instance } => {
@@ -726,6 +890,14 @@ async fn handle_request(
         }
         AdminRequest::HarmionConnectPoll => harmion_connect_poll(handles).await,
         AdminRequest::HarmionConnectComplete => harmion_connect_complete(handles).await,
+        AdminRequest::ClusterStatus => match node.cluster_status().await {
+            Ok(status) => AdminResponse::ClusterStatus { status },
+            Err(err) => error_response(err),
+        },
+        AdminRequest::ClusterLeave => match node.leave_cluster().await {
+            Ok(message) => AdminResponse::Ack { message },
+            Err(err) => error_response(err),
+        },
     }
 }
 

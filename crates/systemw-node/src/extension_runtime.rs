@@ -106,7 +106,10 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stop_extension_triggers_unlocked(instance_id);
-        if self.is_stopped(instance_id) {
+        if self.is_stopped(instance_id)
+            || !self.locally_owns_instance(instance_id)
+            || self.trigger_block_reason(instance_id).is_some()
+        {
             return Ok(());
         }
         let record = self

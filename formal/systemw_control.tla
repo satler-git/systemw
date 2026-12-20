@@ -42,9 +42,11 @@ CONSTANTS
   MaxTime,
   MaxEpoch,
   LeaseLen,
-  Skew
+  Skew,
+  Policy
 
 ASSUME
+  /\ Policy \in {"Strict", "BoundedLease", "Optimistic"}
   /\ Nodes # {}
   /\ MaxTime > 0
   /\ MaxEpoch > 1
@@ -218,7 +220,10 @@ CommitHandoff(a, b) ==
   /\ UNCHANGED <<now, crashed, isolated, active, vOwner, vEpoch, vLease,
                  st, staged, handoffFrom, handoffTo>>
 
-(* New owner starts executing after observing the committed switch. *)
+(* New owner activates after observing the committed switch. The control
+   plane refreshes the lease at activation so a target that was down past the
+   old lease deadline can still recover while the handoff entry blocks any
+   competing takeover. *)
 Activate(b) ==
   /\ handoffFrom # NoNode
   /\ handoffTo = b
@@ -226,16 +231,19 @@ Activate(b) ==
   /\ owner = b
   /\ b \notin crashed
   /\ b \notin isolated
+  /\ QuorumAvailable(active)
   /\ vOwner[b] = b
   /\ vEpoch[b] = epoch
   /\ vLease[b] = lease
-  /\ LeaseValid(b)
+  /\ epoch <= MaxEpoch
+  /\ lease' = now + LeaseLen
+  /\ vLease' = [vLease EXCEPT ![b] = lease']
   /\ st' = [st EXCEPT ![b] = "Running"]
   /\ staged' = staged \ {b}
   /\ handoffFrom' = NoNode
   /\ handoffTo' = NoNode
-  /\ UNCHANGED <<now, crashed, isolated, active, owner, epoch, lease,
-                 vOwner, vEpoch, vLease>>
+  /\ UNCHANGED <<now, crashed, isolated, active, owner, epoch,
+                 vOwner, vEpoch>>
 
 (* Abort a handoff before Commit. Only allowed after confirming that ownership
    did not move: the frozen owner must have a current control-plane view. *)
@@ -268,6 +276,7 @@ ReleaseStale(n) ==
 
 (* Failure takeover after the old lease expiry plus skew margin. *)
 Takeover(n) ==
+  /\ Policy # "Strict"
   /\ handoffFrom = NoNode
   /\ n \in active
   /\ n \notin crashed
@@ -332,6 +341,27 @@ AddActive(n) ==
   /\ UNCHANGED <<now, crashed, isolated, owner, epoch, lease,
                  vOwner, vEpoch, vLease, st, staged, handoffFrom, handoffTo>>
 
+(* Optimistic policy: an isolated/minority node may start immediately from
+   its locally replicated latest state, bumping only its local view/epoch.
+   This intentionally relaxes AtMostOneExecutable (see Policy invariant). *)
+OptimisticLocalStart(n) ==
+  /\ Policy = "Optimistic"
+  /\ handoffFrom = NoNode
+  /\ n \in active
+  /\ n # owner
+  /\ n \notin crashed
+  /\ (n \in isolated \/ ~QuorumAvailable(active))
+  /\ vOwner[n] = owner
+  /\ vEpoch[n] = epoch
+  /\ vLease[n] = lease
+  /\ epoch < MaxEpoch
+  /\ vOwner' = [vOwner EXCEPT ![n] = n]
+  /\ vEpoch' = [vEpoch EXCEPT ![n] = epoch + 1]
+  /\ vLease' = [vLease EXCEPT ![n] = now + LeaseLen]
+  /\ st' = [st EXCEPT ![n] = "Running"]
+  /\ UNCHANGED <<now, crashed, isolated, active, owner, epoch, lease,
+                 staged, handoffFrom, handoffTo>>
+
 Next ==
   \/ Tick
   \/ \E n \in Nodes : Crash(n)
@@ -349,6 +379,7 @@ Next ==
   \/ \E a \in Nodes : ResumeAfterAbort(a)
   \/ \E n \in Nodes : ReleaseStale(n)
   \/ \E n \in active : Takeover(n)
+  \/ \E n \in active : OptimisticLocalStart(n)
   \/ \E n \in active : RemoveActive(n)
   \/ \E n \in Nodes \ active : AddActive(n)
 
@@ -375,9 +406,13 @@ TypeInvariant ==
 
 OwnerInActive == owner \in active
 
+(* Strict and bounded-lease guarantee at most one executable node. The
+   optimistic policy deliberately trades this invariant for availability in
+   partitions (local epoch bumps may diverge and are reconciled on heal). *)
 AtMostOneExecutable ==
-  \A a \in Nodes : \A b \in Nodes :
-    (a # b) => ~(CanExecute(a) /\ CanExecute(b))
+  (Policy # "Optimistic") =>
+    (\A a \in Nodes : \A b \in Nodes :
+      (a # b) => ~(CanExecute(a) /\ CanExecute(b)))
 
 HandoffWellFormed ==
   /\ (handoffFrom = NoNode) <=> (handoffTo = NoNode)

@@ -336,8 +336,16 @@ impl<'de> Deserialize<'de> for ControlState {
 impl ControlState {
     /// Creates an initial state owned by `owner` at epoch 1.
     pub fn new(owner: NodeId, initial_lease_until: UnixMicros) -> Self {
+        Self::from_committed(CommittedControl::initial(owner, initial_lease_until))
+    }
+
+    /// Wraps committed control state with no handoff in progress.
+    ///
+    /// The linearizable read path uses this to expose a committed view
+    /// (including epochs advanced by handoff or takeover) as a full state.
+    pub fn from_committed(committed: CommittedControl) -> Self {
         Self {
-            committed: CommittedControl::initial(owner, initial_lease_until),
+            committed,
             handoff: None,
         }
     }
@@ -593,6 +601,50 @@ impl ControlState {
         }
         self.handoff = None;
         Ok(())
+    }
+
+    /// Activates the staged owner and refreshes the lease using the
+    /// authoritative control-plane time.
+    ///
+    /// While a handoff is `Committed`, failure takeover is blocked, so it is
+    /// safe to activate even if the lease issued at Commit has expired.
+    pub fn activate_with_lease(
+        &mut self,
+        to: &NodeId,
+        observed: &CommittedControl,
+        control_now: UnixMicros,
+        lease_ttl_micros: u64,
+    ) -> Result<CommittedControl, ControlError> {
+        if lease_ttl_micros == 0 {
+            return Err(ControlError::ZeroLeaseTtl);
+        }
+        let (from, target, stage) = {
+            let handoff = self.handoff.as_ref().ok_or(ControlError::NoHandoff)?;
+            (handoff.from.clone(), handoff.to.clone(), handoff.stage)
+        };
+        if target != *to {
+            return Err(ControlError::HandoffNodeMismatch {
+                from,
+                to: target,
+                node: to.clone(),
+            });
+        }
+        if stage != HandoffStage::Committed {
+            return Err(ControlError::InvalidHandoffStage {
+                expected: "committed",
+                actual: stage,
+            });
+        }
+        self.require_observed(observed)?;
+        if self.committed.owner != *to {
+            return Err(ControlError::NotOwner {
+                owner: self.committed.owner.clone(),
+                actual: to.clone(),
+            });
+        }
+        self.committed.lease_until = control_now.saturating_add(lease_ttl_micros);
+        self.handoff = None;
+        Ok(self.committed.clone())
     }
 
     /// Aborts a pre-Commit handoff and resumes the original owner.

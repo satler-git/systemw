@@ -36,7 +36,7 @@ use crate::capability::ApprovalDiff;
 use crate::digest::{BlobId, ContentDigest};
 
 /// Management API protocol version reported in envelopes and status replies.
-pub const ADMIN_PROTOCOL_VERSION: u32 = 2;
+pub const ADMIN_PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum accepted JSON line frame on the local control socket.
 pub const MAX_ADMIN_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -179,6 +179,38 @@ pub struct CapabilityApproval {
     pub approved_at_micros: i64,
 }
 
+/// Known peer entry in a cluster status response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPeerInfo {
+    /// Domain node id.
+    pub node_id: NodeId,
+    /// Iroh endpoint id string.
+    pub endpoint_id: String,
+    /// Direct addresses advertised for the peer.
+    pub direct_addrs: Vec<String>,
+    /// Whether the peer is in the committed Active Membership.
+    pub active: bool,
+    /// Whether this peer entry is the queried node itself.
+    pub is_self: bool,
+}
+
+/// Read-only cluster status exposed through the management API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStatusInfo {
+    /// Queried node.
+    pub node_id: NodeId,
+    /// Queried node's Iroh endpoint id.
+    pub endpoint_id: String,
+    /// Raft role (`leader`, `follower`, `candidate`, `learner`, `shutdown`).
+    pub role: String,
+    /// Current Raft leader, if known.
+    pub leader: Option<NodeId>,
+    /// Committed Active Membership.
+    pub active_members: Vec<NodeId>,
+    /// Known peers and their addresses/membership state.
+    pub peers: Vec<ClusterPeerInfo>,
+}
+
 /// Management API request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case")]
@@ -295,6 +327,10 @@ pub enum AdminRequest {
     HarmionConnectPoll,
     /// Complete an approved Harmion connection and store tokens encrypted.
     HarmionConnectComplete,
+    /// Show cluster role, leader, Active Membership and known peers.
+    ClusterStatus,
+    /// Hand off owned instances and leave the Active Membership.
+    ClusterLeave,
 }
 
 /// Summary of an instance for `ps` style listings.
@@ -500,6 +536,11 @@ pub enum AdminResponse {
         /// Polled connection status.
         poll: HarmionConnectPoll,
     },
+    /// Reply to `ClusterStatus`.
+    ClusterStatus {
+        /// Cluster status snapshot.
+        status: ClusterStatusInfo,
+    },
     /// Reply to `HarmionConnectComplete`.
     HarmionConnected {
         /// Completion summary.
@@ -599,7 +640,7 @@ mod tests {
     fn request_envelopes_roundtrip_and_carry_version() {
         let frame = encode_request_frame(&AdminRequest::Ping).unwrap();
         let text = String::from_utf8(frame.clone()).unwrap();
-        assert!(text.contains("\"admin_version\":2"));
+        assert!(text.contains("\"admin_version\":3"));
         assert!(text.contains("\"method\":\"ping\""));
         assert_eq!(decode_request_frame(&frame).unwrap(), AdminRequest::Ping);
 
@@ -633,7 +674,7 @@ mod tests {
         assert!(
             String::from_utf8(frame.clone())
                 .unwrap()
-                .contains("\"admin_version\":2")
+                .contains("\"admin_version\":3")
         );
         assert_eq!(
             decode_response_frame(&frame).unwrap(),
@@ -675,7 +716,7 @@ mod tests {
         assert!(text.contains("\"method\":\"put-blob\""));
         assert!(text.contains(&digest.to_string()));
         assert_eq!(decode_request_frame(&frame).unwrap(), request);
-        assert!(ADMIN_PROTOCOL_VERSION == 2);
+        assert!(ADMIN_PROTOCOL_VERSION == 3);
     }
 
     #[test]

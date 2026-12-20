@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use systemw_domain::{CommittedControl, Epoch, InstanceId, NodeId, UnixMicros};
+use systemw_domain::{
+    ActiveMembership, CommittedControl, ControlState, Epoch, InstanceId, NodeId, UnixMicros,
+};
 
 /// Error from a control-plane operation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +42,9 @@ pub enum ClusterError {
     /// Not implemented yet in this phase.
     #[error("not implemented in this build: {0}")]
     Unimplemented(&'static str),
+    /// The control transition was rejected by the committed state machine.
+    #[error("control transition rejected: {0}")]
+    Rejected(String),
 }
 
 /// Committed control-plane operations needed by the node service.
@@ -67,6 +72,10 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<CommittedControl, ClusterError>;
 
     /// Extends the current owner's lease without changing owner or epoch.
+    ///
+    /// In a multi-node cluster the implementation stamps the authoritative
+    /// control-plane time; the `now` argument is only used by the stand-alone
+    /// implementation.
     async fn renew_lease(
         &self,
         instance_id: &InstanceId,
@@ -74,6 +83,93 @@ pub trait ControlPlane: Send + Sync {
         epoch: Epoch,
         now: UnixMicros,
     ) -> Result<CommittedControl, ClusterError>;
+
+    /// Linearizable read of the full control state including an in-progress
+    /// handoff, if any.
+    async fn read_control_state(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Option<ControlState>, ClusterError> {
+        Ok(self
+            .read_control(instance_id)
+            .await?
+            .map(ControlState::from_committed))
+    }
+
+    /// Committed Active Membership (Raft voters).
+    async fn active_members(&self) -> Result<ActiveMembership, ClusterError> {
+        Err(ClusterError::Unimplemented("active membership"))
+    }
+
+    /// Commits `Running -> Draining` for a graceful handoff.
+    async fn begin_handoff(
+        &self,
+        _instance_id: &InstanceId,
+        _from: &NodeId,
+        _to: &NodeId,
+        _observed: &CommittedControl,
+        _local_now: UnixMicros,
+    ) -> Result<(), ClusterError> {
+        Err(ClusterError::Unimplemented("begin_handoff"))
+    }
+
+    /// Commits `Draining -> Frozen` after local drain completed.
+    async fn finish_drain(
+        &self,
+        _instance_id: &InstanceId,
+        _from: &NodeId,
+    ) -> Result<(), ClusterError> {
+        Err(ClusterError::Unimplemented("finish_drain"))
+    }
+
+    /// Commits `Frozen -> Staged` once the target staged the State Bundle.
+    async fn stage_bundle(
+        &self,
+        _instance_id: &InstanceId,
+        _to: &NodeId,
+    ) -> Result<(), ClusterError> {
+        Err(ClusterError::Unimplemented("stage_bundle"))
+    }
+
+    /// Commits the ownership switch (`owner = target`, `epoch + 1`).
+    async fn commit_handoff(
+        &self,
+        _instance_id: &InstanceId,
+        _observed: &CommittedControl,
+    ) -> Result<CommittedControl, ClusterError> {
+        Err(ClusterError::Unimplemented("commit_handoff"))
+    }
+
+    /// Clears the handoff after the target observed the committed epoch.
+    async fn activate(
+        &self,
+        _instance_id: &InstanceId,
+        _to: &NodeId,
+        _observed: &CommittedControl,
+        _local_now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        Err(ClusterError::Unimplemented("activate"))
+    }
+
+    /// Aborts a pre-Commit handoff using the old owner's linearizable view.
+    async fn abort_handoff(
+        &self,
+        _instance_id: &InstanceId,
+        _observed: &CommittedControl,
+    ) -> Result<(), ClusterError> {
+        Err(ClusterError::Unimplemented("abort_handoff"))
+    }
+
+    /// Failure takeover after `lease_until + 2 * max_skew` on the local clock.
+    async fn takeover(
+        &self,
+        _instance_id: &InstanceId,
+        _new_owner: &NodeId,
+        _observed: &CommittedControl,
+        _local_now: UnixMicros,
+    ) -> Result<CommittedControl, ClusterError> {
+        Err(ClusterError::Unimplemented("takeover"))
+    }
 }
 
 /// In-memory single-node control plane for Phase 1.
@@ -136,6 +232,11 @@ impl ControlPlane for StandaloneControlPlane {
             CommittedControl::initial(owner.clone(), now.saturating_add(self.lease_ttl_micros));
         states.insert(instance_id.clone(), committed.clone());
         Ok(committed)
+    }
+
+    async fn active_members(&self) -> Result<ActiveMembership, ClusterError> {
+        ActiveMembership::new([self.node_id.clone()])
+            .map_err(|error| ClusterError::InvalidState(error.to_string()))
     }
 
     async fn renew_lease(

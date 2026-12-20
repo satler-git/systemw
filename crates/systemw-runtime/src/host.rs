@@ -144,6 +144,28 @@ impl AsyncWrite for CapturedWriter {
     }
 }
 
+/// Owned checkpoint request produced before awaiting the async sink.
+pub(crate) struct PendingCheckpoint {
+    sink: Arc<dyn CheckpointSink>,
+    instance_id: InstanceId,
+    epoch: Epoch,
+    checkpoint: crate::kv::KvCheckpoint,
+    alarm: Option<systemw_domain::AlarmUpdate>,
+}
+
+impl PendingCheckpoint {
+    pub(crate) async fn persist(&self) -> Result<(), String> {
+        self.sink
+            .persist(
+                &self.instance_id,
+                self.epoch,
+                self.checkpoint.delta(),
+                self.alarm,
+            )
+            .await
+    }
+}
+
 pub(crate) struct HostState {
     wasi: WasiCtx,
     pub(crate) table: ResourceTable,
@@ -234,28 +256,51 @@ impl HostState {
             .push(level, message.into());
     }
 
-    /// Host-initiated checkpoint of pending KV/alarm state. Used for both
-    /// explicit guest `checkpoint()` and automatic end-of-trigger commits.
-    pub(crate) fn persist_pending(&mut self) -> Result<(), base::systemw::state::state::Error> {
+    /// Snapshots pending KV/alarm state into an owned request that can be
+    /// persisted (and replicated) asynchronously without holding the store.
+    pub(crate) fn stage_checkpoint(&mut self) -> Option<PendingCheckpoint> {
         let token = self.kv.snapshot_checkpoint();
         let alarm_update = self.alarm.pending_update();
         if token.is_empty() && alarm_update.is_none() {
-            return Ok(());
+            return None;
         }
-        let persisted =
-            self.sink
-                .persist(&self.instance_id, self.epoch, token.delta(), alarm_update);
-        if persisted.is_err() {
-            return Err(base::systemw::state::state::Error::Unavailable);
-        }
-        if self.kv.commit_checkpoint(&token).is_err() {
+        Some(PendingCheckpoint {
+            sink: Arc::clone(&self.sink),
+            instance_id: self.instance_id.clone(),
+            epoch: self.epoch,
+            checkpoint: token,
+            alarm: alarm_update,
+        })
+    }
+
+    /// Commits a checkpoint after its sink returned success.
+    pub(crate) fn commit_staged_checkpoint(
+        &mut self,
+        pending: &PendingCheckpoint,
+    ) -> Result<(), base::systemw::state::state::Error> {
+        if self.kv.commit_checkpoint(&pending.checkpoint).is_err() {
             return Err(base::systemw::state::state::Error::Rejected);
         }
-        if alarm_update.is_some() {
+        if pending.alarm.is_some() {
             let _ = self.alarm.commit_checkpoint();
         }
         self.checkpoints = self.checkpoints.saturating_add(1);
         Ok(())
+    }
+
+    /// Host-initiated checkpoint of pending KV/alarm state. Used for both
+    /// explicit guest `checkpoint()` and automatic end-of-trigger commits.
+    pub(crate) async fn persist_pending(
+        &mut self,
+    ) -> Result<(), base::systemw::state::state::Error> {
+        let Some(pending) = self.stage_checkpoint() else {
+            return Ok(());
+        };
+        pending
+            .persist()
+            .await
+            .map_err(|_| base::systemw::state::state::Error::Unavailable)?;
+        self.commit_staged_checkpoint(&pending)
     }
 
     /// Discards all uncommitted KV and alarm staging and ends any firing
@@ -346,7 +391,15 @@ impl base::systemw::state::state::HostWithStore<HostState> for HostState {
     fn checkpoint(
         accessor: &wasmtime::component::Accessor<HostState, Self>,
     ) -> impl Future<Output = Result<(), base::systemw::state::state::Error>> + Send {
-        async move { accessor.with(|mut access| access.get().persist_pending()) }
+        async move {
+            let Some(pending) = accessor.with(|mut access| access.get().stage_checkpoint()) else {
+                return Ok(());
+            };
+            if pending.persist().await.is_err() {
+                return Err(base::systemw::state::state::Error::Unavailable);
+            }
+            accessor.with(|mut access| access.get().commit_staged_checkpoint(&pending))
+        }
     }
 }
 

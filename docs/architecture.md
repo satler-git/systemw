@@ -1,7 +1,7 @@
 # systemw 本番実装アーキテクチャと実装順序
 
 更新日: 2026-12-20
-状態: Phase 1 完了（Step 2 縦スライス + Step 3 単体ノード、受入シナリオ・独立監査指摘反映済み）。Phase 2 完了（Harmion 連携 + リファレンスワークロード 2 種、実 Harmion 受入確認済み）
+状態: Phase 1 完了、Phase 2 完了（Harmion 連携 + リファレンスワークロード 2 種）、Phase 3 完了（マルチノードクラスタ: Iroh / iroh-blobs / OpenRaft / 5 ステップ移管 / 透過 HTTP プロキシ / health 駆動移管）。設計判断は [phase3.md](phase3.md)
 
 正本の設計は [systemw.md](../systemw.md)。本書は本番 Cargo workspace の
 依存方向・境界・実装順序を固定し、実装と文書がずれた場合の正本を
@@ -70,12 +70,12 @@ systemw-protocol (domain + serde/toml/serde_json/sha2/chrono-tz)
    ▲
 systemw-node     (domain, protocol, runtime, store, cluster + tokio/chrono)
    ▲
-apps/systemwd    (node, protocol, domain, runtime)
-apps/systemw     (client, protocol, domain, node, runtime; `dev` runs the in-process node)
+apps/systemwd    (node, cluster, protocol, domain, runtime)
+apps/systemw     (client, cluster, protocol, domain, node, runtime; `dev` runs the in-process node)
 
 systemw-store    (domain + rusqlite/aes-gcm/rand)
 systemw-runtime  (domain + wasmtime/wasmtime-wasi/wasmtime-wasi-http + reqwest/url)
-systemw-cluster  (domain + async-trait)
+systemw-cluster  (domain + async-trait + iroh/iroh-blobs/openraft/rusqlite/bincode; OpenRaft/Iroh の型は crate 外へ出さない)
 systemw-client   (protocol + tokio)
 
 systemw-sdk      (serde/serde_json + systemw-sdk-macros; wit-bindgen guest bindings are wasm32-only)
@@ -113,30 +113,29 @@ systemw-ext-harmion / systemw-harmion-sdk / systemw-android-ffi (placeholders, P
 | 層 | クレート | 確定内容 |
 |---|---|---|
 | 共有・契約 | `systemw-domain` | 検証付き ID、`NodeType`、`ConsistencyPolicy`、`KvDelta`、`AlarmUpdate`、`StateBundle`。`ControlState` はローカル時計／制御時刻を別引数にし、`begin_handoff`/`commit_handoff`/`activate`/`abort_before_commit`/`renew_lease`/`takeover` に線形化観測 `observed` を必須化。`Epoch(0)`・空 Active 集合・不整合 handoff を deserialize で拒否。Active Membership の removed は単一 owner のみ検証し、joint consensus は cluster 責務 |
-| | `systemw-protocol` | `systemw-app.toml` / `instance.toml` のパースと検証（`schema_version` 省略可/1 固定、相対パス、必須 config、Secret スロット完全一致、アプリ ID 一致、正規 URL パターン、Secret ヘッダの予約名・重複・`{secret}` 1 回、cron 5 フィールドの範囲/名前/リスト/範囲/ステップ、IANA timezone、simple 排他、node_types、app_revision の `sha256:<64hex>`）。`WitContract`/WIT allowlist（`wasi:cli` の許可 interface と `wasi:cli/run` 拒否を明文化）、`EffectiveCapabilities` / `ApprovalDiff` / fingerprint、管理 API v2 エンベロープ・成果物参照・承認・Secret raw 入力・logs/KV read DTO |
+| | `systemw-protocol` | `systemw-app.toml` / `instance.toml` のパースと検証（`schema_version` 省略可/1 固定、相対パス、必須 config、Secret スロット完全一致、アプリ ID 一致、正規 URL パターン、Secret ヘッダの予約名・重複・`{secret}` 1 回、cron 5 フィールドの範囲/名前/リスト/範囲/ステップ、IANA timezone、simple 排他、node_types、app_revision の `sha256:<64hex>`）。`WitContract`/WIT allowlist（`wasi:cli` の許可 interface と `wasi:cli/run` 拒否を明文化）、`EffectiveCapabilities` / `ApprovalDiff` / fingerprint、管理 API v3 エンベロープ・成果物参照・承認・Secret raw 入力・logs/KV read DTO・cluster status/leave DTO |
 | コア実行基盤 | `systemw-runtime` | Wasmtime 51.0.2 の公開境界は不透明（型非公開）。`wit/` から scheduled/oneshot/simple/alarm/http の別ワールドを生成し、`wasi:state`・`alarm`・`keyvalue/store`・`config/store`・`logging`・`cli`（空環境/stdout/stderr はログ捕捉）・clock/random、HTTP 有効時のみ `wasi:http/types` + `client` をリンク（filesystem/sockets/cli-run は非リンク）。WIT メタデータ抽出は `Component::component_type()` から import/export 名を返す。`KvBuffer` 世代トークン checkpoint、`AlarmBuffer` firing 消費/set・clear 優先/trap rollback、auto-checkpoint と trap rollback、`simple` の drain + 期限切れ epoch callback、全トリガーの呼び出しタイムアウト（専用 epoch ticker スレッド + ストア別 callback で他ストアを巻き込まない）、メモリ上限（既定 128 MiB）。HTTP は URL 正規化・allowlist・全解決 IP の SSRF 検査と1アドレスピン留め・redirect 禁止・`no_proxy`・Secret ヘッダ上書き注入（HTTPS/許可 host のみ）・リクエスト/レスポンス 16 MiB 上限の逐次検査・DNS/リクエスト/DNS タイムアウトを実装。`http://<instance>.systemw.internal/...` はノード提供の `InternalHttpRouter` へ渡し、Phase 2 は単一ノード内ルーターで宛先インスタンスの `wasi:http/handler` を呼ぶ（呼び出しチェーンでループ検出・ホップ上限 8、インスタンス間は平文 HTTP を許可するがホスト外へは出ない）。`Extension` の 5 フック、`harmion:content` capability 登録、`harmion:subscribe` トリガー実行、健康理由付き `HealthStatus` を実装 |
 | | `systemw-store` | マイグレーション v3: `capability_approvals`、instance ごとの有効 capability ベースライン `instance_capabilities`、上限付き logs（インスタンスあたり 5000 行に剪定）。`apps/app_revisions` は不変コンテンツ（同一 revision の異内容上書きを拒否）。`commit_control`/`load_control`、KV/alarm/kv_meta 原子 checkpoint と epoch フェンシング、`load_alarm`。Secret Store は AES-256-GCM（ランダム 96-bit nonce、CR/LF/NUL 拒否）、ノードローカル `<db>.key`（32 byte、0600・所有者検査・親ディレクトリ fsync）。 |
-| | `systemw-cluster` | `ControlPlane` trait と Phase 1 用 `StandaloneControlPlane`。Iroh/OpenRaft は未導入。Phase 3 で同じクレートに閉じ込め、Node へは `Node::open_with_control` で注入する |
+| | `systemw-cluster` | `ControlPlane` trait（Phase 3 拡張メソッド含む）と `StandaloneControlPlane`、`ClusterNode`（`ClusterConfig` / `ClusterNode::start`）。Iroh 1.7.0 の4 ALPN（control/state/blobs/http）、`iroh-blobs` 0.105.0 の FsStore、OpenRaft 0.10.2 adapter（SQLite `cluster/raft.sqlite3` にログ・vote・state machine・snapshot）、leader 転送付き client write と線形化読み出し、5 ステップ Handoff、State Bundle 転送、strict 複製 ACK、HTTP プロキシ保留、Active Membership（add/remove/join）、takeover。Node へは `Node::open_with_control` と `Node::attach_cluster` / `NodeHost` で注入する。【Phase 3 実装済み、詳細は [phase3.md](phase3.md)】 |
 | | `systemw-node` | `Node::open` / `open_with_control`。データディレクトリに `node.id` / `node.type` を永続化。CAS 成果物配置（SHA-256/サイズ検証、revision ID は manifest+wasm+assets の内容アドレス）、publish/plan/apply（承認 fingerprint 必須、実行時も承認ベースラインと照合し未承認の権限拡大を拒否）、所有権/epoch/リース検査、実行中のリース継続更新（実行ごとの lease keeper）と checkpoint sink / 外部 HTTP の自己フェンシング（`LeaseFence`）、Scheduled/Oneshot/Simple/Alarm/HTTP/Extension Subscribe 実行、simple resident の起動・停止、cron tick と alarm 発火（失敗時は指数バックオフ、初回+最大 6 回再試行）、KV/logs/Secret API。Extension 登録、`[ext.*]` 設定検証と WIT 契約検証、能力登録（`ContentProvider`）、配置時の health 拒否、TriggerSource 調停、単一ノード内部 HTTP ルーターを実装 |
 | オプショナル拡張 | `systemw-ext-harmion` | `harmion:content` / `harmion:subscribe` の実装。`harmion-client` 固定 rev (`536ae9df...`) を内包し、App API loopback HTTPS/OAuth 接続・単一 flight refresh・PKCE connect フロー、Secret Store 資格情報、health 理由、kind/namespace 読み書きフィルタ、Query/Get/Save/Save-Batch/Delete/Conflict/Search/画像原本、subscribe 変換と TriggerSource を提供。`harmion:interpreter` は保留 |
-| 実行体・SDK | `systemw-client` | 管理 API v2 エンベロープを送受信しバージョン不一致を拒否。`request` / `request_ok` / `request_with_payload` / `secret_set` / `put_blob` / `ping` / `node_status` |
+| 実行体・SDK | `systemw-client` | 管理 API v3 エンベロープを送受信しバージョン不一致を拒否。`request` / `request_ok` / `request_with_payload` / `secret_set` / `put_blob` / `ping` / `node_status` |
 | | `systemw-sdk` | 型付き KV JSON ヘルパと `MemoryKv`、`ConfigProvider`/`MemoryConfig`。wasm32 では `wit-bindgen` でゲスト WIT バインディング（`systemw_sdk::wasm`）を生成し checkpoint/alarm/KV/config/log ヘルパを提供。`systemw-sdk-macros` が `#[scheduled]` / `#[oneshot]` / `#[simple]` / `#[alarm]` / `#[http]` 属性マクロを提供 |
 | | `systemw-harmion-sdk` | ゲスト側 Harmion SDK。条件 JSON の型付き AST と検証、編集トークンセッション（V2、受領時ローテーション）、`VersionLedger` / `MemoryVersionStore` による購読冪等化、`wasm32-wasip3` 向け生成バインディング・KV 版 `WasmVersionStore`・Query/Search/Save/Save-Batch/原本ラッパー |
-| | `apps/systemwd` | 管理 API 全ハンドラ、raw Secret/成果物チャネル（過大ペイロード時は接続を閉じる）、Loopback Surface（`127.0.0.1:<port>`、`<instance>.localhost:<port>` Host 検査、同一 Origin 必須/GET 以外の Origin 必須、`Sec-Fetch-Site` 検査、`ingress="local"` のみ）、cron/alarm ticker、SIGINT/SIGTERM graceful shutdown と resident drain。`ext-harmion` feature（既定有効）で Extension 登録、10 秒 health probe、TriggerSource 調停、`harmion status` / `connect-start/poll/complete` 管理 API |
+| | `apps/systemwd` | 管理 API 全ハンドラ、raw Secret/成果物チャネル（過大ペイロード時は接続を閉じる）、Loopback Surface（`127.0.0.1:<port>`、`<instance>.localhost:<port>` Host 検査、同一 Origin 必須/GET 以外の Origin 必須、`Sec-Fetch-Site` 検査、`ingress="local"` のみ）、cron/alarm ticker、SIGINT/SIGTERM graceful shutdown（所有インスタンスの handoff と Active 離脱を含む）と resident drain、`cluster status` / `cluster members` / `cluster leave` 管理 API。`ext-harmion` feature（既定有効）で Extension 登録、10 秒 health probe、TriggerSource 調停、`harmion status` / `connect-start/poll/complete` 管理 API |
 | | `apps/systemw` | `status` / `dev` / `app build` / `app publish`（CAS アップロード・assets tar 対応）/ `instance apply`（diff 表示 + 対話または `--yes` 承認）/ `ps` / `logs` / `run` / `handoff` / `stop` / `kv` / `secret set`（端末ではエコー無効）/ `list` / `rm` / `harmion status` / `harmion connect`（一時 loopback callback + 所有者承認待ちポーリング） |
 | | `systemw-android-ffi` | Phase 4 プレースホルダ（`cdylib`） |
 
-Phase 1 の範囲は実装・検証済み。Phase 2 も実装・受入確認済み。未実装は Phase 3 以降の担当:
-- Phase 3 の Iroh/OpenRaft、State Bundle 転送、5 ステップ移管、strict 複製、`instance handoff` の実動作（単体ノードでは明示エラー）
-- Phase 3 の認証済み Iroh 経由内部メッシュ転送（Phase 2 は単一ノード内ルーターのみ）
+Phase 1・2・3 の範囲は実装・検証済み。未実装は Phase 4 以降の担当:
 - Phase 4 Android FFI / Kotlin Surface ホスト
+- Phase 3 の既知の制限（リバランス/クールダウン、`optimistic` 孤立即起動、strict 複製失敗時の明示的停止・再同期）は [phase3.md](phase3.md) §4 を参照
 
 Phase 1 の既知の制限（Phase 2 以降の利用形態に影響しないもの）:
 - `systemw dev` は一時ノードで指定トリガーを実行するワンショット（常駐 Surface・ファイル変更監視によるホットリロードは未実装。`SYSTEMW_SECRET_<REF>` 環境変数で開発用 Secret を注入）
 - `systemw dev` は `ext-harmion` を登録しないため、Harmion import を含むコンポーネントは `systemwd` で実行する
 - `instance logs` は末尾取得のみ（follow 未実装）
 - `app.assets` は publish 時の検証・CAS ステージまで（実行時の配信コンシューマは未実装）
-- 単体ノードの `instance handoff` は `not_supported` を返す（Phase 3）
+- 単体ノード（非クラスタ）の `instance handoff` は `not_supported` 相当の `unavailable` を返す。クラスタ構成では実動作する
 
 ---
 
@@ -154,7 +153,7 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 2. `systemw-protocol` の manifest 検証を仕上げた（正規 URL パターン、Secret ヘッダ、cron/timezone、
    app ID 一致、revision digest、schema version）。WIT allowlist と `wasi:cli` 方針を確定し、
    `EffectiveCapabilities` / `ApprovalDiff` / fingerprint を実装。
-3. 管理 API を v2 エンベロープにし、PublishApp の成果物参照、承認 fingerprint、Secret の raw 入力経路、
+3. 管理 API を v3 エンベロープにし、PublishApp の成果物参照、承認 fingerprint、Secret の raw 入力経路、
    logs/KV read DTO を定義。`systemwd` の SO_PEERCRED・stale socket・SIGTERM・socket 解決統一を実装。
 
 ### Step 2. ランタイム最小縦スライス（完了）
@@ -194,13 +193,21 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 2. `systemw-harmion-sdk`（Query AST、編集トークン、Search / Save-Batch / 原本、Subscribe 冪等化）。
 3. リファレンスワークロード 2 種（`fixtures/workloads/billing_collector` / `fixtures/workloads/mote_router` + `llm_gateway`）を実機相当で稼働。単一ノード内部メッシュ `http://<instance>.systemw.internal/...` を in-process ルーターで実装し、ハンドラー export コンポーネントは `http_outgoing` 空でも `wasi:http/types` import を許可する一方、`wasi:http/client` import は従来どおり allowlist 必須とした。
 
-### Step 5. マルチノード（Phase 3）
-1. `systemw-cluster`: Iroh トランスポート（4 ALPN 分離）、`iroh-blobs` バイナリ配布、
-   OpenRaft 0.10.2 の adapter（型を外へ出さない）。
+### Step 5. マルチノード（Phase 3、完了）
+設計判断・実装範囲・制限は [phase3.md](phase3.md) に記録した。実装:
+1. `systemw-cluster`: Iroh トランスポート（4 ALPN 分離）、`iroh-blobs` による `.wasm`/assets 配布、
+   OpenRaft 0.10.2 の SQLite adapter（型を外へ出さない）。control ALPN に Raft RPC・leader 転送・
+   線形化読み出し・handoff 制御・strict 複製 ACK を載せ、state ALPN で State Bundle を転送する。
 2. リース更新・`strict` 複製 ACK・`epoch` フェンシング、State Bundle 転送と 5 ステップ移管、
-   移管中 HTTP プロキシのホールド、Active Membership の joint consensus。
-3. Extension health に基づく配置制約と、Harmion 依存インスタンスを healthy な別ノードへ移す health 駆動移管（まず手動、必要ならクールダウン付き自動化）。`strict` では既存の frontier 待機と組み合わせる。
-4. 障害・分断・再構成の統合テスト（TLA+ モデルの前提と突合）。
+   移管中 HTTP プロキシのホールド（Surface は 503 + `Retry-After`）、Active Membership の
+   add_learner → `change_membership`（OpenRaft の joint consensus）、除名後の Raft RPC 拒否。
+3. Extension health に基づく配置制約（Prepare で node_types・Secret・provisioning・health を確認）と、
+   health 悪化時に healthy な別ノードへ移す health 駆動移管を自動化。healthy な移管先がなければ
+   admission gate を閉じて停止する。手動移管は `instance handoff [--to]`。リバランス用クールダウンは未実装。
+   `strict` は frontier 待機フックを Phase 2 の `on_freeze`/`on_before_resume` 経由で利用する。
+4. 統合テスト: 2 ノードの bootstrap/join/転送/移管/strict 複製/プロキシ/除名（cluster crate）、
+   実 Wasm ゲストでの strict 移管と合成 Extension の health 駆動移管（node crate）、
+   `scripts/acceptance-phase3.sh`（2 daemon）。分断・再構成の網羅的な長時間テストは今後の拡張。
 
 ### Step 6. Android（Phase 4）
 1. `systemw-android-ffi` + 薄い Kotlin ホスト（ライフサイクル、オンデマンド起動、ローカルプロキシ）。
@@ -223,4 +230,11 @@ Phase 2 の検証:
 - `scripts/acceptance-phase2-workloads.sh`: Billing Collector の pull → Harmion 保存 → checkpoint → ACK、Worker リセット後の再配信で重複なし、Mote 画像付き購読 → 原本取得 → 内部 `llm-gateway` → `mote-summary` 書き戻し、新 version 更新（本文変更・画像解除・in-place 編集）、再起動後重複排除を確認
 - 既知の未検証範囲: OAuth access token の実時間満了に伴う refresh の実サーバー長時間待機・実 OAuth 障害応答は未実施（single-flight、401 再試行、一時エラー分類と状態保護は unit テストで確認）。Billing の実 Cloudflare Worker は外部依存のため、同じ HTTP 契約のローカル mock Worker で受入を実施。実 Wasm テストは fixture wasm 未ビルド時に skip するため事前ビルドが必要で、acceptance scripts は `REQUIRE_HARMION=1` で Harmion バイナリ欠如時に fail する
 
-次は Step 5（マルチノード, Phase 3）に着手する。契約は [Harmion Extension 契約メモ](harmion-ext-contract.md) に記録済み。Phase 4 は未着手。
+Phase 3 の検証:
+- `cargo test --workspace`（`systemw-cluster` の 2 ノード統合テスト、`systemw-node` の実 Wasm 移管・strict 複製・health 駆動移管テストを含む）
+- `scripts/acceptance-phase3.sh`: 2 つの `systemwd` を `--cluster-bootstrap` / `--cluster-join` / `--cluster-peer` で起動し、publish/apply → strict 複製 → Handoff A→B→A → 旧オーナーのフェンス → Secret 非漏洩を確認
+- 独立監査後の追加回帰: Raft purge デッドロック、state machine snapshot roundtrip、再起動復元、3 ノード takeover、strict 過半数 ACK、non-owner/除名ノードの認可負例。詳細は [phase3.md](phase3.md) §5
+- 設計変更の形式検証: `Policy`（Strict / BoundedLease / Optimistic）、Activate の lease 再発行、optimistic 孤立起動を TLA+ に追加し、3 設定の TLC をエラーなしで完了（[formal/README.md](../formal/README.md)、[phase3.md](phase3.md) §6）
+- 既知の未検証範囲は [phase3.md](phase3.md) §4（リバランス/クールダウン、`optimistic` 孤立即起動、Raft snapshot の長期運用、strict 複製失敗時の再同期、実 Harmion での Phase 3 移管）を参照
+
+次は Step 6（Android, Phase 4）に着手する。Phase 4 は未着手。
