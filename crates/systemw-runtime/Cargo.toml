@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Compiles the optional Harmion host bindings (`harmion:content/content@0.1.0`
+# and `harmion:subscribe/trigger@0.1.0`). Off by default: the core runtime must
+# not depend on a concrete external system (systemw.md §1.1). Enable it through
+# `systemw-node/ext-harmion` (and `systemwd`'s `ext-harmion`).
+ext-harmion = []
+
 [dependencies]
 async-trait = { workspace = true }
 systemw-domain = { workspace = true }

@@ -104,6 +104,20 @@ async fn start_node(
     (node, cluster)
 }
 
+/// Deadline for "eventually consistent" assertions.
+///
+/// Non-strict replication is best-effort: the contract is eventual convergence,
+/// not a latency bound. A loaded host can stretch the Iroh blob transfer plus
+/// Raft catch-up well past a tight bound (observed: one run took 6x the time of
+/// another), so this is generous and overridable in CI.
+fn convergence_deadline() -> Duration {
+    std::env::var("SYSTEMW_TEST_CONVERGENCE_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(120))
+}
+
 async fn wait_until<F: Fn() -> bool>(what: &str, condition: F) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -519,7 +533,7 @@ async fn non_strict_replication_and_optimistic_isolated_start() {
     let seed = TriggerName::parse("seed").unwrap();
     a.run_oneshot(&instance, &seed).await.unwrap();
     // Wait for asynchronous package + state replication to reach B.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + convergence_deadline();
     loop {
         let replicated =
             b.kv_get(&instance, "seed_count").ok().flatten().as_deref() == Some(b"1".as_slice());

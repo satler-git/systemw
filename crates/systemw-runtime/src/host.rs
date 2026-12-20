@@ -178,6 +178,11 @@ pub(crate) struct HostState {
     pub(crate) checkpoints: u32,
     pub(crate) rollbacks: u32,
     pub(crate) drain: Arc<AtomicBool>,
+    // Only the gated `harmion_host` bindings read this; without the feature the
+    // field is still constructed for a uniform `HostState`, so silence the
+    // resulting dead-code lint rather than threading `cfg` through the
+    // constructor and every caller.
+    #[cfg_attr(not(feature = "ext-harmion"), allow(dead_code))]
     pub(crate) content_provider: Option<Arc<dyn ContentProvider>>,
     sink: Arc<dyn CheckpointSink>,
     instance_id: InstanceId,

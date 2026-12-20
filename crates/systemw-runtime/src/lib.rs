@@ -11,6 +11,13 @@ mod bindings;
 pub mod content;
 pub mod engine;
 pub mod extension;
+// Harmion host bindings are an optional extension capability, not part of the
+// core boundary: gate them behind `ext-harmion` so the runtime crate does not
+// statically link a concrete external system (systemw.md §1.1). With the
+// feature off the WIT allowlist has no registered extension declaring
+// `harmion:content` / `harmion:subscribe`, so a component importing them is
+// rejected at apply time and never reaches the (absent) linker entries.
+#[cfg(feature = "ext-harmion")]
 mod harmion_host;
 mod host;
 mod http_host;

@@ -64,7 +64,10 @@ pub struct RunConfig {
     /// Shared drain flag for resident (`simple`) handlers.
     pub drain_requested: Arc<AtomicBool>,
     /// Optional `harmion:content` provider registered by an extension for this
-    /// instance. `None` leaves the WIT import linked but failing unavailable.
+    /// instance. With the `ext-harmion` feature the WIT import is linked and
+    /// `None` makes every call fail unavailable; without the feature the host
+    /// binding is not compiled in at all and such a component cannot be
+    /// applied (the WIT allowlist has no extension declaring it).
     pub content_provider: Option<Arc<dyn ContentProvider>>,
     /// Durable checkpoint sink.
     pub checkpoint_sink: Arc<dyn CheckpointSink>,
@@ -244,6 +247,12 @@ impl Runtime {
             .map_err(map)?;
         base::wasi::logging::logging::add_to_linker::<HostState, HostState>(linker, |cx| cx)
             .map_err(map)?;
+        // `harmion:content` is an optional extension capability. With the
+        // feature off nothing is linked here; the apply-time WIT allowlist
+        // rejects any component that imports it (no registered extension
+        // declares the interface), so a missing link is unreachable. See the
+        // `harmion_host` gate note in `lib.rs`.
+        #[cfg(feature = "ext-harmion")]
         crate::bindings::harmion_content::harmion::content::content::add_to_linker::<
             HostState,
             HostState,
@@ -273,7 +282,25 @@ impl Runtime {
             TriggerInvocation::Alarm { at } => self.run_alarm(component, config, at).await,
             TriggerInvocation::Http(request) => self.run_http(component, config, request).await,
             TriggerInvocation::Subscribe(event) => {
-                self.run_subscribe(component, config, event).await
+                // The subscribe host binding and its instantiation are gated by
+                // `ext-harmion`. With the feature off no extension can register
+                // a subscribe trigger source, and a component exporting
+                // `harmion:subscribe/trigger` is rejected by the WIT allowlist
+                // at apply time, so this arm is unreachable; return an explicit
+                // error rather than silently dropping the event.
+                #[cfg(feature = "ext-harmion")]
+                {
+                    self.run_subscribe(component, config, event).await
+                }
+                #[cfg(not(feature = "ext-harmion"))]
+                {
+                    let _ = (component, config, event);
+                    Err(RuntimeError::Run(
+                        "harmion:subscribe/trigger support is not compiled in \
+                         (enable the `ext-harmion` feature)"
+                            .to_owned(),
+                    ))
+                }
             }
         }
     }
@@ -574,6 +601,7 @@ impl Runtime {
         crate::http_host::run_http(self, component, config, request).await
     }
 
+    #[cfg(feature = "ext-harmion")]
     async fn run_subscribe(
         &self,
         component: &CompiledComponent,

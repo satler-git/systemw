@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Propagates the optional Harmion host bindings from `systemw-runtime` to
+# daemons that register the Harmion extension. No default: the core node stays
+# independent of any concrete external system.
+ext-harmion = ["systemw-runtime/ext-harmion"]
+
 [dependencies]
 async-trait = { workspace = true }
 bincode = { workspace = true }

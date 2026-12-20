@@ -1,3 +1,4 @@
+#![cfg(feature = "ext-harmion")]
 //! End-to-end host-binding tests for `harmion:content` using the real
 //! wasm32-wasip3 guest fixture and a mock `ContentProvider`.
 //! Skip when the fixture has not been built (see

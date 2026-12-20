@@ -5,6 +5,18 @@
 //! These plain Rust types mirror the WIT contract without exposing Wasmtime
 //! types or depending on any Harmion client crate.
 //!
+//! # Why this module is not behind `ext-harmion`
+//!
+//! Only the *host bindings* (`crate::bindings::harmion_content` /
+//! `harmion_subscribe`, `crate::harmion_host`) are gated: they are what
+//! statically links the concrete `harmion:*` WIT worlds into the core crate.
+//! The types here are plain Rust data plus one `async_trait` trait and carry no
+//! Harmion dependency. Gating them too would leave
+//! [`CapabilityRegistry`] with no method at all: it would degrade into a marker
+//! trait with no replacement abstraction, so an extension could not register a
+//! provider even when the feature is on. Keeping the trait ungated preserves
+//! the generic extension boundary while the feature gates the concrete link.
+//!
 //! [`CapabilityRegistry::register_content_provider`]:
 //! crate::CapabilityRegistry::register_content_provider
 

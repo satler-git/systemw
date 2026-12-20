@@ -158,6 +158,7 @@ pub(crate) mod http {
     });
 }
 
+#[cfg(feature = "ext-harmion")]
 pub(crate) mod harmion_content {
     wasmtime::component::bindgen!({
         path: "../../wit",
@@ -172,6 +173,7 @@ pub(crate) mod harmion_content {
     });
 }
 
+#[cfg(feature = "ext-harmion")]
 pub(crate) mod harmion_subscribe {
     wasmtime::component::bindgen!({
         path: "../../wit",

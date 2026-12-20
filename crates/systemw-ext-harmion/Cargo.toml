@@ -16,7 +16,11 @@ serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2 = { workspace = true }
 systemw-domain = { workspace = true }
 systemw-node = { workspace = true }
-systemw-runtime = { workspace = true }
+# This crate *is* the Harmion integration: it implements `ContentProvider`
+# and registers it. Enabling it must also compile the runtime's Harmion host
+# bindings, otherwise a registered provider would have nothing to serve —
+# so the feature is required here rather than left to each dependent.
+systemw-runtime = { workspace = true, features = ["ext-harmion"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 toml = { workspace = true }
