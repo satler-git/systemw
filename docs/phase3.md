@@ -69,6 +69,12 @@
   への full snapshot 転送を検証済み。長時間運用での follower 復帰はこの経路でテスト済み。
 - Commit 後の target が lease_ttl を超えてダウンしても、`handoff = Committed` ブロック中に
   `Activate` が権威時刻で lease を再発行して復旧できる（TLA+ と node 結合テストで確認）。
+  target が恒久喪失して `Activate` を実行できない場合は、オペレータが
+  `systemw instance force-release <instance> [--to <node>]`（管理 API
+  `ForceReleaseInstance`）で `Committed` の handoff を強制解放し、所有権を元オーナー（既定）
+  または指定ノードへ `epoch + 1` で戻す。lease/skew ガードは外すが epoch で旧 target を
+  フェンスする。`remove_member` の handoff ガードも、除名対象が当該 handoff の `from`/`to` の
+  ときだけ拒否する形に緩めた。
 - strict 複製 ACK 失敗時はローカル実行をフェンスし、過半数への全量スナップショット再同期に
   成功すると解除する。ただし Raft quorum 自体を失った場合の再同期は制御プレーン復旧待ちになる。
 - 管理 API/CLI は `cluster status` / `cluster members` / `cluster leave` を提供する。

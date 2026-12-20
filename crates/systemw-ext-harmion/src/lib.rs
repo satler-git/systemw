@@ -1,6 +1,6 @@
-//! Optional Harmion integration Extension (Phase 2 scaffold, systemw.md §8).
+//! Optional Harmion integration Extension (Phase 2, systemw.md §8).
 //!
-//! Planned responsibility (one-way dependency on `systemw-runtime` and
+//! Responsibility (one-way dependency on `systemw-runtime` and
 //! `systemw-node`; core crates never depend on this crate):
 //! - Capability Provider for `harmion:content`, `harmion:subscribe`,
 //!   `harmion:interpreter`
@@ -10,6 +10,7 @@
 //! - Provisioning Hook verifying node-local Harmion grants and OAuth
 //!   credentials (never synchronized between nodes, never returned to guests)
 
+pub mod admin;
 pub mod condition;
 pub mod config;
 pub mod convert;

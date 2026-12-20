@@ -22,15 +22,10 @@ use systemw_protocol::manifest::parse_instance_manifest;
 use systemw_runtime::HttpRequestData;
 use systemw_store::{CapabilityApprovalRecord, InstanceCapabilitiesRecord, InstanceRecord};
 
+use crate::clock::now_micros;
 use crate::node::{Node, NodeError, stopped_setting_key};
-use crate::service::{ResolvedInstance, node_type_allowed};
-
-fn now_micros() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
+use crate::service::ResolvedInstance;
+use crate::trigger::{TriggerKind, configured_triggers};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct InstanceDto {
@@ -138,40 +133,18 @@ fn decode_bundle(bytes: &[u8]) -> Result<StateBundle, String> {
 }
 
 fn instance_placeable_on_node(node: &Node, resolved: &ResolvedInstance) -> bool {
-    let triggers = &resolved.instance.triggers;
-    let mut configured = false;
-    let mut allowed = false;
-    for (_name, config) in &triggers.scheduled {
-        configured = true;
-        if config.enabled && node_type_allowed(node.node_type, &config.node_types) {
-            allowed = true;
-        }
-    }
-    for (_name, config) in &triggers.oneshot {
-        configured = true;
-        if config.enabled && node_type_allowed(node.node_type, &config.node_types) {
-            allowed = true;
-        }
-    }
-    if let Some(config) = &triggers.http {
-        configured = true;
-        if config.enabled && node_type_allowed(node.node_type, &config.node_types) {
-            allowed = true;
-        }
-    }
-    if let Some(config) = &triggers.simple {
-        configured = true;
-        if config.enabled && node_type_allowed(node.node_type, &config.node_types) {
-            allowed = true;
-        }
-    }
-    if let Some(config) = &triggers.alarm {
-        configured = true;
-        if config.enabled && node_type_allowed(node.node_type, &config.node_types) {
-            allowed = true;
-        }
-    }
-    !configured || allowed
+    let instance = &resolved.instance;
+    // Configured-ness ignores `enabled`: an instance whose triggers are all
+    // disabled is still bound to their `node_types`, so it stays unplaceable
+    // on a node no configured trigger allows. An instance with no trigger
+    // configuration at all is placeable everywhere (systemw.md §3.4).
+    let any_configured = TriggerKind::ALL
+        .iter()
+        .any(|kind| kind.is_configured(instance));
+    let any_allowed = configured_triggers(instance)
+        .iter()
+        .any(|trigger| trigger.allows_node(node.node_type));
+    !any_configured || any_allowed
 }
 
 impl Node {
@@ -215,8 +188,51 @@ impl Node {
             gate.strict_blocked.remove(instance);
             gate.strict_resync_at.remove(instance);
         }
-        let _ = self.reconcile_instance(instance).await;
-        let _ = self.reconcile_extension_triggers(instance).await;
+        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
+            .await;
+        self.warn_on_err(
+            instance,
+            "extension trigger reconcile",
+            self.reconcile_extension_triggers(instance),
+        )
+        .await;
+    }
+
+    /// Awaits a recovery step, logging (but not failing on) its error.
+    ///
+    /// Recovery steps used to be written as `let _ = ...`, which made a
+    /// recovery that silently did not happen indistinguishable from one that
+    /// did. Keeping the error non-fatal is intentional — the caller is usually
+    /// already unwinding — but the failure must be observable.
+    pub(crate) async fn warn_on_err<T, E, F>(
+        &self,
+        instance: &InstanceId,
+        what: &str,
+        result: F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        match result.await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(
+                    instance = %instance,
+                    step = %what,
+                    error = %error,
+                    "recovery step failed"
+                );
+                let entry = systemw_store::StoredLog {
+                    timestamp_micros: now_micros(),
+                    level: "warn".to_owned(),
+                    message: format!("recovery step `{what}` failed: {error}"),
+                };
+                let _ = self
+                    .with_store(|store| store.append_logs(instance, std::slice::from_ref(&entry)));
+                None
+            }
+        }
     }
     async fn check_host_readiness(&self, resolved: &ResolvedInstance) -> HostReadiness {
         if !instance_placeable_on_node(self, resolved) {
@@ -659,8 +675,14 @@ impl Node {
             ),
         };
         let _ = self.with_store(|store| store.append_logs(instance, std::slice::from_ref(&entry)));
-        let _ = self.reconcile_instance(instance).await;
-        let _ = self.reconcile_extension_triggers(instance).await;
+        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
+            .await;
+        self.warn_on_err(
+            instance,
+            "extension trigger reconcile",
+            self.reconcile_extension_triggers(instance),
+        )
+        .await;
         Ok(())
     }
 
@@ -727,8 +749,14 @@ impl Node {
             message: "handoff aborted before commit; resuming instance".to_owned(),
         };
         let _ = self.with_store(|store| store.append_logs(instance, std::slice::from_ref(&entry)));
-        let _ = self.reconcile_instance(instance).await;
-        let _ = self.reconcile_extension_triggers(instance).await;
+        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
+            .await;
+        self.warn_on_err(
+            instance,
+            "extension trigger reconcile",
+            self.reconcile_extension_triggers(instance),
+        )
+        .await;
         Ok(())
     }
 
@@ -879,6 +907,31 @@ impl Node {
             .map_err(NodeError::from)
     }
 
+    /// Force-releases a `Committed` handoff whose target is lost, returning
+    /// ownership to a live node (the handoff source when `target` is `None`).
+    ///
+    /// This is the operator recovery path: without it a committed handoff whose
+    /// target never activates leaves the instance permanently unable to start.
+    /// Unlike [`Self::handoff_instance`] this does not require the instance to
+    /// be stored on this node, so the operator can run it from whichever node
+    /// the management socket is reachable on.
+    pub async fn force_release_instance(
+        &self,
+        instance: &InstanceId,
+        target: Option<systemw_domain::NodeId>,
+    ) -> Result<CommittedControl, NodeError> {
+        let cluster = self.cluster().ok_or_else(|| {
+            NodeError::ServiceUnavailable(
+                "forced handoff release requires a multi-node cluster (this node is stand-alone)"
+                    .to_owned(),
+            )
+        })?;
+        cluster
+            .force_release_handoff(instance, target)
+            .await
+            .map_err(NodeError::from)
+    }
+
     /// Renews the local optimistic ownership lease without contacting Raft.
     fn renew_local_optimistic(&self, instance: &InstanceId) -> Option<CommittedControl> {
         let now = UnixMicros::new(now_micros().max(0) as u64);
@@ -894,7 +947,13 @@ impl Node {
             control.lease_until = UnixMicros::new(now.get().saturating_add(self.lease_ttl_micros));
             let updated = control.clone();
             drop(guard);
-            let _ = self.with_store(|store| store.commit_control(instance, &updated));
+            if let Err(error) = self.with_store(|store| store.commit_control(instance, &updated)) {
+                tracing::warn!(
+                    instance = %instance,
+                    error = %error,
+                    "failed to persist the optimistic lease renewal"
+                );
+            }
             return Some(updated);
         }
         Some(control.clone())
@@ -977,8 +1036,14 @@ impl Node {
             gate.unhealthy.remove(instance);
             gate.strict_blocked.remove(instance);
         }
-        let _ = self.reconcile_instance(instance).await;
-        let _ = self.reconcile_extension_triggers(instance).await;
+        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
+            .await;
+        self.warn_on_err(
+            instance,
+            "extension trigger reconcile",
+            self.reconcile_extension_triggers(instance),
+        )
+        .await;
         tracing::warn!(
             instance = %instance,
             epoch = committed.epoch.get(),
@@ -1008,7 +1073,13 @@ impl Node {
         }
         let committed = state.committed();
         if committed.owner == self.node_id && committed.epoch >= override_control.epoch {
-            let _ = self.with_store(|store| store.commit_control(instance, committed));
+            if let Err(error) = self.with_store(|store| store.commit_control(instance, committed)) {
+                tracing::warn!(
+                    instance = %instance,
+                    error = %error,
+                    "failed to reconcile the optimistic control record with the control plane"
+                );
+            }
             self.optimistic_owners
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1019,7 +1090,15 @@ impl Node {
         if committed.owner != self.node_id {
             match cluster.try_takeover(instance).await {
                 Ok(Some(new_committed)) if new_committed.epoch >= override_control.epoch => {
-                    let _ = self.with_store(|store| store.commit_control(instance, &new_committed));
+                    if let Err(error) =
+                        self.with_store(|store| store.commit_control(instance, &new_committed))
+                    {
+                        tracing::warn!(
+                            instance = %instance,
+                            error = %error,
+                            "failed to persist the reconciled takeover control record"
+                        );
+                    }
                     self.optimistic_owners
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1403,8 +1482,14 @@ impl Node {
             gate.unhealthy.remove(instance)
         };
         if removed {
-            let _ = self.reconcile_instance(instance).await;
-            let _ = self.reconcile_extension_triggers(instance).await;
+            self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
+                .await;
+            self.warn_on_err(
+                instance,
+                "extension trigger reconcile",
+                self.reconcile_extension_triggers(instance),
+            )
+            .await;
         }
     }
 

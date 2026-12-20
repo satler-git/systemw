@@ -6,7 +6,6 @@
 
 pub mod alarm;
 pub mod bundle;
-pub mod capability;
 pub mod control;
 pub mod id;
 pub mod kv;
@@ -15,7 +14,6 @@ pub mod policy;
 
 pub use alarm::AlarmUpdate;
 pub use bundle::StateBundle;
-pub use capability::{CapabilityDiff, CapabilityRequirements};
 pub use control::{
     ActiveMembership, ClockObservation, CommittedControl, ControlError, ControlState, Epoch,
     Handoff, HandoffStage, UnixMicros,

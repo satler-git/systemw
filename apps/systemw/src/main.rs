@@ -1,17 +1,16 @@
-//! `systemw` — development, deployment, and operations CLI scaffold
-//! (systemw.md §3.6).
+//! `systemw` — development, deployment, and operations CLI (systemw.md §3.6).
 //!
-//! Command parsing and the `status` query over the local management API are
-//! functional. The remaining subcommands are wired into the CLI grammar and
-//! return a clear "not implemented in this scaffold" error until the
-//! corresponding implementation steps land.
+//! Builds and validates App components, publishes them to a daemon, applies and
+//! operates instances (run, logs, KV, handoff, stop, forced handoff release),
+//! manages node-local Secrets, inspects cluster membership, and drives
+//! extension-specific operations through the generic management envelope.
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +18,8 @@ use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 use systemw_client::AdminClient;
 use systemw_domain::{InstanceId, NodeId, TriggerName};
+use systemw_ext_harmion::EXTENSION_ID;
+use systemw_ext_harmion::admin as harmion_admin;
 use systemw_node::{Node, NodeConfig};
 use systemw_protocol::admin::{
     AdminRequest, AdminResponse, ArtifactRef, CapabilityApproval, resolve_control_socket,
@@ -29,7 +30,7 @@ use systemw_protocol::wit::{WitContract, WitInterfaceRef, WitPolicy, validate_co
 use systemw_runtime::{Runtime, RuntimeConfig};
 
 #[derive(Debug, Parser)]
-#[command(name = "systemw", version, about = "systemw CLI (scaffold)")]
+#[command(name = "systemw", version, about = "systemw CLI")]
 struct Cli {
     /// Path to the systemwd control socket.
     #[arg(long, global = true)]
@@ -178,6 +179,14 @@ enum InstanceCommand {
     Stop {
         /// Instance identifier.
         instance: String,
+    },
+    /// Committed のまま停止した handoff を、ターゲット喪失時に強制的に解放して所有権を戻す。ターゲットは epoch でフェンスされる。
+    ForceRelease {
+        /// Instance identifier.
+        instance: String,
+        /// New owner (defaults to the handoff source, then any Active member).
+        #[arg(long)]
+        to: Option<String>,
     },
     /// Dump or inspect an instance's KV state.
     Kv {
@@ -543,6 +552,21 @@ async fn instance_command(socket: Option<PathBuf>, command: InstanceCommand) -> 
                 .await?;
             print_response(response)
         }
+        InstanceCommand::ForceRelease { instance, to } => {
+            let instance_id = InstanceId::parse(instance.as_str())?;
+            let target = match to {
+                Some(node) => Some(NodeId::new(node)?),
+                None => None,
+            };
+            let mut client = connect_client(socket).await?;
+            let response = client
+                .request_ok(&AdminRequest::ForceReleaseInstance {
+                    instance: instance_id,
+                    target,
+                })
+                .await?;
+            print_response(response)
+        }
         InstanceCommand::Kv { instance, key } => {
             let instance_id = InstanceId::parse(instance.as_str())?;
             let mut client = connect_client(socket).await?;
@@ -636,16 +660,61 @@ fn trim_line_ending(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-static SECRET_ECHO_OFF: AtomicBool = AtomicBool::new(false);
-static mut SECRET_SAVED_TERMIOS: libc::termios = unsafe { std::mem::zeroed() };
+/// Set by the `SIGINT` handler when the operator interrupts a secret prompt.
+/// The handler itself only stores this flag and writes a newline, so it stays
+/// async-signal-safe; the terminal is restored by [`EchoOffGuard::drop`] on the
+/// interrupted thread.
+static SECRET_ECHO_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn restore_echo_on_sigint(_signal: libc::c_int) {
+/// `libc::termios` is a plain byte blob. Sharing it between the signal handler
+/// and the guard through `static mut` was a data race; pack it into atomics
+/// instead and rebuild the value on read. Loading/storing atomics is
+/// async-signal-safe.
+const SAVED_TERMIOS_WORDS: usize = std::mem::size_of::<libc::termios>().div_ceil(8);
+static SAVED_TERMIOS: [AtomicU64; SAVED_TERMIOS_WORDS] =
+    [const { AtomicU64::new(0) }; SAVED_TERMIOS_WORDS];
+
+fn save_termios(saved: &libc::termios) {
+    // SAFETY: `saved` is a live `libc::termios`; we only read its bytes.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (saved as *const libc::termios).cast::<u8>(),
+            std::mem::size_of::<libc::termios>(),
+        )
+    };
+    for (word, chunk) in SAVED_TERMIOS.iter().zip(bytes.chunks(8)) {
+        let mut buffer = [0u8; 8];
+        buffer[..chunk.len()].copy_from_slice(chunk);
+        word.store(u64::from_ne_bytes(buffer), Ordering::SeqCst);
+    }
+}
+
+fn load_termios() -> libc::termios {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `termios` is uninitialized storage for exactly one `termios`;
+    // every byte is written below before it is assumed initialized.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            termios.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of::<libc::termios>(),
+        )
+    };
+    for (word, chunk) in SAVED_TERMIOS.iter().zip(bytes.chunks_mut(8)) {
+        let stored = word.load(Ordering::SeqCst).to_ne_bytes();
+        chunk.copy_from_slice(&stored[..chunk.len()]);
+    }
+    // SAFETY: every byte was initialized from the atomic storage above.
+    unsafe { termios.assume_init() }
+}
+
+extern "C" fn handle_secret_sigint(_signal: libc::c_int) {
+    // Async-signal-safe only: one atomic store plus `write(2)`. The terminal
+    // is restored by the guard on the main thread once the interrupted `read`
+    // returns `EINTR`.
+    SECRET_ECHO_INTERRUPTED.store(true, Ordering::SeqCst);
+    // SAFETY: `write` is async-signal-safe and the buffer is static.
     unsafe {
-        if SECRET_ECHO_OFF.load(Ordering::SeqCst) {
-            let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const SECRET_SAVED_TERMIOS);
-            let _ = libc::write(2, b"\n".as_ptr().cast(), 1);
-        }
-        libc::_exit(130);
+        let _ = libc::write(2, b"\n".as_ptr().cast(), 1);
     }
 }
 
@@ -656,15 +725,51 @@ struct EchoOffGuard {
 impl Drop for EchoOffGuard {
     fn drop(&mut self) {
         if self.active {
-            SECRET_ECHO_OFF.store(false, Ordering::SeqCst);
+            let saved = load_termios();
+            // SAFETY: the fd is the process's stdin and `saved` came from
+            // `tcgetattr` on that same fd.
             unsafe {
-                let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const SECRET_SAVED_TERMIOS);
+                let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const saved);
+                // Restore the default SIGINT disposition: the temporary
+                // handler must not outlive the prompt, otherwise a later
+                // Ctrl-C would be swallowed instead of terminating the CLI.
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
             }
         }
     }
 }
 
+/// Reads one line from stdin without letting the standard library retry an
+/// interrupted `read`. A `SIGINT` therefore returns `EINTR`, so the caller can
+/// restore the terminal before exiting.
+fn read_line_interruptible(line: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut byte = [0u8; 1];
+    loop {
+        // SAFETY: `byte` is a live one-byte buffer and fd 0 is stdin.
+        let read = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
+        if read == 1 {
+            if byte[0] == b'\n' {
+                return Ok(());
+            }
+            line.push(byte[0]);
+            continue;
+        }
+        if read == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            if SECRET_ECHO_INTERRUPTED.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 fn disable_terminal_echo() -> Option<EchoOffGuard> {
+    // SAFETY: `saved` is initialized by `tcgetattr` before use below.
     unsafe {
         let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
         if libc::tcgetattr(0, saved.as_mut_ptr()) != 0 {
@@ -676,12 +781,19 @@ fn disable_terminal_echo() -> Option<EchoOffGuard> {
         if libc::tcsetattr(0, libc::TCSANOW, &quiet) != 0 {
             return None;
         }
-        SECRET_SAVED_TERMIOS = saved;
-        SECRET_ECHO_OFF.store(true, Ordering::SeqCst);
-        libc::signal(
-            libc::SIGINT,
-            restore_echo_on_sigint as *const () as libc::sighandler_t,
-        );
+        save_termios(&saved);
+        SECRET_ECHO_INTERRUPTED.store(false, Ordering::SeqCst);
+
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handle_secret_sigint as *const () as libc::sighandler_t;
+        // No `SA_RESTART`: the blocked `read` must return `EINTR` so the
+        // terminal is restored promptly instead of after the next newline.
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
+            let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const saved);
+            return None;
+        }
         Some(EchoOffGuard { active: true })
     }
 }
@@ -690,12 +802,18 @@ fn read_secret_value(prompt: &str) -> Result<Vec<u8>> {
     if std::io::stdin().is_terminal() {
         eprint!("{prompt}");
         std::io::stderr().flush()?;
-        if let Some(_guard) = disable_terminal_echo() {
-            let mut line = String::new();
-            let result = std::io::stdin().read_line(&mut line);
+        if let Some(guard) = disable_terminal_echo() {
+            let mut line = Vec::new();
+            let result = read_line_interruptible(&mut line);
+            // Restore the terminal before printing the trailing newline and
+            // before deciding whether to exit.
+            drop(guard);
             eprintln!();
             result?;
-            return Ok(trim_line_ending(line.into_bytes()));
+            if SECRET_ECHO_INTERRUPTED.load(Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+            return Ok(trim_line_ending(line));
         }
     }
     let mut buffer = Vec::new();
@@ -811,20 +929,42 @@ fn find_oauth_root(
     Ok(Some(text))
 }
 
+/// Invokes one extension-specific management operation and returns its JSON
+/// payload.
+///
+/// The core API carries `op` and the payload opaquely, so the CLI decodes the
+/// reply with the extension's own DTOs.
+async fn extension_call(
+    client: &mut AdminClient,
+    extension: &str,
+    op: &str,
+    payload: Option<String>,
+) -> Result<String> {
+    let response = client
+        .request_ok(&AdminRequest::ExtensionCall {
+            extension: Some(extension.to_owned()),
+            op: op.to_owned(),
+            payload,
+        })
+        .await?;
+    match response {
+        AdminResponse::ExtensionResult { payload, .. } => payload.ok_or_else(|| {
+            anyhow::anyhow!("extension `{extension}` returned no payload for `{op}`")
+        }),
+        other => bail!("unexpected extension response for `{op}`: {other:?}"),
+    }
+}
+
 async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Result<()> {
     match command {
         HarmionCommand::Status => {
             let mut client = connect_client(socket).await?;
-            match client.request_ok(&AdminRequest::HarmionStatus).await? {
-                AdminResponse::HarmionStatus { status } => {
-                    println!("{}", serde_json::to_string_pretty(&status)?);
-                    Ok(())
-                }
-                AdminResponse::Error { error } => {
-                    bail!("harmion status failed ({}): {}", error.code, error.message)
-                }
-                other => bail!("unexpected harmion status response: {other:?}"),
-            }
+            let payload =
+                extension_call(&mut client, EXTENSION_ID, harmion_admin::OP_STATUS, None).await?;
+            let status: harmion_admin::HarmionStatus =
+                serde_json::from_str(&payload).context("invalid Harmion status payload")?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
         }
         HarmionCommand::Connect {
             harmion_dir,
@@ -855,25 +995,22 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             let redirect_uri = format!("http://{}/callback", _callback_listener.local_addr()?);
 
             let mut client = connect_client(socket).await?;
-            let response = client
-                .request_ok(&AdminRequest::HarmionConnectStart {
-                    connection_json,
-                    oauth_root_pem,
-                    redirect_uri,
-                    force_new: new,
-                })
-                .await?;
-            let started = match response {
-                AdminResponse::HarmionConnectStarted { started } => started,
-                AdminResponse::Error { error } => {
-                    bail!(
-                        "harmion connect-start failed ({}): {}",
-                        error.code,
-                        error.message
-                    )
-                }
-                other => bail!("unexpected harmion connect-start response: {other:?}"),
-            };
+            let start_payload = serde_json::to_string(&harmion_admin::HarmionConnectStartRequest {
+                connection_json,
+                oauth_root_pem,
+                redirect_uri,
+                force_new: new,
+            })?;
+            let started: harmion_admin::HarmionConnectStarted = serde_json::from_str(
+                &extension_call(
+                    &mut client,
+                    EXTENSION_ID,
+                    harmion_admin::OP_CONNECT_START,
+                    Some(start_payload),
+                )
+                .await?,
+            )
+            .context("invalid Harmion connect-start payload")?;
             println!("Harmion connection `{}` started.", started.connection_id);
             if let Some(url) = &started.verification_url {
                 println!("Approve in the Harmion owner UI: {url}");
@@ -893,54 +1030,42 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
                 if Instant::now() >= deadline {
                     bail!("timed out waiting for Harmion owner approval");
                 }
-                let response = client.request_ok(&AdminRequest::HarmionConnectPoll).await?;
-                match response {
-                    AdminResponse::HarmionConnectPolled { poll } => match poll.status.as_str() {
-                        "pending" => {}
-                        "approved" => break,
-                        "denied" => bail!("Harmion owner denied the connection request"),
-                        "expired" => bail!(
-                            "Harmion connection request expired; run the command again with --new"
-                        ),
-                        // Harmion keeps the completed grant for a short
-                        // completion cache; proceed to `connect_complete` to
-                        // recover credentials after a lost response/restart.
-                        "completed" => break,
-                        other => bail!("unexpected Harmion connection status `{other}`"),
-                    },
-                    AdminResponse::Error { error } => {
-                        bail!(
-                            "harmion connect poll failed ({}): {}",
-                            error.code,
-                            error.message
-                        )
-                    }
-                    other => bail!("unexpected harmion connect poll response: {other:?}"),
+                let poll: harmion_admin::HarmionConnectPoll = serde_json::from_str(
+                    &extension_call(&mut client, EXTENSION_ID, harmion_admin::OP_CONNECT_POLL, None)
+                        .await?,
+                )
+                .context("invalid Harmion connect-poll payload")?;
+                match poll.status.as_str() {
+                    "pending" => {}
+                    "approved" => break,
+                    "denied" => bail!("Harmion owner denied the connection request"),
+                    "expired" => bail!(
+                        "Harmion connection request expired; run the command again with --new"
+                    ),
+                    // Harmion keeps the completed grant for a short completion
+                    // cache; proceed to `connect-complete` to recover
+                    // credentials after a lost response/restart.
+                    "completed" => break,
+                    other => bail!("unexpected Harmion connection status `{other}`"),
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
 
-            let response = client
-                .request_ok(&AdminRequest::HarmionConnectComplete)
-                .await?;
-            match response {
-                AdminResponse::HarmionConnected { complete } => {
-                    println!(
-                        "Harmion connection `{}` complete (client_id {}, scope `{}`, health {}).",
-                        complete.connection_id,
-                        complete.client_id,
-                        complete.scope,
-                        complete.health_code
-                    );
-                    Ok(())
-                }
-                AdminResponse::Error { error } => bail!(
-                    "harmion connect-complete failed ({}): {}",
-                    error.code,
-                    error.message
-                ),
-                other => bail!("unexpected harmion connect-complete response: {other:?}"),
-            }
+            let complete: harmion_admin::HarmionConnectComplete = serde_json::from_str(
+                &extension_call(
+                    &mut client,
+                    EXTENSION_ID,
+                    harmion_admin::OP_CONNECT_COMPLETE,
+                    None,
+                )
+                .await?,
+            )
+            .context("invalid Harmion connect-complete payload")?;
+            println!(
+                "Harmion connection `{}` complete (client_id {}, scope `{}`, health {}).",
+                complete.connection_id, complete.client_id, complete.scope, complete.health_code
+            );
+            Ok(())
         }
     }
 }
@@ -1301,5 +1426,42 @@ mod tests {
                 command: SecretCommand::List
             }
         ));
+    }
+
+    #[test]
+    fn saved_termios_round_trips_through_atomics() {
+        // Regression: the saved termios used to live in a `static mut` shared
+        // with the SIGINT handler. Storing/loading through the atomics must
+        // preserve every byte, otherwise the guard restores a corrupted mode.
+        let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+        original.c_iflag = 0x1234_5678;
+        original.c_oflag = 0x9abc_def0;
+        original.c_cflag = 0x0f0f_f0f0;
+        original.c_lflag = 0xdead_beef;
+        original.c_line = 7;
+        for (index, value) in original.c_cc.iter_mut().enumerate() {
+            *value = index as libc::cc_t;
+        }
+        original.c_ispeed = 115_200;
+        original.c_ospeed = 38_400;
+        save_termios(&original);
+        let loaded = load_termios();
+        let bytes = |termios: &libc::termios| unsafe {
+            std::slice::from_raw_parts(
+                (termios as *const libc::termios).cast::<u8>(),
+                std::mem::size_of::<libc::termios>(),
+            )
+        };
+        assert_eq!(bytes(&original), bytes(&loaded));
+    }
+
+    #[test]
+    fn terminal_echo_is_left_alone_without_a_tty() {
+        if std::io::stdin().is_terminal() {
+            return;
+        }
+        // Without a terminal `tcgetattr` fails, so no guard is created and the
+        // SIGINT handler is never installed.
+        assert!(disable_terminal_echo().is_none());
     }
 }

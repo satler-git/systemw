@@ -558,3 +558,135 @@ async fn non_strict_replication_and_optimistic_isolated_start() {
     maint_c.abort();
     cluster_b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_release_recovers_a_stuck_committed_handoff() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a_id = NodeId::new("node-a").unwrap();
+    let node_b_id = NodeId::new("node-b").unwrap();
+
+    let (node_a, cluster_a) = start_node("node-a", secret_a, None).await;
+    let (node_b, cluster_b) = start_node("node-b", secret_b, None).await;
+    let a_addrs = cluster_a.direct_addrs();
+    let b_addrs = cluster_b.direct_addrs();
+    cluster_a
+        .register_peer(&node_b_id, &endpoint_b, &b_addrs)
+        .unwrap();
+    cluster_b
+        .register_peer(&node_a_id, &endpoint_a, &a_addrs)
+        .unwrap();
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+    cluster_b.join(&node_a_id).await.unwrap();
+    wait_until("two-node membership", || {
+        cluster_b
+            .active_membership()
+            .map(|members| members.len() == 2)
+            .unwrap_or(false)
+    })
+    .await;
+
+    let digest = digest_hex(&wasm);
+    node_a.put_blob(&digest, &wasm).unwrap();
+    let wasm_ref = artifact(&digest, &wasm);
+    let revision_id = compute_revision_id(APP, &digest, None);
+    node_a
+        .publish_app(APP, revision_id, wasm_ref, None)
+        .unwrap();
+    let plan = node_a.plan_instance(INSTANCE).unwrap();
+    let approval = CapabilityApproval {
+        fingerprint: plan.capability_fingerprint.clone(),
+        approved_by: "owner".to_owned(),
+        approved_at_micros: 1,
+    };
+    node_a
+        .apply_instance(INSTANCE, Some(approval))
+        .await
+        .unwrap();
+    node_a.secret_set("openai-personal", b"secret-a").unwrap();
+    node_b.secret_set("openai-personal", b"secret-b").unwrap();
+    let instance = InstanceId::parse("demo").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+    node_a.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_a.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"1".as_slice())
+    );
+
+    // Drive the handoff to `Committed` without activating B. This is exactly
+    // the residue of a target that dies after the Commit: ownership is B's, the
+    // handoff never clears, and A is fenced.
+    let observed = cluster_a
+        .read_control_state(&instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .committed()
+        .clone();
+    cluster_a
+        .begin_handoff(
+            &instance,
+            &node_a_id,
+            &node_b_id,
+            &observed,
+            systemw_domain::UnixMicros::new(10),
+        )
+        .await
+        .unwrap();
+    cluster_a.finish_drain(&instance, &node_a_id).await.unwrap();
+    cluster_a.stage_bundle(&instance, &node_b_id).await.unwrap();
+    let committed = cluster_a.commit_handoff(&instance, &observed).await.unwrap();
+    assert_eq!(committed.owner, node_b_id);
+    assert_eq!(committed.epoch.get(), 2);
+    assert!(
+        node_a.run_oneshot(&instance, &seed).await.is_err(),
+        "the source is fenced after the Commit"
+    );
+
+    // The recovery returns ownership to A (the handoff source) and starts the
+    // instance there again.
+    let released = node_a.force_release_instance(&instance, None).await.unwrap();
+    assert_eq!(released.owner, node_a_id);
+    assert_eq!(released.epoch.get(), 3);
+    let state = cluster_a
+        .read_control_state(&instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.is_running_normally());
+    node_a.run_oneshot(&instance, &seed).await.unwrap();
+    assert_eq!(
+        node_a.kv_get(&instance, "seed_count").unwrap().as_deref(),
+        Some(b"2".as_slice())
+    );
+
+    cluster_a.shutdown().await;
+    cluster_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn force_release_requires_cluster_mode() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let node = Arc::new(
+        Node::open(NodeConfig::new(NodeId::new("solo").unwrap(), &dir)).unwrap(),
+    );
+    let instance = InstanceId::parse("demo").unwrap();
+    let error = node
+        .force_release_instance(&instance, None)
+        .await
+        .expect_err("a stand-alone node must refuse a forced release");
+    assert!(matches!(
+        error,
+        systemw_node::NodeError::ServiceUnavailable(_)
+    ));
+}

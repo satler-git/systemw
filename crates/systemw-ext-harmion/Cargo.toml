@@ -1,6 +1,6 @@
 [package]
 name = "systemw-ext-harmion"
-description = "Harmion integration extension for systemw (Phase 2 scaffold)"
+description = "Harmion integration extension for systemw"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

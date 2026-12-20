@@ -522,3 +522,182 @@ fn logs_are_bounded_and_instance_capability_baselines_roundtrip() {
     assert!(store.delete_instance(&instance).unwrap());
     assert!(store.load_instance(&instance).unwrap().is_none());
 }
+
+#[test]
+fn node_identity_is_initialized_atomically_and_verified_afterwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("systemw.sqlite3");
+    {
+        let store = Store::open(&path).unwrap();
+        let (id, ty) = store.init_node_identity("node-a", "linux").unwrap();
+        assert_eq!(id, "node-a");
+        assert_eq!(ty, "linux");
+    }
+    // Reopening with the same identity succeeds and returns the stored values.
+    {
+        let store = Store::open(&path).unwrap();
+        let (id, ty) = store.init_node_identity("node-a", "linux").unwrap();
+        assert_eq!((id.as_str(), ty.as_str()), ("node-a", "linux"));
+    }
+    // A conflicting identity is reported by the caller, not silently adopted:
+    // the store returns whatever is stored so `Node::open_with_control` can
+    // raise `NodeIdMismatch`/`NodeTypeMismatch`.
+    let store = Store::open(&path).unwrap();
+    let (id, ty) = store.init_node_identity("node-b", "android").unwrap();
+    assert_eq!((id.as_str(), ty.as_str()), ("node-a", "linux"));
+}
+
+#[test]
+fn a_half_written_node_identity_is_rejected_instead_of_guessed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("systemw.sqlite3");
+    {
+        let store = Store::open(&path).unwrap();
+        // Simulate a crash between the two writes of the pre-atomic layout.
+        store.set_setting("node.id", "node-a").unwrap();
+        assert!(store.get_setting("node.type").unwrap().is_none());
+    }
+    let store = Store::open(&path).unwrap();
+    let error = store.init_node_identity("node-a", "linux").unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(ref message) if message.contains("incomplete")),
+        "{error:?}"
+    );
+
+    // The mirror case: a node type without a node id.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("systemw.sqlite3");
+    {
+        let store = Store::open(&path).unwrap();
+        store.set_setting("node.type", "linux").unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert!(matches!(
+        store.init_node_identity("node-a", "linux"),
+        Err(StoreError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn the_authoritative_store_uses_full_synchronous_durability() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("systemw.sqlite3");
+    let store = Store::open(&path).unwrap();
+    // A committed checkpoint must survive power loss; WAL's default NORMAL
+    // would allow the most recent commit to be lost.
+    assert!(
+        store.is_fully_synchronous().unwrap(),
+        "the authoritative store must use synchronous = FULL"
+    );
+}
+
+#[test]
+fn a_capability_baseline_cannot_be_saved_without_a_matching_approval() {
+    let mut store = Store::open_in_memory().unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let fp_1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let fp_2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    let baseline = |fingerprint: &str| systemw_store::InstanceCapabilitiesRecord {
+        instance_id: instance.clone(),
+        fingerprint: fingerprint.to_owned(),
+        capabilities_json: "{\"http_outgoing\":[]}".to_owned(),
+        updated_at_micros: 1,
+    };
+
+    // No approval row yet: the checked save is rejected and nothing is stored.
+    let err = store
+        .save_instance_capabilities_checked(&baseline(fp_1))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingCapabilityApproval { ref instance_id, ref fingerprint }
+                if instance_id == "mote-to-anki" && fingerprint == fp_1
+        ),
+        "{err:?}"
+    );
+    assert!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .is_none()
+    );
+
+    // An approval for a *different* fingerprint does not authorize fp_1.
+    store
+        .record_capability_approval(&CapabilityApprovalRecord {
+            instance_id: instance.clone(),
+            app_id: app_id(),
+            app_revision_id: None,
+            capability_fingerprint: fp_2.to_owned(),
+            approved_by: "owner".to_owned(),
+            approved_at_micros: 1,
+        })
+        .unwrap();
+    assert!(matches!(
+        store.save_instance_capabilities_checked(&baseline(fp_1)),
+        Err(StoreError::MissingCapabilityApproval { .. })
+    ));
+
+    // Once the matching approval exists the baseline is stored.
+    store
+        .record_capability_approval(&CapabilityApprovalRecord {
+            instance_id: instance.clone(),
+            app_id: app_id(),
+            app_revision_id: None,
+            capability_fingerprint: fp_1.to_owned(),
+            approved_by: "implicit:no-new-capabilities".to_owned(),
+            approved_at_micros: 2,
+        })
+        .unwrap();
+    store
+        .save_instance_capabilities_checked(&baseline(fp_1))
+        .unwrap();
+    assert_eq!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        fp_1
+    );
+}
+
+#[test]
+fn an_implicit_approval_never_overwrites_an_explicit_one() {
+    let store = Store::open_in_memory().unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let fp = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let approval = |approved_by: &str| CapabilityApprovalRecord {
+        instance_id: instance.clone(),
+        app_id: app_id(),
+        app_revision_id: None,
+        capability_fingerprint: fp.to_owned(),
+        approved_by: approved_by.to_owned(),
+        approved_at_micros: 10,
+    };
+
+    store
+        .record_capability_approval(&approval("owner"))
+        .unwrap();
+    // A no-op re-apply records the implicit marker without erasing the owner.
+    store
+        .ensure_capability_approval(&approval("implicit:no-new-capabilities"))
+        .unwrap();
+    let approvals = store.load_capability_approvals(&instance).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].approved_by, "owner");
+
+    // With no prior approval the implicit marker is recorded.
+    let other = InstanceId::parse("other").unwrap();
+    store
+        .ensure_capability_approval(&CapabilityApprovalRecord {
+            instance_id: other.clone(),
+            ..approval("implicit:no-new-capabilities")
+        })
+        .unwrap();
+    let approvals = store.load_capability_approvals(&other).unwrap();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].approved_by, "implicit:no-new-capabilities");
+}

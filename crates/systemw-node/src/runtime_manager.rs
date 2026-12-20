@@ -1,6 +1,7 @@
 //! Resident (`simple`) lifecycle, scheduled cron ticks, and dynamic alarm
 //! firing with retry backoff.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,12 +10,31 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use systemw_domain::{InstanceId, TriggerName};
 
+use crate::clock::now_micros;
 use crate::node::{AlarmBackoffState, Node, NodeError, stopped_setting_key};
-use crate::service::{instance_exports_trigger, node_type_allowed};
+use crate::service::instance_exports_trigger;
+use crate::trigger::{TriggerKind, node_type_allowed};
 
-/// Maximum consecutive alarm failures before the host stops retrying until
-/// the instance is re-applied or the daemon restarts.
-const MAX_ALARM_RETRIES: u32 = 6;
+/// Delay before alarm retry attempt `attempts` (1-based): `base` doubled on
+/// every consecutive failure, clamped to `max`. Once the configured retry
+/// budget is exhausted the caller keeps passing growing `attempts`, and this
+/// saturates at `max` — a low-frequency retry rather than a permanent stop
+/// (systemw.md §4.7).
+///
+/// All arithmetic is saturating so a long-lived failing alarm cannot overflow
+/// `u64`/`i64` or panic.
+fn alarm_backoff_delay(attempts: u32, base: Duration, max: Duration) -> Duration {
+    let shift = attempts.saturating_sub(1).min(63);
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let base_micros = u64::try_from(base.as_micros()).unwrap_or(u64::MAX);
+    let max_micros = u64::try_from(max.as_micros()).unwrap_or(u64::MAX);
+    let delay = base_micros.saturating_mul(factor).min(max_micros);
+    Duration::from_micros(delay)
+}
+
+fn duration_micros_i64(duration: Duration) -> i64 {
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
 
 impl Node {
     /// Ensures a resident `simple` task is running for `instance_id` when the
@@ -34,12 +54,24 @@ impl Node {
             .with_store(|store| store.load_instance(instance_id))?
             .ok_or_else(|| NodeError::NotFound(format!("instance `{instance_id}`")))?;
         let resolved = self.resolve_instance(&record.manifest_toml)?;
-        let simple_enabled = if let Some(config) = &resolved.instance.triggers.simple {
-            config.enabled && node_type_allowed(self.node_type, &config.node_types)
-        } else {
-            true
-        };
-        if !simple_enabled || !instance_exports_trigger(&resolved.contract, "simple") {
+        // With no `[triggers.simple]` table the export alone keeps the loop
+        // running, which is why this is not `configured_triggers`: a missing
+        // table must read as enabled here (unchanged behaviour).
+        let simple_enabled = resolved
+            .instance
+            .triggers
+            .simple
+            .as_ref()
+            .is_none_or(|config| {
+                config.enabled && node_type_allowed(self.node_type, &config.node_types)
+            });
+        // `simple` is the only resident kind (`TriggerKind::is_resident`), so
+        // this is exactly "the component exports a resident trigger".
+        let exports_resident_trigger = TriggerKind::ALL
+            .iter()
+            .filter(|kind| kind.is_resident())
+            .any(|kind| instance_exports_trigger(&resolved.contract, kind));
+        if !simple_enabled || !exports_resident_trigger {
             return Ok(());
         }
         self.ensure_capabilities_covered(&resolved)?;
@@ -138,6 +170,7 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(instance_id);
+        self.drop_checkpoint_health(instance_id);
         Ok(())
     }
 
@@ -158,6 +191,16 @@ impl Node {
                 task.abort();
             }
         }
+        let slots: Vec<InstanceId> = self
+            .checkpoint_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        for instance_id in slots {
+            self.drop_checkpoint_health(&instance_id);
+        }
     }
 
     /// Advances scheduled triggers and dynamic alarms to `now_micros`.
@@ -172,6 +215,8 @@ impl Node {
         };
         let now_secs = now_micros.div_euclid(1_000_000);
         let utc_minute = now_secs.div_euclid(60);
+        // Resident `simple` checkpoint-forgotten detection (systemw.md §9).
+        self.warn_if_checkpoint_forgotten(now_micros);
         for record in records {
             let instance_id = record.instance_id.clone();
             if self.is_stopped(&instance_id)
@@ -185,7 +230,7 @@ impl Node {
             };
 
             // Scheduled cron endpoints.
-            if instance_exports_trigger(&resolved.contract, "scheduled") {
+            if instance_exports_trigger(&resolved.contract, &TriggerKind::Scheduled) {
                 for (name, config) in &resolved.instance.triggers.scheduled {
                     if !config.enabled || !node_type_allowed(self.node_type, &config.node_types) {
                         continue;
@@ -224,7 +269,7 @@ impl Node {
             }
 
             // Dynamic alarm reservation.
-            let alarm_enabled = instance_exports_trigger(&resolved.contract, "alarm")
+            let alarm_enabled = instance_exports_trigger(&resolved.contract, &TriggerKind::Alarm)
                 && resolved
                     .instance
                     .triggers
@@ -257,12 +302,9 @@ impl Node {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match backoff.get(&instance_id) {
                     None => true,
-                    Some(state) => {
-                        state.attempts <= MAX_ALARM_RETRIES
-                            && state
-                                .next_attempt_micros
-                                .is_some_and(|next| next <= now_micros)
-                    }
+                    // Retries never stop permanently: after the configured
+                    // budget the delay saturates at `backoff_max`.
+                    Some(state) => state.next_attempt_micros <= now_micros,
                 }
             };
             if !can_attempt {
@@ -276,7 +318,7 @@ impl Node {
                         .remove(&instance_id);
                 }
                 Err(err) => {
-                    let attempts = {
+                    let previous_attempts = {
                         let backoff = self
                             .alarm_backoff
                             .lock()
@@ -285,15 +327,14 @@ impl Node {
                             .get(&instance_id)
                             .map(|state| state.attempts)
                             .unwrap_or(0)
-                            + 1
                     };
-                    let next_attempt_micros = if attempts <= MAX_ALARM_RETRIES {
-                        let delay_secs = 2u64.saturating_mul(1u64 << (attempts - 1).min(8));
-                        let delay_secs = delay_secs.min(300);
-                        Some(now_micros.saturating_add((delay_secs as i64) * 1_000_000))
-                    } else {
-                        None
-                    };
+                    let attempts = previous_attempts.saturating_add(1);
+                    let delay = alarm_backoff_delay(
+                        attempts,
+                        self.alarm_config.backoff_base,
+                        self.alarm_config.backoff_max,
+                    );
+                    let next_attempt_micros = now_micros.saturating_add(duration_micros_i64(delay));
                     self.alarm_backoff
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -304,7 +345,9 @@ impl Node {
                                 next_attempt_micros,
                             },
                         );
-                    if attempts > MAX_ALARM_RETRIES {
+                    if attempts > self.alarm_config.max_retries
+                        && previous_attempts <= self.alarm_config.max_retries
+                    {
                         let _ = self.with_store(|store| {
                             store.append_logs(
                                 &instance_id,
@@ -312,7 +355,8 @@ impl Node {
                                     timestamp_micros: now_micros,
                                     level: "error".to_owned(),
                                     message: format!(
-                                        "alarm retries exhausted after {MAX_ALARM_RETRIES} attempts: {err}"
+                                        "alarm retry budget of {} exhausted; retrying every {:?} instead of stopping permanently: {err}",
+                                        self.alarm_config.max_retries, delay
                                     ),
                                 }],
                             )
@@ -322,13 +366,68 @@ impl Node {
             }
         }
     }
-}
 
-fn now_micros() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+    /// Warns at most once per un-checkpointed stretch when a resident `simple`
+    /// handler has pending `wasi:keyvalue` writes that were never committed
+    /// (systemw.md §9). Only resident instances are inspected, so non-`simple`
+    /// triggers and idle residents are never reported, and a checkpoint resets
+    /// the counters so a tick immediately after `checkpoint()` is silent.
+    fn warn_if_checkpoint_forgotten(&self, now_micros: i64) {
+        let live: HashSet<InstanceId> = self
+            .residents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let mut overdue_entries = Vec::new();
+        {
+            let mut slots = self
+                .checkpoint_health
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Drop slots whose resident task is gone so the process-wide
+            // registry does not grow without bound.
+            slots.retain(|instance_id, health_id| {
+                if live.contains(instance_id) {
+                    true
+                } else {
+                    systemw_runtime::kv::unregister_checkpoint_health(*health_id);
+                    false
+                }
+            });
+            for (instance_id, health_id) in slots.iter() {
+                let Some(health) = systemw_runtime::kv::checkpoint_health(*health_id) else {
+                    continue;
+                };
+                if let Some(overdue) = health.take_overdue(now_micros) {
+                    overdue_entries.push((instance_id.clone(), overdue));
+                }
+            }
+        }
+        for (instance_id, overdue) in overdue_entries {
+            let message = format!(
+                "simple handler has {} uncommitted `wasi:keyvalue` write(s) after {} us without checkpoint()",
+                overdue.writes, overdue.since_micros
+            );
+            tracing::warn!(
+                instance = %instance_id,
+                writes = overdue.writes,
+                since_micros = overdue.since_micros,
+                "simple handler is not checkpointing pending KV writes"
+            );
+            let _ = self.with_store(|store| {
+                store.append_logs(
+                    &instance_id,
+                    &[systemw_store::StoredLog {
+                        timestamp_micros: now_micros,
+                        level: "warn".to_owned(),
+                        message,
+                    }],
+                )
+            });
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -449,6 +548,9 @@ pub(crate) fn cron_matches(expr: &str, tz: Tz, now_secs: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NodeConfig;
+    use systemw_runtime::KvBuffer;
+    use systemw_runtime::kv::{KvCheckpointPolicy, KvLimits};
 
     #[test]
     fn cron_matches_fields_and_timezones() {
@@ -471,5 +573,118 @@ mod tests {
         // Both day fields restricted -> OR semantics.
         assert!(cron_matches("5 23 1 * 6", utc, ts));
         assert!(cron_matches("5 23 19 * SAT", utc, ts));
+    }
+
+    #[test]
+    fn alarm_backoff_delay_is_exponential_clamped_and_overflow_safe() {
+        let base = Duration::from_secs(2);
+        let max = Duration::from_secs(300);
+        assert_eq!(alarm_backoff_delay(0, base, max), base);
+        assert_eq!(alarm_backoff_delay(1, base, max), Duration::from_secs(2));
+        assert_eq!(alarm_backoff_delay(2, base, max), Duration::from_secs(4));
+        assert_eq!(alarm_backoff_delay(3, base, max), Duration::from_secs(8));
+        // 2 * 2^7 = 256 s is the last value below the ceiling; 2 * 2^8 = 512 s
+        // clamps to 300 s.
+        assert_eq!(alarm_backoff_delay(8, base, max), Duration::from_secs(256));
+        assert_eq!(alarm_backoff_delay(9, base, max), max);
+        // Far past the retry budget it keeps returning the ceiling rather than
+        // overflowing the shift or the multiplication.
+        assert_eq!(alarm_backoff_delay(64, base, max), max);
+        assert_eq!(alarm_backoff_delay(u32::MAX, base, max), max);
+        assert_eq!(
+            alarm_backoff_delay(u32::MAX, Duration::from_secs(u64::MAX / 2), max),
+            max
+        );
+    }
+
+    fn health_policy(warn_after: Duration) -> KvCheckpointPolicy {
+        KvCheckpointPolicy {
+            warn_after,
+            // Disable the count threshold so only time is exercised.
+            warn_writes: 0,
+        }
+    }
+
+    fn open_checkpoint_node(dir: &std::path::Path) -> Arc<Node> {
+        Arc::new(
+            Node::open(
+                NodeConfig::new(systemw_domain::NodeId::new("node-a").unwrap(), dir)
+                    .with_checkpoint_policy(health_policy(Duration::from_secs(30))),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn warn_logs(node: &Node, id: &InstanceId) -> usize {
+        node.instance_logs(id, Some(50))
+            .unwrap()
+            .iter()
+            .filter(|log| log.level == "warn")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn forgotten_checkpoint_warns_once_for_a_resident_simple() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open_checkpoint_node(dir.path());
+        let id = InstanceId::parse("svc").unwrap();
+        let health_id = node.checkpoint_health_id(&id);
+        node.residents.lock().unwrap().insert(
+            id.clone(),
+            (Arc::new(AtomicBool::new(false)), tokio::spawn(async {})),
+        );
+        // A resident `simple` buffer writes without ever checkpointing.
+        let mut kv = KvBuffer::new(
+            std::collections::BTreeMap::new(),
+            KvLimits::default().with_checkpoint_health(health_id),
+        )
+        .unwrap();
+        kv.set("k", b"v".to_vec()).unwrap();
+
+        // A tick before the interval is silent.
+        node.tick(now_micros()).await;
+        assert_eq!(warn_logs(&node, &id), 0);
+
+        // The first tick past the interval warns exactly once.
+        let after = now_micros() + 31_000_000;
+        node.tick(after).await;
+        assert_eq!(warn_logs(&node, &id), 1, "expected one warning");
+        node.tick(after + 60_000_000).await;
+        assert_eq!(
+            warn_logs(&node, &id),
+            1,
+            "must not repeat before a checkpoint"
+        );
+
+        // A checkpoint re-arms the detector and silences it.
+        let token = kv.snapshot_checkpoint();
+        kv.commit_checkpoint(&token).unwrap();
+        node.tick(after + 120_000_000).await;
+        assert_eq!(
+            warn_logs(&node, &id),
+            1,
+            "checkpoint must silence the warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn forgotten_checkpoint_ignores_instances_without_a_resident() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open_checkpoint_node(dir.path());
+        let id = InstanceId::parse("not-simple").unwrap();
+        let health_id = node.checkpoint_health_id(&id);
+        let mut kv = KvBuffer::new(
+            std::collections::BTreeMap::new(),
+            KvLimits::default().with_checkpoint_health(health_id),
+        )
+        .unwrap();
+        kv.set("k", b"v".to_vec()).unwrap();
+
+        // No resident task exists, so this is not a running `simple` handler:
+        // it must not warn even though writes are pending.
+        node.tick(now_micros() + 120_000_000).await;
+        assert_eq!(warn_logs(&node, &id), 0);
+        // The stale slot is pruned from the process-wide registry.
+        assert!(systemw_runtime::kv::checkpoint_health(health_id).is_none());
     }
 }

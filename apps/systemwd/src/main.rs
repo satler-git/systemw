@@ -1,13 +1,16 @@
-//! `systemwd` — Linux node daemon scaffold.
+//! `systemwd` — Linux node daemon (Phases 1–3 implemented).
 //!
-//! The scaffold boots a [`systemw_node::Node`] and serves the local control
-//! socket with the versioned JSON-line management protocol. Read-only
-//! operations (`ping`, `node_status`, `instance_ps`) work; mutating operations
-//! return `not_implemented` until the runtime and store orchestration land in
-//! Steps 2–3.
+//! Boots a [`systemw_node::Node`] and serves the local control socket with the
+//! versioned JSON-line management protocol: app publish, instance apply/run,
+//! KV and log inspection, Secret intake, the optional Surface listener, and the
+//! Phase 3 cluster (Iroh / OpenRaft) control plane. Extension-specific
+//! operations are delegated to the registered extensions over the generic
+//! `extension_call` envelope.
 //!
 //! Security boundary (systemw.md §5.6):
-//! - socket directory is private (`0700`) and symlinks are rejected
+//! - the socket directory is created `0700` and symlinks are rejected; an
+//!   existing directory must be owned by the daemon UID and must not be
+//!   group/other-writable
 //! - the socket itself is created with mode `0600`
 //! - a stale socket is removed only after a failed connect proves no listener
 //!   is accepting on it; an in-use socket is never replaced
@@ -17,7 +20,6 @@
 //! - raw secret bytes for `secret-set` are read off the JSON channel and
 //!   never logged or echoed
 
-use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -29,14 +31,16 @@ use systemw_cluster::ControlPlane as _;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use systemw_domain::NodeId;
+use systemw_domain::{ExtId, NodeId};
 use systemw_node::NodeError;
+use systemw_node::config::AlarmConfig;
 use systemw_node::{Node, NodeConfig};
 use systemw_protocol::admin::{
     ADMIN_PROTOCOL_VERSION, AdminError, AdminFrameError, AdminRequest, AdminResponse,
     MAX_ADMIN_FRAME_BYTES, MAX_ARTIFACT_BYTES, MAX_SECRET_BYTES, decode_request_frame,
     encode_response_frame, resolve_control_socket,
 };
+use systemw_runtime::kv::KvCheckpointPolicy;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -85,7 +89,7 @@ fn spawn_health_refresh(_handles: &ExtensionHandles) -> Option<tokio::task::Join
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "systemwd", version, about = "systemw node daemon (scaffold)")]
+#[command(name = "systemwd", version, about = "systemw node daemon")]
 struct Args {
     /// Directory for the SQLite store and node state.
     #[arg(long)]
@@ -104,6 +108,30 @@ struct Args {
     /// Drain timeout for resident (`simple`) handlers in seconds.
     #[arg(long, default_value_t = 30)]
     drain_timeout_secs: u64,
+
+    /// Consecutive dynamic-alarm failures before retries fall back to
+    /// `--alarm-backoff-max-secs` (systemw.md §4.7).
+    #[arg(long, default_value_t = 6)]
+    alarm_max_retries: u32,
+
+    /// First dynamic-alarm retry delay in seconds; doubles each failure.
+    #[arg(long, default_value_t = 2)]
+    alarm_backoff_base_secs: u64,
+
+    /// Maximum dynamic-alarm retry delay in seconds (also the interval used
+    /// after the retry budget is exhausted).
+    #[arg(long, default_value_t = 300)]
+    alarm_backoff_max_secs: u64,
+
+    /// Warn when a resident `simple` handler has un-checkpointed
+    /// `wasi:keyvalue` writes for this many seconds (0 disables).
+    #[arg(long, default_value_t = 30)]
+    checkpoint_warn_secs: u64,
+
+    /// Warn when a resident `simple` handler has this many un-checkpointed
+    /// `wasi:keyvalue` writes (0 disables).
+    #[arg(long, default_value_t = 1000)]
+    checkpoint_warn_writes: u64,
 
     /// Loopback address for the local Surface HTTP entry. Only instances with
     /// `[triggers.http].ingress = "local"` are reachable.
@@ -227,19 +255,22 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
             dir.display()
         );
     }
-    if metadata.permissions().mode() & 0o077 != 0 {
-        // Tighten only the dedicated systemw runtime directory; refuse any
-        // other shared directory instead of changing permissions we may not
-        // own (for example `/tmp`).
-        if dir.file_name() == Some(OsStr::new("systemw")) {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("failed to chmod 0700 {}", dir.display()))?;
-        } else {
-            bail!(
-                "control socket directory `{}` must not be accessible by group/others (expected mode 0700)",
-                dir.display()
-            );
-        }
+    // Decide from ownership and mode rather than the directory name. Only a
+    // directory the daemon user owns can be tightened, and only group/other
+    // *write* access lets another user replace the control socket inside it;
+    // group/other read/execute on a directory we own is harmless because the
+    // socket itself is `0600` and every connection is UID-checked.
+    let owner = metadata.uid();
+    let daemon_uid = current_euid()?;
+    if owner != daemon_uid {
+        bail!(
+            "control socket directory `{}` is owned by uid {owner}, not the daemon uid {daemon_uid}",
+            dir.display()
+        );
+    }
+    if metadata.permissions().mode() & 0o022 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("failed to chmod 0700 {}", dir.display()))?;
     }
     Ok(())
 }
@@ -356,7 +387,16 @@ async fn main() -> Result<()> {
     })?;
 
     let config = NodeConfig::new(node_id.clone(), &data_dir)
-        .with_drain_timeout(Duration::from_secs(args.drain_timeout_secs));
+        .with_drain_timeout(Duration::from_secs(args.drain_timeout_secs))
+        .with_alarm_config(AlarmConfig {
+            max_retries: args.alarm_max_retries,
+            backoff_base: Duration::from_secs(args.alarm_backoff_base_secs),
+            backoff_max: Duration::from_secs(args.alarm_backoff_max_secs),
+        })
+        .with_checkpoint_policy(KvCheckpointPolicy {
+            warn_after: Duration::from_secs(args.checkpoint_warn_secs),
+            warn_writes: args.checkpoint_warn_writes,
+        });
     let cluster_enabled =
         args.cluster_bootstrap || args.cluster_join.is_some() || !args.cluster_peers.is_empty();
     // Never silently restart a member/owner as a stand-alone node: the local
@@ -467,7 +507,15 @@ async fn main() -> Result<()> {
         "systemwd started"
     );
 
-    run_loop(listener, Arc::clone(&node), daemon_uid, handles).await?;
+    // OS sleep/shutdown hooks (systemw.md §7.5): shutdown is already covered by
+    // the SIGINT/SIGTERM path in `run_loop`, which drives the same graceful
+    // handoff + Active-Membership leave below. Subscribing to systemd/D-Bus
+    // `PrepareForSleep` would need a D-Bus client (for example `zbus`);
+    // hand-rolling the D-Bus wire protocol on the existing `tokio`/`libc`
+    // dependencies is not realistic, and adding a dependency is out of scope
+    // for this change, so the hook is deferred rather than half-implemented.
+    // Rationale recorded in `docs/audit-2026-12-20.md`.
+    run_loop(listener, Arc::clone(&node), daemon_uid).await?;
     surface_task.abort();
     tick_task.abort();
     if let Some(task) = health_task {
@@ -515,7 +563,6 @@ async fn run_loop(
     listener: UnixListener,
     node: Arc<Node>,
     daemon_uid: u32,
-    handles: ExtensionHandles,
 ) -> Result<()> {
     let mut sigterm =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
@@ -545,11 +592,8 @@ async fn run_loop(
                             }
                         }
                         let node = Arc::clone(&node);
-                        let handles = handles.clone();
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                serve_connection_with_handles(stream, node, handles).await
-                            {
+                            if let Err(err) = serve_connection(stream, node).await {
                                 tracing::debug!(error = %err, "admin connection ended");
                             }
                         });
@@ -563,16 +607,7 @@ async fn run_loop(
     }
 }
 
-#[cfg(test)]
 async fn serve_connection(stream: UnixStream, node: Arc<Node>) -> Result<()> {
-    serve_connection_with_handles(stream, node, ExtensionHandles::default()).await
-}
-
-async fn serve_connection_with_handles(
-    stream: UnixStream,
-    node: Arc<Node>,
-    handles: ExtensionHandles,
-) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = Vec::new();
@@ -640,7 +675,7 @@ async fn serve_connection_with_handles(
                     if let Err(err) = reader.read_exact(&mut payload).await {
                         return Err(err).context("failed to read secret payload");
                     }
-                    let response = handle_request(request, &node, Some(payload), &handles).await;
+                    let response = handle_request(request, &node, Some(payload)).await;
                     // handle_request zeroes secret payloads; keep a defensive
                     // zeroing of the local buffer's allocation impossible here
                     // because it was moved, so the handler owns zeroization.
@@ -660,10 +695,10 @@ async fn serve_connection_with_handles(
                     if let Err(err) = reader.read_exact(&mut payload).await {
                         return Err(err).context("failed to read artifact payload");
                     }
-                    handle_request(request, &node, Some(payload), &handles).await
+                    handle_request(request, &node, Some(payload)).await
                 }
             }
-            _ => handle_request(request, &node, None, &handles).await,
+            _ => handle_request(request, &node, None).await,
         };
 
         write_half
@@ -698,19 +733,11 @@ fn node_error(err: NodeError) -> AdminError {
         NodeError::Control(_) => "control_unavailable".to_owned(),
         NodeError::ServiceUnavailable(_) => "unavailable".to_owned(),
         NodeError::Serialization(_) => "internal".to_owned(),
-        NodeError::ExtensionUnavailable { reason, .. } => reason
-            .split_once(':')
-            .map(|(code, _)| code.trim())
-            .filter(|code| {
-                !code.is_empty()
-                    && code
-                        .chars()
-                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
-            })
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| "extension_unavailable".to_owned()),
+        // The producer carries the stable code as a structured field; never
+        // re-derive it from the human-readable reason text.
+        NodeError::ExtensionUnavailable { code, .. } => code.clone(),
     };
-    AdminError::new(code, err.to_string())
+    AdminError::from_stable_code(code, err.to_string())
 }
 
 fn error_response(err: NodeError) -> AdminResponse {
@@ -723,7 +750,6 @@ async fn handle_request(
     request: AdminRequest,
     node: &Arc<Node>,
     mut raw_payload: Option<Vec<u8>>,
-    handles: &ExtensionHandles,
 ) -> AdminResponse {
     match request {
         AdminRequest::Ping => AdminResponse::Pong {
@@ -806,6 +832,16 @@ async fn handle_request(
                 Err(err) => error_response(err),
             }
         }
+        AdminRequest::ForceReleaseInstance { instance, target } => {
+            match node.force_release_instance(&instance, target).await {
+                Ok(committed) => AdminResponse::InstanceReleased {
+                    instance,
+                    owner: committed.owner,
+                    epoch: committed.epoch,
+                },
+                Err(err) => error_response(err),
+            }
+        }
         AdminRequest::InstanceLogs { instance, tail } => {
             match node.instance_logs(&instance, tail) {
                 Ok(entries) => AdminResponse::LogEntries {
@@ -872,24 +908,6 @@ async fn handle_request(
             },
             Err(err) => error_response(err),
         },
-        AdminRequest::HarmionStatus => harmion_status(handles).await,
-        AdminRequest::HarmionConnectStart {
-            connection_json,
-            oauth_root_pem,
-            redirect_uri,
-            force_new,
-        } => {
-            harmion_connect_start(
-                handles,
-                connection_json,
-                oauth_root_pem,
-                redirect_uri,
-                force_new,
-            )
-            .await
-        }
-        AdminRequest::HarmionConnectPoll => harmion_connect_poll(handles).await,
-        AdminRequest::HarmionConnectComplete => harmion_connect_complete(handles).await,
         AdminRequest::ClusterStatus => match node.cluster_status().await {
             Ok(status) => AdminResponse::ClusterStatus { status },
             Err(err) => error_response(err),
@@ -898,168 +916,90 @@ async fn handle_request(
             Ok(message) => AdminResponse::Ack { message },
             Err(err) => error_response(err),
         },
+        AdminRequest::ExtensionCall {
+            extension,
+            op,
+            payload,
+        } => extension_call(node, extension, op, payload).await,
     }
 }
 
-const HARMION_NOT_ENABLED: &str = "ext-harmion is not enabled on this node";
+/// Stable code for an extension id that is not registered on this node (also
+/// used when no extension is registered at all).
+const UNKNOWN_EXTENSION: &str = "unknown_extension";
+/// Stable code for an operation no consulted extension recognizes.
+const UNKNOWN_EXTENSION_OP: &str = "unknown_extension_op";
 
-#[cfg(feature = "ext-harmion")]
-fn harmion_unavailable() -> AdminResponse {
-    AdminResponse::Error {
-        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
-    }
-}
-
-#[cfg(feature = "ext-harmion")]
-fn harmion_manager_error(err: systemw_ext_harmion::manager::ManagerError) -> AdminResponse {
-    use systemw_ext_harmion::manager::ManagerError;
-    let code = match &err {
-        ManagerError::NotConnected
-        | ManagerError::ReauthRequired(_)
-        | ManagerError::ConnectionMismatch => "reauth_required",
-        ManagerError::Api { status: 401, .. } => "reauth_required",
-        ManagerError::Api { status: 403, .. } => "forbidden",
-        ManagerError::Api { .. } => "harmion_api_error",
-        ManagerError::Transport(_) => "harmion_unreachable",
-        ManagerError::Timeout => "harmion_timeout",
-        ManagerError::InvalidRequest(_) => "invalid_request",
-        ManagerError::InvalidResponse => "harmion_invalid_response",
-        ManagerError::Storage(_) => "storage_error",
-    };
-    AdminResponse::Error {
-        error: AdminError::new(code, err.to_string()),
-    }
-}
-
-#[cfg(feature = "ext-harmion")]
-async fn harmion_status(handles: &ExtensionHandles) -> AdminResponse {
-    let Some(manager) = &handles.harmion else {
-        return harmion_unavailable();
-    };
-    let health = manager.health().get();
-    let (health_code, health_message) = match &health {
-        systemw_runtime::HealthStatus::Ready => ("ok".to_owned(), None),
-        other => other
-            .reason()
-            .map(|reason| (reason.code.clone(), Some(reason.message.clone())))
-            .unwrap_or_else(|| ("ok".to_owned(), None)),
-    };
-    let pending = match manager.pending().await {
-        Ok(pending) => pending.map(|pending| systemw_protocol::admin::HarmionPendingSummary {
-            connection_id: pending.connection_id,
-            redirect_uri: pending.redirect_uri,
-            expires_at_micros: pending.expires_at_micros,
-            verification_url: pending.verification_url,
-        }),
-        Err(err) => return harmion_manager_error(err),
-    };
-    AdminResponse::HarmionStatus {
-        status: systemw_protocol::admin::HarmionStatus {
-            registered: true,
-            health_code,
-            health_message,
-            pending,
-        },
-    }
-}
-
-#[cfg(feature = "ext-harmion")]
-async fn harmion_connect_start(
-    handles: &ExtensionHandles,
-    connection_json: String,
-    oauth_root_pem: Option<String>,
-    redirect_uri: String,
-    force_new: bool,
+/// Delegates an [`AdminRequest::ExtensionCall`] to the registered Extensions.
+///
+/// A named `extension` is consulted alone; an unnamed call tries every
+/// registered Extension in registration order. The first Extension that
+/// recognizes the operation decides the outcome: `Ok` returns its JSON payload,
+/// `Err` is a handled failure with the Extension's stable code, and `None`
+/// falls through to the next Extension.
+async fn extension_call(
+    node: &Arc<Node>,
+    extension: Option<String>,
+    op: String,
+    payload: Option<String>,
 ) -> AdminResponse {
-    let Some(manager) = &handles.harmion else {
-        return harmion_unavailable();
-    };
-    match manager
-        .connect_start_from_json(
-            &connection_json,
-            oauth_root_pem.as_deref(),
-            redirect_uri,
-            force_new,
-        )
-        .await
-    {
-        Ok(started) => AdminResponse::HarmionConnectStarted {
-            started: systemw_protocol::admin::HarmionConnectStarted {
-                connection_id: started.connection_id,
-                redirect_uri: started.redirect_uri,
-                expires_at_micros: started.expires_at_micros,
-                verification_url: started.verification_url,
+    let candidates = match extension.as_deref() {
+        Some(id) => match ExtId::parse(id) {
+            Ok(ext_id) => match node.extension(&ext_id) {
+                Some(extension) => vec![extension],
+                None => {
+                    return AdminResponse::Error {
+                        error: AdminError::new(
+                            UNKNOWN_EXTENSION,
+                            format!("extension `{id}` is not registered on this node"),
+                        ),
+                    };
+                }
             },
+            Err(_) => {
+                return AdminResponse::Error {
+                    error: AdminError::new(
+                        UNKNOWN_EXTENSION,
+                        format!("`{id}` is not a valid extension id"),
+                    ),
+                };
+            }
         },
-        Err(err) => harmion_manager_error(err),
-    }
-}
-
-#[cfg(feature = "ext-harmion")]
-async fn harmion_connect_poll(handles: &ExtensionHandles) -> AdminResponse {
-    let Some(manager) = &handles.harmion else {
-        return harmion_unavailable();
+        None => {
+            let registered = node.extensions();
+            if registered.is_empty() {
+                return AdminResponse::Error {
+                    error: AdminError::new(
+                        UNKNOWN_EXTENSION,
+                        "no extensions are registered on this node",
+                    ),
+                };
+            }
+            registered
+        }
     };
-    match manager.connect_poll().await {
-        Ok(poll) => AdminResponse::HarmionConnectPolled {
-            poll: systemw_protocol::admin::HarmionConnectPoll {
-                status: poll.status,
-                expires_at_micros: poll.expires_at_micros,
-            },
-        },
-        Err(err) => harmion_manager_error(err),
-    }
-}
 
-#[cfg(feature = "ext-harmion")]
-async fn harmion_connect_complete(handles: &ExtensionHandles) -> AdminResponse {
-    let Some(manager) = &handles.harmion else {
-        return harmion_unavailable();
-    };
-    match manager.connect_complete().await {
-        Ok(complete) => AdminResponse::HarmionConnected {
-            complete: systemw_protocol::admin::HarmionConnectComplete {
-                connection_id: complete.connection_id,
-                client_id: complete.client_id,
-                scope: complete.scope,
-                health_code: complete.health_code,
-            },
-        },
-        Err(err) => harmion_manager_error(err),
+    for extension in candidates {
+        match extension.handle_admin(&op, payload.as_deref()).await {
+            Some(Ok(payload_json)) => {
+                return AdminResponse::ExtensionResult {
+                    extension: extension.id().to_string(),
+                    payload: Some(payload_json),
+                };
+            }
+            Some(Err(err)) => {
+                return AdminResponse::Error {
+                    error: AdminError::from_stable_code(err.code, err.message),
+                };
+            }
+            None => continue,
+        }
     }
-}
-
-#[cfg(not(feature = "ext-harmion"))]
-async fn harmion_status(_handles: &ExtensionHandles) -> AdminResponse {
     AdminResponse::Error {
-        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
-    }
-}
-
-#[cfg(not(feature = "ext-harmion"))]
-async fn harmion_connect_start(
-    _handles: &ExtensionHandles,
-    _connection_json: String,
-    _oauth_root_pem: Option<String>,
-    _redirect_uri: String,
-    _force_new: bool,
-) -> AdminResponse {
-    AdminResponse::Error {
-        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
-    }
-}
-
-#[cfg(not(feature = "ext-harmion"))]
-async fn harmion_connect_poll(_handles: &ExtensionHandles) -> AdminResponse {
-    AdminResponse::Error {
-        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
-    }
-}
-
-#[cfg(not(feature = "ext-harmion"))]
-async fn harmion_connect_complete(_handles: &ExtensionHandles) -> AdminResponse {
-    AdminResponse::Error {
-        error: AdminError::new("not_supported", HARMION_NOT_ENABLED),
+        error: AdminError::new(
+            UNKNOWN_EXTENSION_OP,
+            format!("no registered extension handles operation `{op}`"),
+        ),
     }
 }
 
@@ -1114,6 +1054,33 @@ mod tests {
         assert!(current_euid().is_ok());
     }
 
+    #[test]
+    fn control_socket_directory_is_judged_by_owner_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A self-owned directory that is not group/other-writable is accepted
+        // as-is, whatever its name.
+        let shared = dir.path().join("owned-0755");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&shared).unwrap();
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Group/other *write* access lets another user replace the socket, so a
+        // directory we own is tightened to 0700.
+        let loose = dir.path().join("owned-0777");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        ensure_private_dir(&loose).unwrap();
+        assert_eq!(
+            std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[tokio::test]
     async fn peer_credentials_match_current_uid() {
         let dir = tempfile::tempdir().unwrap();
@@ -1125,6 +1092,34 @@ mod tests {
         let server = accept.await.unwrap();
         assert!(peer_is_same_uid(&server, uid).unwrap());
         assert!(!peer_is_same_uid(&server, uid.wrapping_add(1)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn extension_calls_report_unknown_extensions_with_stable_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = NodeConfig::new(NodeId::new("node-a").unwrap(), dir.path().join("data"));
+        let node = Arc::new(Node::open(config).unwrap());
+
+        // A named extension that is not registered (for example when the
+        // daemon was built without `ext-harmion`).
+        let response = extension_call(
+            &node,
+            Some("harmion".to_owned()),
+            "status".to_owned(),
+            None,
+        )
+        .await;
+        match response {
+            AdminResponse::Error { error } => assert_eq!(error.code, "unknown_extension"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // An unnamed call with no registered extensions at all.
+        let response = extension_call(&node, None, "status".to_owned(), None).await;
+        match response {
+            AdminResponse::Error { error } => assert_eq!(error.code, "unknown_extension"),
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -740,6 +740,64 @@ impl ControlState {
         self.committed = committed.clone();
         Ok(committed)
     }
+
+    /// Operator-forced release of a `Committed` handoff whose target is lost.
+    ///
+    /// This is the recovery path for a committed handoff whose target can no
+    /// longer activate (dead disk, node gone): [`Self::activate_with_lease`]
+    /// is the only other transition that clears a `Committed` handoff, and it
+    /// must run on the target. [`Self::takeover`] refuses while a handoff
+    /// exists and [`Self::abort_before_commit`] refuses `Committed`, so without
+    /// this transition the instance would be permanently unable to start.
+    ///
+    /// # Why the lease guard is deliberately omitted
+    ///
+    /// Every other ownership move waits for `lease_until + 2 * skew` on the
+    /// new owner's clock because it cannot prove the old owner stopped.
+    /// Here the operator has confirmed the target is lost, so waiting would
+    /// only extend the outage. Safety instead comes from the fencing epoch:
+    /// this transition advances `epoch`, so if the lost target ever returns it
+    /// observes a newer epoch and is fenced by every `can_execute` /
+    /// replication check.
+    ///
+    /// # Why only `Committed`
+    ///
+    /// A pre-Commit handoff still has a live source that can abort and resume,
+    /// so moving ownership there would transfer an instance without draining
+    /// the running owner — an unguarded ownership move. Restricting this to
+    /// `Committed` keeps it a recovery path rather than a general takeover.
+    pub fn force_takeover(
+        &mut self,
+        new_owner: &NodeId,
+        active: &ActiveMembership,
+        observed: &CommittedControl,
+        control_now: UnixMicros,
+        lease_ttl_micros: u64,
+    ) -> Result<CommittedControl, ControlError> {
+        if lease_ttl_micros == 0 {
+            return Err(ControlError::ZeroLeaseTtl);
+        }
+        self.require_observed(observed)?;
+        let stage = self.handoff.as_ref().ok_or(ControlError::NoHandoff)?.stage;
+        if stage != HandoffStage::Committed {
+            return Err(ControlError::InvalidHandoffStage {
+                expected: "committed",
+                actual: stage,
+            });
+        }
+        if !active.contains(new_owner) {
+            return Err(ControlError::NotActiveMember(new_owner.clone()));
+        }
+        let epoch = self.committed.epoch.next()?;
+        let committed = CommittedControl {
+            owner: new_owner.clone(),
+            epoch,
+            lease_until: control_now.saturating_add(lease_ttl_micros),
+        };
+        self.committed = committed.clone();
+        self.handoff = None;
+        Ok(committed)
+    }
 }
 
 /// Errors from control-plane state transitions.
@@ -1105,6 +1163,76 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn force_takeover_recovers_committed_handoff_and_guards() {
+        let a = node("a");
+        let b = node("b");
+        let c = node("c");
+        let active_set = active(&["a", "b", "c"]);
+        let mut state = ControlState::new(a.clone(), t(100));
+
+        // No handoff in progress at all.
+        let observed = view(&state);
+        assert_eq!(
+            state.force_takeover(&a, &active_set, &observed, t(200), 30),
+            Err(ControlError::NoHandoff)
+        );
+
+        // A pre-Commit handoff is not a forced release: the source can still
+        // abort and resume.
+        let observed = view(&state);
+        state
+            .begin_handoff(&a, &b, &active_set, &observed, t(50))
+            .unwrap();
+        let observed = view(&state);
+        assert_eq!(
+            state.force_takeover(&a, &active_set, &observed, t(200), 30),
+            Err(ControlError::InvalidHandoffStage {
+                expected: "committed",
+                actual: HandoffStage::Draining,
+            })
+        );
+
+        state.finish_drain(&a).unwrap();
+        state.stage_bundle(&b).unwrap();
+        let observed = view(&state);
+        state
+            .commit_handoff(&active_set, &observed, t(60), 30)
+            .unwrap();
+
+        // TTL must be positive.
+        let observed = view(&state);
+        assert_eq!(
+            state.force_takeover(&a, &active_set, &observed, t(200), 0),
+            Err(ControlError::ZeroLeaseTtl)
+        );
+        // The observed view must be the linearizable committed state.
+        let mut stale = observed.clone();
+        stale.lease_until = t(1);
+        assert_eq!(
+            state.force_takeover(&a, &active_set, &stale, t(200), 30),
+            Err(ControlError::StaleControlView)
+        );
+        // The new owner must be an Active member.
+        let without_c = active(&["a", "b"]);
+        assert_eq!(
+            state.force_takeover(&c, &without_c, &observed, t(200), 30),
+            Err(ControlError::NotActiveMember(c.clone()))
+        );
+
+        // Success: no lease guard, so a long-expired lease does not block the
+        // recovery. The epoch advances to fence the lost target.
+        let committed = state
+            .force_takeover(&a, &active_set, &observed, t(200), 30)
+            .unwrap();
+        assert_eq!(committed.owner, a);
+        assert_eq!(committed.epoch, ep(3));
+        assert_eq!(committed.lease_until, t(230));
+        assert!(state.is_running_normally());
+        assert!(state.can_execute(&a, t(229)));
+        assert!(!state.can_execute(&b, t(229)), "lost target is fenced");
     }
 
     #[test]

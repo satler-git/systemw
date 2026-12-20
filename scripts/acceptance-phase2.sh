@@ -7,7 +7,9 @@
 #
 # Harmion binaries are not built by this repository. Provide HARMIOND_BIN and
 # HARMION_BIN, or place them at ../harmion/target/debug or
-# target/harmion-e2e/debug. When absent, the Harmion part is skipped.
+# target/harmion-e2e/debug. When they are absent the script FAILS by default;
+# set ALLOW_SKIP_HARMION=1 to skip explicitly, which exits 77 (the automake
+# SKIP convention) so an aggregate run can tell "skipped" from "passed".
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,12 +46,14 @@ HARMION_BIN="$(find_bin "${HARMION_BIN:-}" \
   "$ROOT/../harmion/target/debug/harmion" \
   "$ROOT/target/harmion-e2e/debug/harmion" || true)"
 if [[ -z "$HARMIOND_BIN" || -z "$HARMION_BIN" ]]; then
-  if [[ "${REQUIRE_HARMION:-0}" == "1" ]]; then
-    echo "missing harmiond/harmion accepted binaries (REQUIRE_HARMION=1)" >&2
-    exit 1
+  if [[ "${ALLOW_SKIP_HARMION:-0}" == "1" && "${REQUIRE_HARMION:-0}" != "1" ]]; then
+    echo "SKIP: Phase 2 Harmion acceptance was not verified (missing harmiond/harmion)" >&2
+    echo "set HARMIOND_BIN/HARMION_BIN to run it; ALLOW_SKIP_HARMION=1 skips with exit 77" >&2
+    exit 77
   fi
-  echo "skipping Phase 2 Harmion acceptance: build harmiond/harmion and set HARMIOND_BIN/HARMION_BIN" >&2
-  exit 0
+  echo "missing harmiond/harmion accepted binaries" >&2
+  echo "set HARMIOND_BIN/HARMION_BIN, or ALLOW_SKIP_HARMION=1 to skip with exit 77" >&2
+  exit 1
 fi
 
 SYSTEMWD="$ROOT/target/debug/systemwd"

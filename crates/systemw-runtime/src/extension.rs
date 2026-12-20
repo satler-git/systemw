@@ -140,6 +140,31 @@ impl ExtensionError {
     }
 }
 
+/// Error from an Extension's generic management-API hook.
+///
+/// `code` is a stable machine-readable identifier (`lower_snake_case`, for
+/// example `reauth_required`) that the daemon forwards to the operator as the
+/// management-API error code; `message` is the human-readable detail. Neither
+/// field may contain secret values or tokens.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ExtensionAdminError {
+    /// Stable machine-readable code.
+    pub code: String,
+    /// Human-readable detail (never contains secrets or tokens).
+    pub message: String,
+}
+
+impl ExtensionAdminError {
+    /// Creates an admin error from a stable code and a message.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
 /// Runtime-owned registration surface for Extension WIT capability imports
 /// (hook 1).
 ///
@@ -268,5 +293,25 @@ pub trait Extension: Send + Sync {
         _state: Option<&[u8]>,
     ) -> Result<(), ExtensionError> {
         Ok(())
+    }
+
+    /// Handles one extension-specific management-API operation.
+    ///
+    /// `op` and `payload_json` come from `AdminRequest::ExtensionCall`. Returning
+    /// `None` means "this extension does not know `op`" and lets the daemon try
+    /// other extensions or report an unknown operation. `Some(Ok(json))` is a
+    /// success whose JSON payload the daemon returns unchanged; `Some(Err(_))`
+    /// is a handled failure whose stable code and message are shown to the
+    /// operator.
+    ///
+    /// JSON crosses this boundary as text (`&str` / `String`) so
+    /// `systemw-runtime` keeps its zero `serde_json` dependency: each Extension
+    /// serializes and deserializes its own DTOs.
+    async fn handle_admin(
+        &self,
+        _op: &str,
+        _payload_json: Option<&str>,
+    ) -> Option<Result<String, ExtensionAdminError>> {
+        None
     }
 }

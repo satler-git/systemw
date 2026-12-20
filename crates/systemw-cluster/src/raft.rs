@@ -3,9 +3,8 @@
 //! All OpenRaft types stay inside this module; the rest of the crate talks to
 //! it through [`crate::ControlPlane`] and the cluster orchestrator.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::marker::PhantomData;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,9 +22,11 @@ use openraft::storage::{
     RaftStateMachine, Snapshot, SnapshotMeta,
 };
 use openraft::type_config::alias::{
-    EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
-use openraft::{BasicNode, Config, Raft, StorageError};
+use iroh::EndpointAddr;
+use openraft::BasicNode;
+use openraft::{Config, Raft};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use systemw_domain::{
@@ -163,6 +164,52 @@ pub enum ControlCommand {
         /// Lease TTL.
         lease_ttl_micros: u64,
     },
+    /// Records `node_id` as removed from the Active Membership in the
+    /// replicated state machine.
+    ///
+    /// This is what makes the removal denial durable: [`crate::ClusterNode`]
+    /// refuses a `Join` from a removed node by reading this committed set, so
+    /// the refusal survives a leader change or a restart of every node.
+    RemoveMember {
+        /// Node that must not re-join without an explicit re-add.
+        node_id: NodeId,
+    },
+    /// Clears a previous [`ControlCommand::RemoveMember`] for `node_id`.
+    ///
+    /// This is the committed form of an explicit operator re-add
+    /// (`ClusterNode::add_member`), which is the only way a removed node may
+    /// become eligible to `Join` again.
+    ReinstateMember {
+        /// Node that may join again.
+        node_id: NodeId,
+    },
+    /// Operator-forced release of a `Committed` handoff whose target is lost.
+    ///
+    /// This is the recovery counterpart of [`ControlCommand::CommitHandoff`]:
+    /// once the ownership switch committed, only the target can clear the
+    /// handoff, so a lost target would otherwise leave the instance unable to
+    /// start and unable to be removed from the Active set. The transition
+    /// deliberately skips the lease/skew guard (the operator confirmed the
+    /// target is gone) and relies on `epoch + 1` to fence a returning target.
+    ///
+    /// Declared last on purpose: `ControlCommand` is bincode-encoded into the
+    /// persisted Raft log, and bincode tags variants by declaration order, so
+    /// inserting a variant anywhere but the end would silently reinterpret
+    /// existing log entries.
+    ForceTakeover {
+        /// Instance.
+        instance: InstanceId,
+        /// Node that becomes the owner.
+        new_owner: NodeId,
+        /// Committed Active Membership.
+        active: ActiveMembership,
+        /// Linearizable observed committed view.
+        observed: CommittedControl,
+        /// Authoritative control-plane time at proposal.
+        control_now: UnixMicros,
+        /// Lease TTL.
+        lease_ttl_micros: u64,
+    },
 }
 
 impl ControlCommand {
@@ -174,7 +221,8 @@ impl ControlCommand {
             | ControlCommand::RenewLease { control_now, .. }
             | ControlCommand::CommitHandoff { control_now, .. }
             | ControlCommand::Activate { control_now, .. }
-            | ControlCommand::Takeover { control_now, .. } => *control_now = now,
+            | ControlCommand::Takeover { control_now, .. }
+            | ControlCommand::ForceTakeover { control_now, .. } => *control_now = now,
             _ => {}
         }
     }
@@ -187,11 +235,14 @@ impl ControlCommand {
             | ControlCommand::RenewLease { active, .. }
             | ControlCommand::BeginHandoff { active, .. }
             | ControlCommand::CommitHandoff { active, .. }
-            | ControlCommand::Takeover { active, .. } => *active = membership,
+            | ControlCommand::Takeover { active, .. }
+            | ControlCommand::ForceTakeover { active, .. } => *active = membership,
             ControlCommand::FinishDrain { .. }
             | ControlCommand::StageBundle { .. }
             | ControlCommand::Activate { .. }
-            | ControlCommand::AbortHandoff { .. } => {}
+            | ControlCommand::AbortHandoff { .. }
+            | ControlCommand::RemoveMember { .. }
+            | ControlCommand::ReinstateMember { .. } => {}
         }
     }
 }
@@ -234,6 +285,15 @@ impl std::fmt::Display for ControlCommand {
                 new_owner,
                 ..
             } => write!(f, "Takeover({instance}, {new_owner})"),
+            ControlCommand::ForceTakeover {
+                instance,
+                new_owner,
+                ..
+            } => write!(f, "ForceTakeover({instance}, {new_owner})"),
+            ControlCommand::RemoveMember { node_id } => write!(f, "RemoveMember({node_id})"),
+            ControlCommand::ReinstateMember { node_id } => {
+                write!(f, "ReinstateMember({node_id})")
+            }
         }
     }
 }
@@ -269,6 +329,22 @@ impl std::fmt::Display for ControlResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppState {
     instances: BTreeMap<InstanceId, ControlState>,
+    /// Node ids explicitly removed from the Active Membership.
+    ///
+    /// `#[serde(default)]` keeps the field optional for self-describing
+    /// formats. Bincode — which encodes the Raft snapshot — is positional and
+    /// cannot signal a missing trailing field, so [`decode_app_state`] also
+    /// falls back to [`LegacyAppState`] for snapshots written before this
+    /// field existed.
+    ///
+    /// The set is deliberately never pruned: dropping an entry would let a
+    /// removed node re-join, which is exactly the bug this set exists to
+    /// prevent. Growth is bounded in practice because an entry can only be
+    /// added by a committed Raft write (requiring a quorum) driven by the
+    /// leader's explicit membership path; the Raft log/disk fills long before
+    /// a set of small node-id strings becomes a memory concern.
+    #[serde(default)]
+    removed: BTreeSet<String>,
 }
 
 impl AppState {
@@ -429,6 +505,32 @@ impl AppState {
                     .map_err(|error| error.to_string())?;
                 Ok(ControlReply::Committed(committed))
             }
+            ControlCommand::ForceTakeover {
+                instance,
+                new_owner,
+                active,
+                observed,
+                control_now,
+                lease_ttl_micros,
+            } => {
+                let state = self
+                    .instances
+                    .get_mut(&instance)
+                    .ok_or_else(|| format!("instance not found: {instance}"))?;
+                let committed = state
+                    .force_takeover(&new_owner, &active, &observed, control_now, lease_ttl_micros)
+                    .map_err(|error| error.to_string())?;
+                Ok(ControlReply::Committed(committed))
+            }
+            ControlCommand::RemoveMember { node_id } => {
+                // Idempotent: re-removing an already removed node is a no-op.
+                self.removed.insert(node_id.as_str().to_owned());
+                Ok(ControlReply::Unit)
+            }
+            ControlCommand::ReinstateMember { node_id } => {
+                self.removed.remove(node_id.as_str());
+                Ok(ControlReply::Unit)
+            }
         }
     }
 }
@@ -502,6 +604,34 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
             bytes.len()
         ))
     })
+}
+
+/// The shape of [`AppState`] before the committed `removed` set was added.
+///
+/// Used only to read a Raft snapshot written by an older binary; it is never
+/// written back.
+#[derive(Deserialize)]
+struct LegacyAppState {
+    instances: BTreeMap<InstanceId, ControlState>,
+}
+
+/// Decodes an [`AppState`] snapshot, accepting the pre-`removed` layout.
+///
+/// `#[serde(default)]` on `removed` covers self-describing formats, but bincode
+/// is positional: it hands the derived visitor exactly `fields.len()` elements
+/// and an old snapshot simply runs out of bytes, which is an I/O error rather
+/// than a "missing field". Retrying with the one-field legacy shape keeps an
+/// existing `raft.sqlite3` readable across the upgrade.
+fn decode_app_state(bytes: &[u8]) -> io::Result<AppState> {
+    match bincode::deserialize::<AppState>(bytes) {
+        Ok(state) => Ok(state),
+        Err(error) => bincode::deserialize::<LegacyAppState>(bytes)
+            .map(|legacy| AppState {
+                instances: legacy.instances,
+                removed: BTreeSet::new(),
+            })
+            .map_err(|_| io::Error::other(error)),
+    }
 }
 
 /// SQLite-backed Raft log + vote storage.
@@ -721,7 +851,7 @@ impl StateMachineStore {
             .get_meta("app_state")
             .map_err(|error| ClusterError::Unavailable(format!("read app state: {error}")))?
         {
-            Some(bytes) => bincode::deserialize(&bytes)
+            Some(bytes) => decode_app_state(&bytes)
                 .map_err(|error| ClusterError::Unavailable(format!("decode app state: {error}")))?,
             None => AppState::default(),
         };
@@ -771,6 +901,19 @@ impl StateMachineStore {
             .keys()
             .cloned()
             .collect()
+    }
+
+    /// Whether `node_id` is in the committed removed set.
+    ///
+    /// The set is only published after the entry that changed it committed and
+    /// was applied, so this reads committed state (callers that must not see a
+    /// stale view still take a linearizable read first).
+    pub fn is_removed(&self, node_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .removed
+            .contains(node_id)
     }
 
     async fn build_snapshot(&self) -> io::Result<SnapshotOf<TypeConfig, Vec<u8>>> {
@@ -925,7 +1068,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
         meta: &SnapshotMetaOf<TypeConfig>,
         snapshot: Self::SnapshotData,
     ) -> io::Result<()> {
-        let new_state: AppState = decode(&snapshot)?;
+        let new_state: AppState = decode_app_state(&snapshot)?;
         let mut conn = self.db.lock();
         let tx = conn.transaction().map_err(io::Error::other)?;
         let state_bytes = encode(&new_state)?;
@@ -974,15 +1117,32 @@ impl RaftNetworkFactory {
 pub struct RaftNetwork {
     transport: Arc<Transport>,
     target: NodeId,
+    /// Durable transport address for `target`, taken from the Raft
+    /// `BasicNode`. Raft stores this with the voter set, so it survives a
+    /// restart of a dynamically joined node even when the in-memory
+    /// `PeerDirectory` was rebuilt from `--cluster-peer` alone.
+    target_addr: Option<EndpointAddr>,
 }
 
 impl openraft::RaftNetworkFactory<TypeConfig> for RaftNetworkFactory {
     type Network = RaftNetwork;
 
-    async fn new_client(&mut self, target: RaftNodeId, _node: &BasicNode) -> Self::Network {
+    async fn new_client(&mut self, target: RaftNodeId, node: &BasicNode) -> Self::Network {
         RaftNetwork {
             transport: Arc::clone(&self.transport),
-            target: NodeId::new(target).unwrap_or_else(|_| NodeId::new("invalid").unwrap()),
+            // A Raft node id that is not a valid domain `NodeId` is a
+            // protocol error, not something to paper over: silently mapping it
+            // to a placeholder would make every RPC to that peer fail with a
+            // confusing "unknown peer" instead of surfacing the corruption.
+            target: NodeId::new(target.clone()).unwrap_or_else(|_| {
+                tracing::error!(
+                    raft_node_id = %target,
+                    "raft node id is not a valid domain node id; RPCs to it will fail"
+                );
+                NodeId::new("raft-node-id-invalid")
+                    .expect("static placeholder is a valid node id")
+            }),
+            target_addr: crate::transport::endpoint_addr_from_id(&node.addr).ok(),
         }
     }
 }
@@ -993,8 +1153,9 @@ impl RaftNetwork {
         request: RaftWireRpc,
     ) -> Result<R, RpcCallError> {
         self.transport
-            .call(
+            .call_with_addr(
                 &self.target,
+                self.target_addr.clone(),
                 ALPN_CONTROL,
                 &crate::cluster::ControlRequest::Raft(request),
             )
@@ -1189,17 +1350,10 @@ pub type ClientWriteResult = Result<
     RaftError<TypeConfig, ClientWriteError<TypeConfig>>,
 >;
 
-/// Phantom helper used to keep generic aliases imported for users of this module.
-#[allow(dead_code)]
-fn _type_checks(
-    _: Option<PhantomData<(MembershipOf<TypeConfig>, EntryOf<TypeConfig>)>>,
-    _: Option<StorageError<TypeConfig>>,
-) {
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openraft::type_config::alias::MembershipOf;
 
     #[test]
     fn vote_request_bincode_roundtrip() {
@@ -1305,5 +1459,86 @@ mod tests {
         };
         let bytes = bincode::serialize(&cmd).unwrap();
         let _: ControlCommand = bincode::deserialize(&bytes).unwrap();
+
+        // `ForceTakeover` is appended last so the bincode tag of every earlier
+        // variant is unchanged; a `RemoveMember` entry persisted by an older
+        // binary must still decode as `RemoveMember`.
+        let removed = ControlCommand::RemoveMember {
+            node_id: NodeId::new("node-a").unwrap(),
+        };
+        let bytes = bincode::serialize(&removed).unwrap();
+        assert!(matches!(
+            bincode::deserialize::<ControlCommand>(&bytes).unwrap(),
+            ControlCommand::RemoveMember { .. }
+        ));
+
+        let force = ControlCommand::ForceTakeover {
+            instance: InstanceId::parse("mote").unwrap(),
+            new_owner: NodeId::new("node-b").unwrap(),
+            active: ActiveMembership::new([NodeId::new("node-b").unwrap()]).unwrap(),
+            observed: CommittedControl::initial(NodeId::new("node-a").unwrap(), UnixMicros::new(7)),
+            control_now: UnixMicros::new(8),
+            lease_ttl_micros: 9,
+        };
+        let bytes = bincode::serialize(&force).unwrap();
+        match bincode::deserialize::<ControlCommand>(&bytes).unwrap() {
+            ControlCommand::ForceTakeover {
+                instance,
+                new_owner,
+                control_now,
+                lease_ttl_micros,
+                ..
+            } => {
+                assert_eq!(instance, InstanceId::parse("mote").unwrap());
+                assert_eq!(new_owner, NodeId::new("node-b").unwrap());
+                assert_eq!(control_now, UnixMicros::new(8));
+                assert_eq!(lease_ttl_micros, 9);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pre_removed_set_snapshot_still_decodes() {
+        // Exactly the bytes an older binary wrote: an `AppState` with only the
+        // `instances` field. The upgrade must read it back rather than refuse
+        // to start on an existing `raft.sqlite3`.
+        // A one-field struct encodes exactly like its field in bincode, so an
+        // empty `instances` map is byte-for-byte the old `AppState`.
+        let bytes = bincode::serialize(&BTreeMap::<InstanceId, ControlState>::new()).unwrap();
+        // `#[serde(default)]` alone is not enough for bincode: the derived
+        // visitor treats the missing trailing field as an I/O error.
+        assert!(bincode::deserialize::<AppState>(&bytes).is_err());
+        let decoded = decode_app_state(&bytes).unwrap();
+        assert!(decoded.instances.is_empty());
+        assert!(decoded.removed.is_empty());
+    }
+
+    #[test]
+    fn removed_members_survive_a_state_machine_roundtrip() {
+        let mut state = AppState::default();
+        let removed = NodeId::new("node-b").unwrap();
+        state
+            .apply(ControlCommand::RemoveMember {
+                node_id: removed.clone(),
+            })
+            .unwrap();
+        // Re-removing is idempotent.
+        state
+            .apply(ControlCommand::RemoveMember {
+                node_id: removed.clone(),
+            })
+            .unwrap();
+        let bytes = encode(&state).unwrap();
+        let restored = decode_app_state(&bytes).unwrap();
+        assert!(restored.removed.contains(removed.as_str()));
+        // An explicit re-add is the only way back out.
+        let mut restored = restored;
+        restored
+            .apply(ControlCommand::ReinstateMember {
+                node_id: removed.clone(),
+            })
+            .unwrap();
+        assert!(!restored.removed.contains(removed.as_str()));
     }
 }

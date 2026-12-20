@@ -17,5 +17,6 @@ pub mod store;
 
 pub use store::{
     AppRevisionRecord, CapabilityApprovalRecord, InstanceCapabilitiesRecord, InstanceRecord,
-    KvMeta, LATEST_SCHEMA_VERSION, Store, StoreError, StoredLog,
+    KvMeta, LATEST_SCHEMA_VERSION, NODE_ID_SETTING_KEY, NODE_TYPE_SETTING_KEY, Store, StoreError,
+    StoredLog,
 };

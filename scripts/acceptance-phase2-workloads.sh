@@ -51,12 +51,14 @@ HARMION_BIN="$(find_bin "${HARMION_BIN:-}" \
   "$ROOT/../harmion/target/debug/harmion" \
   "$ROOT/target/harmion-e2e/debug/harmion" || true)"
 if [[ -z "$HARMIOND_BIN" || -z "$HARMION_BIN" ]]; then
-  if [[ "${REQUIRE_HARMION:-0}" == "1" ]]; then
-    echo "missing harmiond/harmion accepted binaries (REQUIRE_HARMION=1)" >&2
-    exit 1
+  if [[ "${ALLOW_SKIP_HARMION:-0}" == "1" && "${REQUIRE_HARMION:-0}" != "1" ]]; then
+    echo "SKIP: Phase 2 reference workload acceptance was not verified (missing harmiond/harmion)" >&2
+    echo "set HARMIOND_BIN/HARMION_BIN to run it; ALLOW_SKIP_HARMION=1 skips with exit 77" >&2
+    exit 77
   fi
-  echo "skipping Phase 2 reference workload acceptance: build harmiond/harmion and set HARMIOND_BIN/HARMION_BIN" >&2
-  exit 0
+  echo "missing harmiond/harmion accepted binaries" >&2
+  echo "set HARMIOND_BIN/HARMION_BIN, or ALLOW_SKIP_HARMION=1 to skip with exit 77" >&2
+  exit 1
 fi
 
 SYSTEMWD="$ROOT/target/debug/systemwd"
@@ -108,6 +110,24 @@ wait_kv_of() { # instance key min
       return 0
     fi
     sleep 0.1
+  done
+  return 1
+}
+wait_instance_present() { # instance
+  local instance="$1"
+  for _ in $(seq 1 200); do
+    if systemw instance ps 2>/dev/null | python3 -c '
+import json, sys
+want = sys.argv[1]
+try:
+    instances = json.load(sys.stdin)["instances"]
+except Exception:
+    sys.exit(1)
+sys.exit(0 if any(item["instance_id"] == want for item in instances) else 1)
+' "$instance"; then
+      return 0
+    fi
+    sleep 0.05
   done
   return 1
 }
@@ -278,7 +298,12 @@ publish_and_apply() { # app manifest instance manifest exemplar
 publish_and_apply "$WORK/harmion-app.toml" "$WORK/harmion-instance.toml" harmion
 publish_and_apply "$WORK/worker-app.toml" "$WORK/worker-instance.toml" worker
 publish_and_apply "$WORK/collector-app.toml" "$WORK/collector-instance.toml" collector
-sleep 1
+# `instance apply` reconciles extension trigger sources synchronously (see
+# systemwd `ApplyInstance`), so poll for the applied state instead of a fixed
+# sleep.
+for instance in harmion-demo billing-worker billing-collector; do
+  wait_instance_present "$instance" || fail "instance $instance did not become visible"
+done
 
 echo "[2] Billing Collector: pull -> Harmion saves -> checkpoint -> ACK"
 systemw instance run billing-collector --trigger poll > "$TMP/billing-poll1.out" 2>&1 \
@@ -320,7 +345,9 @@ echo "replay: still 2 emails + 1 payment, total 3099"
 echo "[4] Mote routing: original image + Mote capture -> gateway -> summary"
 publish_and_apply "$WORK/gateway-app.toml" "$WORK/gateway-instance.toml" gateway
 publish_and_apply "$WORK/router-app.toml" "$WORK/router-instance.toml" router
-sleep 1
+for instance in llm-gateway mote-router; do
+  wait_instance_present "$instance" || fail "instance $instance did not become visible"
+done
 systemw instance run harmion-demo --trigger original > "$TMP/original.out" 2>&1 \
   || fail "original image setup: $(cat "$TMP/original.out")"
 systemw instance run harmion-demo --trigger mote-image > "$TMP/mote-image.out" 2>&1 \

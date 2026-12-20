@@ -1,6 +1,6 @@
 # systemw Architecture & Design Specification
 
-更新日: 2026-12-19
+更新日: 2026-12-20
 
 個人所有の複数端末クラスタ（Linux / Android / 常設 Linux ノード等）上で、状態（KV）を持つ WASM コンポーネントを単一実行（`n == 1`）させる分散ランタイム `systemw` の設計仕様。
 
@@ -230,7 +230,7 @@ node_types = ["linux"]
 
 | コマンド | 役割 |
 |---|---|
-| `systemw dev [--instance <path>]` | ローカル単体ランタイムで即座に起動（インメモリ KV、ホットリロード、クラスタ不要）。テスト用の `instance.toml` を外から差し込んで動作確認する。 |
+| `systemw dev [--instance <path>]` | 一時ディレクトリに単体ノードを開いて指定トリガーをワンショット実行する（クラスタ不要）。`SYSTEMW_SECRET_<REF>` で開発用 Secret を注入できる。**常駐 Surface・ファイル変更監視によるホットリロード・インメモリ KV は未実装**（一時ディレクトリ上の SQLite を使う）。 |
 | `systemw app build` | `systemw-app.toml` の `[build].command` を実行し、生成された `.wasm` の WIT メタデータ（import / export）と TOML 宣言の整合性を静的検証する。 |
 | `systemw app publish` | CLI がビルド・検証後、`.wasm` と静的アセットをノードのコンテンツアドレス blob ストア（Phase 1 はローカル CAS、Phase 3 は `iroh-blobs`）へステージし、`systemwd` 管理 API の `PublishApp` へ manifest、リビジョン digest、成果物参照（digest / blob id / size）を送信する。daemon はビルドコマンドを実行しない。 |
 | `systemw instance apply <path>` | `instance.toml` を反映する。要求 Capability の差分を表示し、権限増加がある場合のみその場で所有者承認を取る。 |
@@ -610,12 +610,13 @@ StateBundle {
 1. **Prepare（無停止）**: B の `.wasm`・構成・Capability 承認・Secret・Extension 健全性を確認。バイナリ未取得なら A を動かしたまま先行転送する。
 2. **Drain**: A が新規トリガー受付を止め、実行中ハンドラ完了または `simple` の最終 `checkpoint()` を待って `Frozen` に移行する（詳細は 4.6）。
 3. **Transfer**: A が確定済み `StateBundle`（`on_freeze` 出力含む）を Iroh で B へ送り、B がステージング保存＋`on_before_resume` を実行する。`on_before_resume` は副作用を持たず、移管先の Secret・Extension・Harmion 同期完了などの準備確認だけを行う。
-4. **Commit（唯一の所有権切替点）**: B がステージングを反映し、Raft ログに `epoch + 1` への所有権切替と新しい `lease_until` をコミットする。
+4. **Commit（唯一の所有権切替点）**: A（移管元）が、B がステージングを反映したことを確認したうえで、Raft ログに `epoch + 1` への所有権切替と新しい `lease_until` をコミットする。Commit の proposer が B ではなく A なのは、続く `Activate` が「B のローカル時計」でリース有効性を判定する契約（§7.3）を持つため、Commit と Activate を別ノードの独立した提案に分けない方が状態遷移を単純にできるからである（[phase3.md](docs/phase3.md) §1 に設計判断を記録）。
 5. **Resume & Release**: B が線形化読み出しで所有権・epoch・リースを確認してからインスタンスを起動しルーティング表を更新。A は完了通知または Raft の新しい epoch を確認して旧 `epoch` を破棄する。
 
 - **Commit 前の失敗**: 所有権は A のまま。A は Raft への線形化読み出しで自分が現在もオーナーで epoch が変わっていないことを確認できた場合に限り `Frozen` を解除して再開する。タイムアウトや B の否定応答だけでは再開しない。B はステージングを破棄する。
 - **Commit 後の ACK 喪失**: A は `Frozen` 後、明示的な中止またはクラスタへの `epoch` 確認なしに再開せず、`epoch + 1` 検知時に降伏する。
 - **Commit 後の Activate 遅延・lease 失効**: `handoff` が `Committed` の間は他ノードの takeover が禁止されている。B は線形化読み出しで所有権・epoch・旧リースを観測した後、`Activate` が権威時刻で新しい `lease_until` を再発行して handoff を解除する。これにより B が `lease_ttl` を超えて停止しても復旧できる（TLA+ の `Activate` で検証済み）。
+- **Commit 後のターゲット恒久喪失**: B のディスク喪失などで `Activate` が恒久的に完了できない場合、`Committed` の handoff は通常の遷移（`takeover` は handoff 中を拒否し、`abort_before_commit` は `Committed` を拒否する）では解除できない。この状態はオペレータの明示操作（`systemw instance force-release <instance>`）で回復する。所有権を生存ノードへ `epoch + 1` で移して handoff を解除するため、仮に旧ターゲットが復帰しても epoch でフェンスされる。
 - **移管中の HTTP プロキシ**: `Draining` を受けたプロキシは数秒間リクエストをホールドし、オーナー切替後に B へ転送する。
 
 所有権切替のコミット結果は Raft ログを正本とし、A・B は `epoch` 確認時に Raft の確定状態を参照する。
@@ -624,7 +625,7 @@ StateBundle {
 
 - **正常離脱フック**: Linux は systemd / D-Bus の `PrepareForSleep`・シャットダウンシグナル、Android は OS ホストからのライフサイクル停止・バックグラウンド移行通知で自動移管を発動する。`systemwd` は SIGINT/SIGTERM で所有インスタンスの handoff と Active Membership からの離脱を期限付きで試行し、失敗時は通常のフェンス（停止 + リース失効）へフォールバックする。
 - **手動移管**: CLI（`systemw instance handoff`）や管理 UI からの明示指示。
-- **リバランスとクールダウン**: 優先ノード復帰時に自動で実行権を戻す場合、回線不安定時のピンポン往復を防ぐため最低滞在時間（クールダウン、例: 5 分）を設ける。
+- **リバランスとクールダウン**: 優先ノード復帰時に自動で実行権を戻す場合、回線不安定時のピンポン往復を防ぐため最低滞在時間（クールダウン、例: 5 分）を設ける。**Phase 3 では未実装**（[docs/phase3.md](docs/phase3.md) §4 に既知の制限として記載）。health 駆動の移管は実装済みなので、優先ノードが復帰するとクールダウン無しで戻り得る。
 
 ---
 
@@ -721,11 +722,13 @@ Phase 2 の契約詳細（WIT の型・編集トークン V2・購読のメモ�
 
 ## 12. 残る未決定事項・確認項目
 
-- **Wasmtime p3 の本統合**: Phase 1 で `systemw-runtime` への統合、実 HTTP transport と URL allowlist/SSRF 検査・Secret 注入、alarm 時刻駆動、`systemw-sdk` の async トリガー対応・属性マクロまで実装・受入済み。
-- **Android 実機 spike**: Cranelift JIT と Pulley（`pulley64`）のどちらが安定して動くか。
-- **`wasi:keyvalue` / `wasi:config` / `wasi:logging` の WIT**: `wit/deps/` に `wasi:keyvalue/store@0.2.0-draft`、`wasi:config/store@0.2.0-rc.1`、`wasi:logging/logging`（unversioned）を vendor 済み。残りはホスト実装と、実コンポーネントの WIT メタデータ抽出器（`systemw-protocol::wit` の `WitContract` を生成）の接続。
-- **Raft / Iroh ワイヤプロトコル詳細**: OpenRaft のストレージ実装とログ／スナップショット設計、State Bundle 転送・HTTP プロキシのメッセージ型とフレーミング、`strict` 複製 ACK の集め方、故障時のレプリカ選択と `ext_state` 複製、除名ノード復帰テスト。
-- **Secret Store の暗号化・鍵保護詳細**: ノードローカル暗号化方式、鍵の保護先（Linux / Android）、登録・ローテーション手順。
-- **Harmion frontier / frontier-wait API の実装**: Harmion 側への追加（[docs/harmion-frontier-api.md](docs/harmion-frontier-api.md) が要件）。
-- **Harmion SDK 統合**: `harmion-client` の monorepo 化または固定参照、Android Kotlin ホストとの接続情報・認証受け渡しの具体 FFI 境界。
+Phase 1〜3 で確定した項目（Wasmtime p3 統合、`wasi:keyvalue` / `wasi:config` / `wasi:logging` のホスト実装と WIT メタデータ抽出、Raft / Iroh のワイヤプロトコルと State Bundle 転送、`strict` 複製 ACK、Secret Store のノードローカル暗号化、`harmion-client` の固定 rev 取り込み）は実装・受入済みのため、この節からは外した。実装と乖離した場合はコードを正本とする。
+
+残っている項目:
+
+- **Android 実機 spike**: Cranelift JIT と Pulley（`pulley64`）のどちらが安定して動くか（Phase 4）。
+- **Android の鍵保護先**: Linux はノードローカル `<db>.key`（0600）で確定。Android での保存先・Keystore 利用方針は未決定（Phase 4）。
+- **Harmion frontier / frontier-wait API の実装**: Harmion 側への追加が必要（[docs/harmion-frontier-api.md](docs/harmion-frontier-api.md) が要件）。`on_before_resume` のフック自体は実装済み。
+- **Android Kotlin ホストとの FFI 境界**: 接続情報・認証の受け渡し具体形（Phase 4）。現状 Surface と管理 API は `apps/systemwd` のバイナリ内にあり、`systemw-android-ffi` はプレースホルダ。
+- **リバランスのクールダウン**: §7.5 の要求は Phase 3 では未実装（[docs/phase3.md](docs/phase3.md) §4 に既知の制限として記載）。
 - **Harmion の長期認可**: 30日ごとの再認可を継続するか、sliding family expiry / 長期 credential を導入するか（[docs/harmion-oauth-token-lifecycle.md](docs/harmion-oauth-token-lifecycle.md)）。

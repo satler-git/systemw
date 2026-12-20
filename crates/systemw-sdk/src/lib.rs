@@ -4,8 +4,8 @@
 //! targets (unit tests) and guest targets. It provides typed JSON helpers over
 //! a minimal KV abstraction plus an in-memory mock for `cargo test`.
 //!
-//! The scaffold contains no WIT bindings yet. Step 2/3 will add, behind a
-//! wasm32 guest target gate (target-specific Cargo dependencies; build guests
+//! The WIT bindings are gated behind a wasm32 guest target (target-specific
+//! Cargo dependencies; build guests
 //! with `cargo build -p systemw-sdk --target wasm32-wasip3`, never with
 //! `--workspace --target wasm32-*`):
 //! - bindings generated from `wit/` (`systemw:state`, `systemw:alarm`,

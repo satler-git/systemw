@@ -7,11 +7,17 @@ use async_trait::async_trait;
 use harmion_client::protocol::frontier::{Frontier, MAX_TIMEOUT_MS};
 use systemw_domain::ExtId;
 use systemw_node::Node;
+use systemw_runtime::extension::ExtensionAdminError;
 use systemw_runtime::{
     CapabilityRegistry, Extension, ExtensionContext, ExtensionError, HealthStatus, TriggerSource,
 };
 
 use crate::EXTENSION_ID;
+use crate::admin::{
+    HarmionConnectComplete, HarmionConnectPoll, HarmionConnectStarted, HarmionConnectStartRequest,
+    HarmionPendingSummary, HarmionStatus, OP_CONNECT_COMPLETE, OP_CONNECT_POLL, OP_CONNECT_START,
+    OP_STATUS, manager_error_code,
+};
 use crate::config::{CONTENT_INTERFACE, HarmionConfig, SUBSCRIBE_TRIGGER_INTERFACE};
 use crate::credentials::CredentialStore;
 use crate::manager::{HarmionManager, ManagerError};
@@ -67,6 +73,106 @@ impl HarmionExtension {
     fn parse_config(&self, ctx: &ExtensionContext) -> Result<HarmionConfig, ExtensionError> {
         HarmionConfig::from_extension_config(ctx.config.as_ref())
     }
+
+    /// Stable admin error from a manager failure.
+    fn manager_admin_error(err: ManagerError) -> ExtensionAdminError {
+        let code = manager_error_code(&err);
+        ExtensionAdminError::new(code, err.to_string())
+    }
+
+    async fn admin_status(&self) -> Result<String, ExtensionAdminError> {
+        let health = self.manager.health().get();
+        let (health_code, health_message) = match &health {
+            HealthStatus::Ready => ("ok".to_owned(), None),
+            other => other
+                .reason()
+                .map(|reason| (reason.code.clone(), Some(reason.message.clone())))
+                .unwrap_or_else(|| ("ok".to_owned(), None)),
+        };
+        let pending = self
+            .manager
+            .pending()
+            .await
+            .map_err(Self::manager_admin_error)?
+            .map(|pending| HarmionPendingSummary {
+                connection_id: pending.connection_id,
+                redirect_uri: pending.redirect_uri,
+                expires_at_micros: pending.expires_at_micros,
+                verification_url: pending.verification_url,
+            });
+        encode_admin(&HarmionStatus {
+            registered: true,
+            health_code,
+            health_message,
+            pending,
+        })
+    }
+
+    async fn admin_connect_start(
+        &self,
+        payload_json: Option<&str>,
+    ) -> Result<String, ExtensionAdminError> {
+        let payload_json = payload_json.ok_or_else(|| {
+            ExtensionAdminError::new("invalid_request", "connect-start requires a JSON payload")
+        })?;
+        let request: HarmionConnectStartRequest =
+            serde_json::from_str(payload_json).map_err(|err| {
+                ExtensionAdminError::new(
+                    "invalid_request",
+                    format!("invalid connect-start payload: {err}"),
+                )
+            })?;
+        let started = self
+            .manager
+            .connect_start_from_json(
+                &request.connection_json,
+                request.oauth_root_pem.as_deref(),
+                request.redirect_uri,
+                request.force_new,
+            )
+            .await
+            .map_err(Self::manager_admin_error)?;
+        encode_admin(&HarmionConnectStarted {
+            connection_id: started.connection_id,
+            redirect_uri: started.redirect_uri,
+            expires_at_micros: started.expires_at_micros,
+            verification_url: started.verification_url,
+        })
+    }
+
+    async fn admin_connect_poll(&self) -> Result<String, ExtensionAdminError> {
+        let poll = self
+            .manager
+            .connect_poll()
+            .await
+            .map_err(Self::manager_admin_error)?;
+        encode_admin(&HarmionConnectPoll {
+            status: poll.status,
+            expires_at_micros: poll.expires_at_micros,
+        })
+    }
+
+    async fn admin_connect_complete(&self) -> Result<String, ExtensionAdminError> {
+        let complete = self
+            .manager
+            .connect_complete()
+            .await
+            .map_err(Self::manager_admin_error)?;
+        encode_admin(&HarmionConnectComplete {
+            connection_id: complete.connection_id,
+            client_id: complete.client_id,
+            scope: complete.scope,
+            health_code: complete.health_code,
+        })
+    }
+}
+
+/// Serializes an admin reply; a serialization failure is an internal error and
+/// never includes the payload itself.
+fn encode_admin<T: serde::Serialize>(value: &T) -> Result<String, ExtensionAdminError> {
+    serde_json::to_string(value).map_err(|err| {
+        ExtensionAdminError::new("internal", format!("failed to encode admin reply: {err}"))
+    })
 }
 
 fn map_manager(err: ManagerError) -> ExtensionError {
@@ -208,5 +314,19 @@ impl Extension for HarmionExtension {
                 "Harmion frontier wait did not complete within {FRONTIER_WAIT_TIMEOUT_MS} ms (max {MAX_TIMEOUT_MS} ms)"
             )))
         }
+    }
+
+    async fn handle_admin(
+        &self,
+        op: &str,
+        payload_json: Option<&str>,
+    ) -> Option<Result<String, ExtensionAdminError>> {
+        Some(match op {
+            OP_STATUS => self.admin_status().await,
+            OP_CONNECT_START => self.admin_connect_start(payload_json).await,
+            OP_CONNECT_POLL => self.admin_connect_poll().await,
+            OP_CONNECT_COMPLETE => self.admin_connect_complete().await,
+            _ => return None,
+        })
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "systemwd"
-description = "systemw node daemon for Linux (scaffold)"
+description = "systemw node daemon for Linux"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

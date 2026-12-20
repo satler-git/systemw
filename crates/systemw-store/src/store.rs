@@ -19,6 +19,12 @@ use crate::migrations::MIGRATIONS;
 /// Latest schema version understood by this build.
 pub const LATEST_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
+/// Settings key holding the durable node id (`node.id`).
+pub const NODE_ID_SETTING_KEY: &str = "node.id";
+
+/// Settings key holding the durable node type (`node.type`).
+pub const NODE_TYPE_SETTING_KEY: &str = "node.type";
+
 /// Store-level errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -78,6 +84,16 @@ pub enum StoreError {
     /// Stored data or an argument could not be represented.
     #[error("invalid store data: {0}")]
     InvalidData(String),
+    /// A capability baseline was saved without a matching approval row.
+    #[error(
+        "capability baseline for instance {instance_id} with fingerprint {fingerprint} has no approval record"
+    )]
+    MissingCapabilityApproval {
+        /// Instance whose baseline was rejected.
+        instance_id: String,
+        /// Capability fingerprint that lacks an approval.
+        fingerprint: String,
+    },
 }
 
 /// Committed KV sequence / epoch metadata for an instance.
@@ -223,6 +239,12 @@ impl Store {
         // WAL improves concurrency with a separate read-only inspection path;
         // in-memory databases simply report "memory".
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        // WAL defaults to `synchronous = NORMAL`, which can lose the most
+        // recent commits on power loss. This database is the authoritative
+        // local cut for KV, alarms, and control records, so a committed
+        // checkpoint must survive a crash. The Raft log database makes the
+        // same choice (see `systemw-cluster`'s `RaftDb::open`).
+        conn.pragma_update(None, "synchronous", "FULL")?;
         let mut store = Self { conn, master_key };
         store.migrate()?;
         Ok(store)
@@ -257,6 +279,19 @@ impl Store {
             .pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
 
+    /// Whether the connection is in SQLite's `synchronous = FULL` mode.
+    ///
+    /// This is the durability contract for committed checkpoints: with the WAL
+    /// default (`NORMAL`) the most recent commit can be lost on power failure.
+    /// Exposed so the daemon can surface the mode and tests can pin it.
+    pub fn is_fully_synchronous(&self) -> Result<bool, StoreError> {
+        let mode: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        // 2 = FULL, 3 = EXTRA. Both fsync on commit.
+        Ok(mode >= 2)
+    }
+
     /// Sets a generic node-local setting.
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
         self.conn.execute(
@@ -277,6 +312,70 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// Initializes or verifies the durable node identity in one transaction.
+    ///
+    /// `node.id` and `node.type` must be written together: if only one of them
+    /// were persisted (a crash between two `set_setting` calls) the next boot
+    /// would accept a *different* node type, silently invalidating every
+    /// `node_types` placement decision made so far.
+    ///
+    /// Returns the stored `(node_id, node_type)` after the call.
+    pub fn init_node_identity(
+        &self,
+        node_id: &str,
+        node_type: &str,
+    ) -> Result<(String, String), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let stored_id = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![NODE_ID_SETTING_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let stored_type = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![NODE_TYPE_SETTING_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        match (stored_id, stored_type) {
+            (Some(stored_id), Some(stored_type)) => {
+                tx.commit()?;
+                Ok((stored_id, stored_type))
+            }
+            // Exactly one of the two is present: a previous boot crashed
+            // mid-initialization. Refuse to guess which half is authoritative.
+            (Some(stored_id), None) => {
+                drop(tx);
+                Err(StoreError::InvalidData(format!(
+                    "node identity is incomplete: node id `{stored_id}` is stored but the node type is missing"
+                )))
+            }
+            (None, Some(stored_type)) => {
+                drop(tx);
+                Err(StoreError::InvalidData(format!(
+                    "node identity is incomplete: node type `{stored_type}` is stored but the node id is missing"
+                )))
+            }
+            (None, None) => {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![NODE_ID_SETTING_KEY, node_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![NODE_TYPE_SETTING_KEY, node_type],
+                )?;
+                tx.commit()?;
+                Ok((node_id.to_owned(), node_type.to_owned()))
+            }
+        }
     }
 
     /// Inserts an App revision and makes it the App's latest revision.
@@ -485,6 +584,33 @@ impl Store {
                  app_revision_id = excluded.app_revision_id,
                  approved_by = excluded.approved_by,
                  approved_at = excluded.approved_at",
+            params![
+                record.instance_id.as_str(),
+                record.app_id.as_str(),
+                record.app_revision_id,
+                record.capability_fingerprint,
+                record.approved_by,
+                record.approved_at_micros
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Records an implicit (no-new-capabilities) approval only when the
+    /// fingerprint has none yet.
+    ///
+    /// A routine re-apply that adds no capability must not erase the original
+    /// human approver for an already-approved fingerprint.
+    pub fn ensure_capability_approval(
+        &self,
+        record: &CapabilityApprovalRecord,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO capability_approvals (
+                 instance_id, app_id, app_revision_id, capability_fingerprint,
+                 approved_by, approved_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(instance_id, capability_fingerprint) DO NOTHING",
             params![
                 record.instance_id.as_str(),
                 record.app_id.as_str(),
@@ -1146,6 +1272,53 @@ impl Store {
                 record.updated_at_micros
             ],
         )?;
+        Ok(())
+    }
+
+    /// Stores the baseline effective capability set used for future approval
+    /// diffs, requiring that the same fingerprint already has an approval row.
+    ///
+    /// The runtime re-checks the baseline against live capabilities, so a
+    /// baseline that exists without an approval would let execution continue
+    /// after the approval record was lost. Callers must record the approval
+    /// (explicit owner approval, or the implicit no-new-capabilities marker)
+    /// before calling this. The check and the write run in one transaction.
+    pub fn save_instance_capabilities_checked(
+        &mut self,
+        record: &InstanceCapabilitiesRecord,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let approved = tx
+            .query_row(
+                "SELECT 1 FROM capability_approvals
+                 WHERE instance_id = ?1 AND capability_fingerprint = ?2",
+                params![record.instance_id.as_str(), record.fingerprint],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !approved {
+            return Err(StoreError::MissingCapabilityApproval {
+                instance_id: record.instance_id.to_string(),
+                fingerprint: record.fingerprint.clone(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO instance_capabilities (
+                 instance_id, fingerprint, capabilities_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 capabilities_json = excluded.capabilities_json,
+                 updated_at = excluded.updated_at",
+            params![
+                record.instance_id.as_str(),
+                record.fingerprint,
+                record.capabilities_json,
+                record.updated_at_micros
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

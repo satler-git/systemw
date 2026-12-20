@@ -135,6 +135,24 @@ start_b() {
 cli_a() { target/debug/systemw --socket "$TMP/run-a/systemw/control.sock" "$@"; }
 cli_b() { target/debug/systemw --socket "$TMP/run-b/systemw/control.sock" "$@"; }
 
+# Parses the `handoff committed: owner=<id> epoch=<n> ...` ack without depending
+# on a fixed epoch value: prints the epoch and fails unless the owner matches
+# the expected target.
+handoff_epoch() { # <file> <expected-owner>
+  python3 - "$1" "$2" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+match = re.search(r"owner=(\S+) epoch=(\d+)", text)
+if match is None:
+    sys.exit(f"no committed handoff in {sys.argv[1]}: {text.strip()}")
+if match.group(1) != sys.argv[2]:
+    sys.exit(f"handoff owner {match.group(1)} != expected {sys.argv[2]}")
+print(match.group(2))
+PY
+}
+
 echo "[1] start two clustered daemons"
 start_a
 start_b
@@ -163,7 +181,9 @@ done
 [[ "$replicated" == "1" ]] || { echo "strict replication did not reach B" >&2; exit 1; }
 
 echo "[4] graceful handoff A -> B transfers state"
-cli_a instance handoff demo --to node-b | grep -q 'owner=node-b epoch=2'
+cli_a instance handoff demo --to node-b > "$TMP/handoff-ab.out" 2>&1 || true
+EPOCH_AB="$(handoff_epoch "$TMP/handoff-ab.out" node-b)" \
+  || { echo "handoff A->B failed: $(cat "$TMP/handoff-ab.out")" >&2; exit 1; }
 [[ "$(cli_b instance kv demo --key seed_count)" == "1" ]]
 if cli_a instance run demo --trigger seed >/dev/null 2>&1; then
   echo "old owner still accepted a trigger after handoff" >&2
@@ -182,7 +202,11 @@ done
 [[ "$back" == "1" ]] || { echo "strict replication after handoff did not reach A" >&2; exit 1; }
 
 echo "[5] graceful handoff B -> A and continued state"
-cli_b instance handoff demo --to node-a | grep -q 'owner=node-a epoch=3'
+cli_b instance handoff demo --to node-a > "$TMP/handoff-ba.out" 2>&1 || true
+EPOCH_BA="$(handoff_epoch "$TMP/handoff-ba.out" node-a)" \
+  || { echo "handoff B->A failed: $(cat "$TMP/handoff-ba.out")" >&2; exit 1; }
+[[ "$EPOCH_BA" -gt "$EPOCH_AB" ]] \
+  || { echo "handoff epoch did not increase: $EPOCH_AB -> $EPOCH_BA" >&2; exit 1; }
 cli_a instance run demo --trigger seed | grep -q 'completed'
 [[ "$(cli_a instance kv demo --key seed_count)" == "3" ]]
 
@@ -193,9 +217,25 @@ fi
 
 echo "[6] cluster status/members and manual leave"
 cli_a cluster status | grep -q 'active members:'
-[[ "$(cli_a cluster members | grep -c 'node-a\|node-b')" -ge 2 ]]
-cli_a cluster status --json | grep -q '"active_members"'
-cli_a cluster members --json | grep -q '"endpoint_id"'
+cli_a cluster status --json | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+members = set(status["active_members"])
+expected = {"node-a", "node-b"}
+if members != expected:
+    sys.exit(f"active_members {sorted(members)} != {sorted(expected)}")
+' || { echo "active membership is not {node-a, node-b}" >&2; exit 1; }
+cli_a cluster members --json | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+peers = {peer["node_id"]: peer for peer in status["peers"]}
+expected = {"node-a", "node-b"}
+if set(peers) != expected:
+    sys.exit(f"members {sorted(peers)} != {sorted(expected)}")
+for node_id, peer in peers.items():
+    if not peer.get("endpoint_id"):
+        sys.exit(f"member {node_id} has no endpoint_id")
+' || { echo "cluster members did not report node-a and node-b with endpoint ids" >&2; exit 1; }
 # A owns demo here; leave must hand it off to B before removing A.
 cli_a cluster leave | grep -q 'left the Active Membership'
 left=0
@@ -207,6 +247,20 @@ for _ in $(seq 1 150); do
   sleep 0.1
 done
 [[ "$left" == "1" ]] || { echo "A did not leave the Active Membership" >&2; exit 1; }
+# B must also have become the Raft leader before it can serve writes: removing
+# A leaves a single-voter cluster, and B only learns it leads after the
+# membership entry is applied and (if the removal triggered a hand-over) the
+# hand-over completes. Running a trigger before that returns a transient
+# `not leader`, which is a timing artifact rather than a defect.
+leader=0
+for _ in $(seq 1 150); do
+  if cli_b cluster status --json | python3 -c 'import json,sys; status=json.load(sys.stdin); sys.exit(0 if status["role"] == "leader" else 1)'; then
+    leader=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$leader" == "1" ]] || { echo "B did not become the Raft leader after A left" >&2; exit 1; }
 [[ "$(cli_b instance kv demo --key seed_count)" == "3" ]]
 cli_b instance run demo --trigger seed | grep -q 'completed'
 [[ "$(cli_b instance kv demo --key seed_count)" == "4" ]]

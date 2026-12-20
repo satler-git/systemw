@@ -5,9 +5,49 @@ use std::time::Duration;
 
 use systemw_domain::{NodeId, NodeType};
 use systemw_runtime::RuntimeConfig;
+use systemw_runtime::kv::{
+    DEFAULT_CHECKPOINT_WARN_AFTER, DEFAULT_CHECKPOINT_WARN_WRITES, KvCheckpointPolicy,
+};
 
 /// Default ownership lease TTL used by the Phase 1 standalone control plane.
 pub const DEFAULT_LEASE_TTL_MICROS: u64 = 30_000_000;
+
+/// Default number of consecutive dynamic-alarm failures before the host stops
+/// applying the exponential backoff and falls back to a low-frequency retry
+/// (systemw.md §4.7).
+pub const DEFAULT_ALARM_MAX_RETRIES: u32 = 6;
+/// Default first alarm retry delay (systemw.md §4.7).
+pub const DEFAULT_ALARM_BACKOFF_BASE: Duration = Duration::from_secs(2);
+/// Default ceiling for the alarm retry delay (systemw.md §4.7).
+pub const DEFAULT_ALARM_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// Configurable dynamic-alarm retry policy (systemw.md §4.7).
+///
+/// The retry budget is `max_retries` consecutive failures; the delay before
+/// attempt `n` is `backoff_base * 2^(n-1)` clamped to `backoff_max`. Once the
+/// budget is exhausted the host does **not** stop permanently: it keeps
+/// retrying at `backoff_max` so a transient failure (for example an Extension
+/// that was briefly unavailable) recovers without re-applying the instance or
+/// restarting the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlarmConfig {
+    /// Consecutive failures before retries fall back to `backoff_max`.
+    pub max_retries: u32,
+    /// Delay before the first retry.
+    pub backoff_base: Duration,
+    /// Maximum delay between retries (also the post-exhaustion interval).
+    pub backoff_max: Duration,
+}
+
+impl Default for AlarmConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_ALARM_MAX_RETRIES,
+            backoff_base: DEFAULT_ALARM_BACKOFF_BASE,
+            backoff_max: DEFAULT_ALARM_BACKOFF_MAX,
+        }
+    }
+}
 
 /// Configuration for opening a [`crate::Node`].
 #[derive(Debug, Clone)]
@@ -22,6 +62,11 @@ pub struct NodeConfig {
     pub lease_ttl_micros: u64,
     /// Wasmtime engine policy (drain timeout, limits).
     pub runtime: RuntimeConfig,
+    /// Dynamic-alarm retry policy (systemw.md §4.7).
+    pub alarm: AlarmConfig,
+    /// Resident `simple` checkpoint-forgotten detection policy
+    /// (systemw.md §9).
+    pub checkpoint_policy: KvCheckpointPolicy,
 }
 
 impl NodeConfig {
@@ -33,6 +78,11 @@ impl NodeConfig {
             data_dir: data_dir.into(),
             lease_ttl_micros: DEFAULT_LEASE_TTL_MICROS,
             runtime: RuntimeConfig::default(),
+            alarm: AlarmConfig::default(),
+            checkpoint_policy: KvCheckpointPolicy {
+                warn_after: DEFAULT_CHECKPOINT_WARN_AFTER,
+                warn_writes: DEFAULT_CHECKPOINT_WARN_WRITES,
+            },
         }
     }
 
@@ -51,6 +101,18 @@ impl NodeConfig {
     /// Overrides runtime limits.
     pub fn with_runtime(mut self, runtime: RuntimeConfig) -> Self {
         self.runtime = runtime;
+        self
+    }
+
+    /// Overrides the dynamic-alarm retry policy.
+    pub fn with_alarm_config(mut self, alarm: AlarmConfig) -> Self {
+        self.alarm = alarm;
+        self
+    }
+
+    /// Overrides the resident `simple` checkpoint-forgotten detection policy.
+    pub fn with_checkpoint_policy(mut self, policy: KvCheckpointPolicy) -> Self {
+        self.checkpoint_policy = policy;
         self
     }
 

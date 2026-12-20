@@ -1,6 +1,6 @@
 [package]
 name = "systemw-harmion-sdk"
-description = "Guest-side Harmion extension SDK for systemw (Phase 2 scaffold)"
+description = "Guest-side Harmion extension SDK for systemw"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

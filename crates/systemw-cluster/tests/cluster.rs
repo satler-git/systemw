@@ -224,6 +224,29 @@ async fn node_with_options(
     max_skew_micros: u64,
     snapshot_logs: Option<u64>,
 ) -> Arc<ClusterNode> {
+    node_and_host(
+        name,
+        secret,
+        peer,
+        lease_ttl_micros,
+        max_skew_micros,
+        snapshot_logs,
+    )
+    .await
+    .0
+}
+
+/// Like [`node_with_options`], but also hands back the [`TestHost`] attached to
+/// the node so a test can inspect what the host was actually asked to do (for
+/// example whether an instance was really activated).
+async fn node_and_host(
+    name: &str,
+    secret: [u8; 32],
+    peer: Option<(&str, String, Vec<String>)>,
+    lease_ttl_micros: u64,
+    max_skew_micros: u64,
+    snapshot_logs: Option<u64>,
+) -> (Arc<ClusterNode>, Arc<TestHost>) {
     let dir = tempfile::tempdir().unwrap();
     // Keep the tempdir alive by leaking it for the duration of the test.
     let path = dir.keep();
@@ -245,8 +268,40 @@ async fn node_with_options(
     let cluster = ClusterNode::start(config).await.unwrap();
     let host = TestHost::new(name);
     host.cluster.set(Arc::clone(&cluster)).ok();
-    cluster.attach_host(host as Arc<dyn NodeHost>);
+    cluster.attach_host(Arc::clone(&host) as Arc<dyn NodeHost>);
+    (cluster, host)
+}
+
+/// Starts a node from an already-built config, so a test can restart it over
+/// the same data directory (and without rebuilding the peer list).
+async fn start_with_config(config: ClusterConfig, name: &str) -> Arc<ClusterNode> {
+    let cluster = ClusterNode::start(config).await.unwrap();
+    // Deliberately do *not* store the cluster back-reference in the host:
+    // `TestHost` would then hold an `Arc<ClusterNode>` while the node holds the
+    // host, so the node would never drop and its blob store lock would survive
+    // `shutdown`, making the restart below fail with "Database already open".
+    cluster.attach_host(TestHost::new(name) as Arc<dyn NodeHost>);
     cluster
+}
+
+/// Waits until every given node reports exactly `expected` Active members.
+async fn wait_for_membership(nodes: &[&Arc<ClusterNode>], expected: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let converged = nodes.iter().all(|node| {
+            node.active_membership()
+                .map(|members| members.len() == expected)
+                .unwrap_or(false)
+        });
+        if converged {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "membership did not converge to {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -427,6 +482,11 @@ async fn control_state_survives_node_restart() {
             .wait_until_leader(Duration::from_secs(10))
             .await
             .unwrap();
+        // `wait_until_leader` can return before the bootstrap membership entry
+        // is committed locally, and `ensure_initial_owner` fails closed on an
+        // empty Active set. Wait for the membership to be observable so this
+        // test is not flaky under load.
+        wait_for_membership(&[&cluster], 1).await;
         let committed = cluster
             .ensure_initial_owner(&instance, &node_id, UnixMicros::new(1))
             .await
@@ -716,6 +776,444 @@ async fn new_follower_receives_full_snapshot_after_log_purge() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamically_joined_nodes_reconverge_after_both_restart() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    // The domain node id is the Iroh endpoint id, as production uses, so the
+    // `endpoint_addr_from_id` fallback can resolve a voter by node id once the
+    // volatile peer directory is gone.
+    let node_a = NodeId::new(endpoint_a.clone()).unwrap();
+    let node_b = NodeId::new(endpoint_b.clone()).unwrap();
+    let dir_a = tempfile::tempdir().unwrap().keep();
+    let dir_b = tempfile::tempdir().unwrap().keep();
+    // No `--cluster-peer` entries: the only way either node learns the other is
+    // the dynamic join below. That is exactly what the restart has to survive.
+    let config_a = ClusterConfig::new(node_a.clone(), dir_a)
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret_a);
+    let config_b = ClusterConfig::new(node_b.clone(), dir_b)
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret_b);
+    let instance = InstanceId::parse("dynamic-restart").unwrap();
+
+    {
+        let a = start_with_config(config_a.clone(), &endpoint_a).await;
+        let b = start_with_config(config_b.clone(), &endpoint_b).await;
+        let a_addrs = a.direct_addrs();
+        let b_addrs = b.direct_addrs();
+        a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+        b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+        a.bootstrap().await.unwrap();
+        a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+        a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+            .await
+            .unwrap();
+        wait_for_membership(&[&a, &b], 2).await;
+        a.ensure_initial_owner(&instance, &node_a, UnixMicros::new(1))
+            .await
+            .unwrap();
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    // Both nodes restart from the same data dirs, still with no static peers.
+    // Raft remembers both as voters, so this checks that the durable membership
+    // and the state machine survive a full restart of the cluster.
+    let a = start_with_config(config_a, &endpoint_a).await;
+    let b = start_with_config(config_b, &endpoint_b).await;
+    // The restarted endpoints get fresh `127.0.0.1:0` ports, so the test
+    // re-supplies the current addresses (an operator's out-of-band address
+    // book). It cannot rely on `endpoint_addr_from_id` alone: the Raft
+    // `BasicNode` address is only the endpoint id, and with discovery disabled
+    // an id-only `EndpointAddr` carries no transport address, so Iroh refuses
+    // to dial it. See the report for the one-line src change that would make
+    // the pure fallback path work offline.
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    let leader = a.wait_for_leader(Duration::from_secs(20)).await.unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    // The follower can still reach the leader over the control ALPN and read
+    // the committed control state that was written before the restart.
+    let follower = if leader == node_a { &b } else { &a };
+    let seen = follower.read_control(&instance).await.unwrap();
+    assert_eq!(seen.map(|control| control.owner), Some(node_a.clone()));
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_node_stays_removed_after_the_leader_restarts() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let dir_a = tempfile::tempdir().unwrap().keep();
+    let config_a = ClusterConfig::new(node_a.clone(), dir_a)
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret_a);
+
+    let b = node("node-b", secret_b, None).await;
+    let a = start_with_config(config_a.clone(), "node-a").await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    a.remove_member(&node_b).await.unwrap();
+    wait_for_membership(&[&a], 1).await;
+    assert!(b.join(&node_a).await.is_err());
+
+    // Restart the leader. Its in-memory removed set is gone; before the A5 fix
+    // the set was empty here and B could re-join straight back into Active.
+    a.shutdown().await;
+    drop(a);
+    let a = start_with_config(config_a, "node-a").await;
+    let a_addrs = a.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.wait_for_leader(Duration::from_secs(15)).await.unwrap();
+    assert_eq!(a.active_membership().unwrap().len(), 1);
+
+    let error = b
+        .join(&node_a)
+        .await
+        .expect_err("a removed node must not re-join after the leader restarted");
+    assert!(
+        error.to_string().contains("removed"),
+        "the denial must come from the committed removed set, got: {error}"
+    );
+    assert_eq!(a.active_membership().unwrap().len(), 1);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Covers the retry path in `ClusterNode::join`: the caller retries when its
+/// reply is lost, so a second `join` from an already-Active node must succeed
+/// and must not disturb the membership. This is what makes the retry loop safe;
+/// it does not discriminate the leader-side short-circuit for an existing
+/// member (the underlying learner add / configuration change are themselves
+/// idempotent, and this test passes with that short-circuit removed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_an_existing_member_is_idempotent() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+
+    b.join(&node_a).await.unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    b.join(&node_a)
+        .await
+        .expect("a repeated join from an Active member must succeed");
+    wait_for_membership(&[&a, &b], 2).await;
+    assert_eq!(a.active_membership().unwrap().len(), 2);
+    assert_eq!(b.active_membership().unwrap().len(), 2);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Drives a handoff to the `Committed` stage without activating the target —
+/// exactly the state left behind when the target dies after the Commit.
+async fn commit_handoff_without_activation(
+    leader: &Arc<ClusterNode>,
+    instance: &InstanceId,
+    from: &NodeId,
+    to: &NodeId,
+) -> CommittedControl {
+    let observed = leader
+        .read_control_state(instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .committed()
+        .clone();
+    leader
+        .begin_handoff(instance, from, to, &observed, UnixMicros::new(10))
+        .await
+        .unwrap();
+    leader.finish_drain(instance, from).await.unwrap();
+    leader.stage_bundle(instance, to).await.unwrap();
+    leader.commit_handoff(instance, &observed).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_release_recovers_a_committed_handoff() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    // No handoff in progress: the recovery must refuse rather than move a
+    // healthy owner's instance.
+    let idle = InstanceId::parse("idle-instance").unwrap();
+    a.ensure_initial_owner(&idle, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    let error = a
+        .force_release_handoff(&idle, None)
+        .await
+        .expect_err("a missing handoff must be rejected");
+    assert!(error.to_string().contains("no handoff"), "got: {error}");
+
+    // A pre-Commit handoff is not a forced release: abort or wait instead.
+    let draining = InstanceId::parse("draining-instance").unwrap();
+    a.ensure_initial_owner(&draining, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    let observed = a
+        .read_control_state(&draining)
+        .await
+        .unwrap()
+        .unwrap()
+        .committed()
+        .clone();
+    a.begin_handoff(&draining, &node_a, &node_b, &observed, UnixMicros::new(10))
+        .await
+        .unwrap();
+    let error = a
+        .force_release_handoff(&draining, None)
+        .await
+        .expect_err("a pre-commit handoff must be rejected");
+    assert!(error.to_string().contains("not committed"), "got: {error}");
+    a.abort_handoff(&draining, &observed).await.unwrap();
+
+    // Committed but never activated because the target is gone. The recovery
+    // returns ownership to the source (the default choice) at a new epoch.
+    let stuck = InstanceId::parse("stuck-instance").unwrap();
+    a.ensure_initial_owner(&stuck, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    let committed = commit_handoff_without_activation(&a, &stuck, &node_a, &node_b).await;
+    assert_eq!(committed.owner, node_b);
+    assert_eq!(committed.epoch, Epoch::new(2).unwrap());
+
+    // The stuck handoff blocks removing the node it belongs to (the owner B or
+    // the source A); this is the deadlock the recovery path exists to break.
+    assert!(
+        a.remove_member(&node_b).await.is_err(),
+        "a node in a committed handoff must not be removable yet"
+    );
+
+    let released = a.force_release_handoff(&stuck, None).await.unwrap();
+    assert_eq!(released.owner, node_a, "the source is the default new owner");
+    assert_eq!(released.epoch, Epoch::new(3).unwrap());
+    let state = a.read_control_state(&stuck).await.unwrap().unwrap();
+    assert!(state.is_running_normally());
+    assert_eq!(state.committed().owner, node_a);
+    assert_eq!(state.committed().epoch, Epoch::new(3).unwrap());
+
+    // An explicit new owner is honoured.
+    let stuck_two = InstanceId::parse("stuck-two").unwrap();
+    a.ensure_initial_owner(&stuck_two, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    commit_handoff_without_activation(&a, &stuck_two, &node_a, &node_b).await;
+    let released = a
+        .force_release_handoff(&stuck_two, Some(node_b.clone()))
+        .await
+        .unwrap();
+    assert_eq!(released.owner, node_b);
+    assert_eq!(released.epoch, Epoch::new(3).unwrap());
+
+    // A target that is not an Active member is rejected.
+    let outside = NodeId::new("node-c").unwrap();
+    let stuck_three = InstanceId::parse("stuck-three").unwrap();
+    a.ensure_initial_owner(&stuck_three, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    commit_handoff_without_activation(&a, &stuck_three, &node_a, &node_b).await;
+    let error = a
+        .force_release_handoff(&stuck_three, Some(outside))
+        .await
+        .expect_err("a non-member new owner must be rejected");
+    assert!(error.to_string().contains("active member"), "got: {error}");
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// A forced release run from a node that is *not* the new owner must still
+/// start the instance on the new owner.
+///
+/// `ForceTakeover` clears the handoff, so the new owner's own recovery path can
+/// never recognise the instance as a stuck handoff: if the releasing node only
+/// moved ownership and walked away, the committed state would claim the new
+/// owner has the instance while its host was never told to start it. The
+/// regression is that `activate_forced_owner` ignored an owner other than
+/// itself, so `state.active` on the new owner stayed empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_release_from_a_non_owner_activates_the_new_owner() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+
+    // Keep B's host so the test can observe the actual activation, not just the
+    // committed control state.
+    let (a, _host_a) = node_and_host("node-a", secret_a, None, 30_000_000, 1_000_000, None).await;
+    let (b, host_b) = node_and_host("node-b", secret_b, None, 30_000_000, 1_000_000, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    let instance = InstanceId::parse("forced-owner").unwrap();
+    a.ensure_initial_owner(&instance, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+
+    // A -> B handoff driven to `Committed` without activating: B owns the
+    // instance in the control plane but has never run it.
+    let committed = commit_handoff_without_activation(&a, &instance, &node_a, &node_b).await;
+    assert_eq!(committed.owner, node_b);
+    assert_eq!(committed.epoch, Epoch::new(2).unwrap());
+    assert!(
+        host_b.state.lock().unwrap().active.get(&instance).is_none(),
+        "the handoff target must not be active before the forced release"
+    );
+
+    // Force the release from A. A is the leader (so it can propose
+    // `ForceTakeover`) but is deliberately *not* the new owner: the default
+    // would return the instance to the handoff source A, so B is named
+    // explicitly. A must therefore tell B to activate.
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    let released = a
+        .force_release_handoff(&instance, Some(node_b.clone()))
+        .await
+        .unwrap();
+    assert_eq!(released.owner, node_b);
+    assert_eq!(released.epoch, Epoch::new(3).unwrap());
+
+    // The decisive assertion: B really ran `activate_instance` at the new
+    // epoch. Before the fix A returned success without contacting B, so B's
+    // `active` map stayed empty while the committed state named B as owner.
+    let active = host_b.state.lock().unwrap().active.get(&instance).copied();
+    assert_eq!(
+        active,
+        Some(Epoch::new(3).unwrap()),
+        "the new owner B must have been told to activate the instance"
+    );
+
+    let state = a.read_control_state(&instance).await.unwrap().unwrap();
+    assert!(state.is_running_normally());
+    assert_eq!(state.committed().owner, node_b);
+    assert_eq!(state.committed().epoch, Epoch::new(3).unwrap());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remove_member_ignores_an_unrelated_handoff() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let c = node("node-c", secret_c, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    let c_addrs = c.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    a.register_peer(&node_c, &endpoint_c, &c_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    c.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    a.add_member(node_c.clone(), &endpoint_c, &c_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b, &c], 3).await;
+
+    // Put an instance into an in-progress A -> B handoff.
+    let instance = InstanceId::parse("handoff-on-ab").unwrap();
+    a.ensure_initial_owner(&instance, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    let observed = a
+        .read_control_state(&instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .committed()
+        .clone();
+    a.begin_handoff(&instance, &node_a, &node_b, &observed, UnixMicros::new(10))
+        .await
+        .unwrap();
+
+    // C is not part of that handoff, so it must still be removable. Before the
+    // guard relaxation, any in-progress handoff blocked every membership
+    // change, which is what made a lost target unrecoverable.
+    a.remove_member(&node_c).await.unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
 
     a.shutdown().await;
     b.shutdown().await;

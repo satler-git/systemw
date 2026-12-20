@@ -27,8 +27,8 @@ use crate::raft::{
     WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
 };
 use crate::transport::{
-    ALPN_CONTROL, ALPN_HTTP, ALPN_STATE, PeerDirectory, Transport, WireReply, endpoint_addr,
-    ok_reply, read_frame, write_frame,
+    ALPN_CONTROL, ALPN_HTTP, ALPN_STATE, PeerDirectory, RPC_TIMEOUT, Transport, WireReply,
+    encode_node_addr, endpoint_addr, ok_reply, read_frame, write_frame,
 };
 use crate::{ClusterError, ControlPlane};
 
@@ -50,6 +50,13 @@ pub struct ClusterConfig {
     pub max_skew_micros: u64,
     /// Maximum time a proxy holds a request during a handoff.
     pub proxy_hold_timeout: Duration,
+    /// Overall budget for `ClusterNode::join`.
+    ///
+    /// A join is one long leader-side operation (learner add, blocking
+    /// catch-up, configuration change), so it is retried within this budget
+    /// rather than failing on the first RPC timeout: a transiently slow leader
+    /// must not leave a node permanently unable to start.
+    pub join_timeout: Duration,
     /// Static peer list.
     pub peers: Vec<PeerConfig>,
     /// Optional fixed Iroh secret key (32 bytes). When absent a key is
@@ -81,6 +88,7 @@ impl ClusterConfig {
             lease_ttl_micros: 30_000_000,
             max_skew_micros: 1_000_000,
             proxy_hold_timeout: Duration::from_secs(5),
+            join_timeout: Duration::from_secs(90),
             peers: Vec::new(),
             secret_key: None,
             snapshot_logs: None,
@@ -114,6 +122,12 @@ impl ClusterConfig {
     /// Sets the proxy hold timeout.
     pub fn with_proxy_hold_timeout(mut self, timeout: Duration) -> Self {
         self.proxy_hold_timeout = timeout;
+        self
+    }
+
+    /// Sets the overall budget for [`ClusterNode::join`].
+    pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
+        self.join_timeout = timeout;
         self
     }
 
@@ -158,12 +172,20 @@ pub fn generate_secret_key() -> [u8; 32] {
     SecretKey::generate().to_bytes()
 }
 
-fn now_micros() -> UnixMicros {
-    let micros = std::time::SystemTime::now()
+/// Reads the local wall clock as control-plane-relative microseconds.
+///
+/// A clock error is **not** silently mapped to zero: `lease_valid_at(0)` is
+/// always true, so treating "unknown time" as the Unix epoch would disable the
+/// owner's self-fencing and let an expired owner keep executing. Callers must
+/// decide explicitly; every execution gate treats the error as "not
+/// executable".
+fn try_now_micros() -> Result<UnixMicros, ClusterError> {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0);
-    UnixMicros::new(micros)
+        .map(|d| UnixMicros::new(d.as_micros().min(u128::from(u64::MAX)) as u64))
+        .map_err(|error| {
+            ClusterError::InvalidState(format!("local clock is before the Unix epoch: {error}"))
+        })
 }
 
 fn load_or_create_key(config: &ClusterConfig) -> Result<[u8; 32], ClusterError> {
@@ -369,6 +391,12 @@ pub(crate) enum ControlRequest {
         instance: InstanceId,
         target: Option<NodeId>,
     },
+    /// Operator-forced release of a `Committed` handoff, forwarded to the
+    /// leader (the only node allowed to propose `ForceTakeover`).
+    ForceRelease {
+        instance: InstanceId,
+        target: Option<NodeId>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,9 +435,6 @@ pub struct ClusterNode {
     raft: Raft<TypeConfig, StateMachineStore>,
     state_machine: StateMachineStore,
     handler: RwLock<Option<Arc<dyn NodeHost>>>,
-    /// Nodes explicitly removed from the Active Membership. They may not
-    /// re-join via the Join RPC without an explicit add_member operation.
-    removed: RwLock<BTreeSet<String>>,
     /// Handoffs currently executing in this process (for crash-recovery
     /// distinction by node maintenance).
     local_handoffs: RwLock<BTreeSet<String>>,
@@ -499,7 +524,6 @@ impl ClusterNode {
             raft,
             state_machine,
             handler: RwLock::new(None),
-            removed: RwLock::new(BTreeSet::new()),
             local_handoffs: RwLock::new(BTreeSet::new()),
         });
         let weak = Arc::downgrade(&node);
@@ -600,6 +624,19 @@ impl ClusterNode {
             | Cmd::Activate { instance, .. }
             | Cmd::AbortHandoff { instance, .. }
             | Cmd::Takeover { instance, .. } => instance,
+            // Membership commands and the forced handoff release carry no
+            // instance (or are leader-only) and are never legitimate as a
+            // *forwarded* write: the leader's own membership/recovery path is
+            // the only proposer. Rejecting them explicitly keeps a future
+            // `ControlCommand` from silently gaining a wildcard fallback.
+            Cmd::RemoveMember { .. }
+            | Cmd::ReinstateMember { .. }
+            | Cmd::ForceTakeover { .. } => {
+                return Err(
+                    "membership and forced-release commands must be proposed by the Raft leader"
+                        .to_owned(),
+                );
+            }
         };
         match command {
             Cmd::EnsureInitialOwner { owner, .. } => {
@@ -649,6 +686,12 @@ impl ClusterNode {
                 handoff.is_some_and(|h| h.to == *to && h.to == *remote)
                     || (handoff.is_none() && state.committed().owner == *to)
             }
+            // Unreachable: membership and forced-release commands return above.
+            // Kept explicit and fail-closed so a future variant cannot inherit
+            // an allow.
+            Cmd::RemoveMember { .. }
+            | Cmd::ReinstateMember { .. }
+            | Cmd::ForceTakeover { .. } => false,
         };
         if allowed {
             Ok(())
@@ -697,11 +740,18 @@ impl ClusterNode {
             .map(|addr| addr.id.to_string())
     }
 
-    fn is_removed(&self, node_id: &NodeId) -> bool {
-        self.removed
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(node_id.as_str())
+    /// Whether `node_id` is in the committed removed set.
+    ///
+    /// The caller must be the Raft leader. The read is linearizable so a
+    /// freshly elected leader cannot answer from a state machine that has not
+    /// yet applied a removal entry already present in its log — otherwise a
+    /// removed node could slip through the window right after a leader change.
+    async fn is_removed_committed(&self, node_id: &NodeId) -> Result<bool, ClusterError> {
+        self.raft
+            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .await
+            .map_err(|error| ClusterError::Unavailable(error.to_string()))?;
+        Ok(self.state_machine.is_removed(node_id.as_str()))
     }
 
     /// Initialises a single-node Raft cluster if this node is pristine.
@@ -720,7 +770,14 @@ impl ClusterNode {
             let mut members = BTreeMap::new();
             members.insert(
                 raft_id(&self.node_id),
-                BasicNode::new(self.endpoint.id().to_string()),
+                // Carry the direct addresses too: Raft persists this with the
+                // voter set, and it is the only address information that
+                // survives a restart of a dynamically joined peer (see
+                // `encode_node_addr`).
+                BasicNode::new(encode_node_addr(
+                    &self.endpoint.id().to_string(),
+                    &self.direct_addrs(),
+                )),
             );
             self.raft
                 .initialize(members)
@@ -764,14 +821,25 @@ impl ClusterNode {
     }
 
     /// Current committed Raft membership as an [`ActiveMembership`].
+    ///
+    /// Every voter id must be a valid domain [`NodeId`]. An unparseable id is
+    /// reported as an error rather than dropped: this set is the denominator
+    /// for strict-replication quorum (`needed = total / 2`), so silently
+    /// shrinking it would weaken the majority requirement.
     pub fn active_membership(&self) -> Result<ActiveMembership, ClusterError> {
         let metrics = self.raft.metrics();
         let guard = metrics.borrow_watched();
         let membership = guard.committed_membership_config.membership();
         let voters = membership
             .voter_ids()
-            .filter_map(|id| NodeId::new(id).ok())
-            .collect::<Vec<_>>();
+            .map(|id| {
+                NodeId::new(id.clone()).map_err(|error| {
+                    ClusterError::InvalidState(format!(
+                        "committed raft voter id `{id}` is not a valid node id: {error}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         ActiveMembership::new(voters).map_err(|error| ClusterError::InvalidState(error.to_string()))
     }
 
@@ -824,18 +892,29 @@ impl ClusterNode {
         }
     }
 
-    fn stamp_and_configure(&self, command: &mut ControlCommand) {
-        command.stamp_control_now(now_micros());
-        if let Ok(active) = self.active_membership() {
-            command.set_active(active);
-        }
+    /// Stamps the authoritative control-plane time and Active snapshot on a
+    /// command before it is proposed.
+    ///
+    /// Fails closed: if either the local clock or the committed membership
+    /// cannot be read, the command is **not** proposed. Proposing with a
+    /// missing membership would let the wire-supplied `active` set (chosen by
+    /// the forwarding node) act as the authorization input, and proposing with
+    /// a zero timestamp would compute a lease deadline from the Unix epoch.
+    fn stamp_and_configure(&self, command: &mut ControlCommand) -> Result<(), ClusterError> {
+        let now = try_now_micros()?;
+        let active = self.active_membership()?;
+        command.stamp_control_now(now);
+        command.set_active(active);
+        Ok(())
     }
 
     async fn propose_local(&self, mut command: ControlCommand) -> ForwardWriteOutcome {
         if !self.raft.is_leader() {
             return ForwardWriteOutcome::NotLeader(self.raft.current_leader().await);
         }
-        self.stamp_and_configure(&mut command);
+        if let Err(error) = self.stamp_and_configure(&mut command) {
+            return ForwardWriteOutcome::Failed(error.to_string());
+        }
         match self.raft.client_write(command).await {
             Ok(response) => ForwardWriteOutcome::Applied(response.data),
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(forward))) => {
@@ -962,10 +1041,6 @@ impl ClusterNode {
         direct_addrs: &[String],
     ) -> Result<(), ClusterError> {
         self.register_peer_compatible(&node_id, endpoint_id, direct_addrs)?;
-        self.removed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(node_id.as_str());
         let request = JoinRequest {
             node_id,
             endpoint_id: endpoint_id.to_owned(),
@@ -1005,15 +1080,28 @@ impl ClusterNode {
             &request.endpoint_id,
             &request.direct_addrs,
         )?;
-        self.removed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request.node_id.as_str());
+        // Clear any committed removal mark *before* the configuration change.
+        // An explicit re-add is an operator decision and must take effect even
+        // if `change_membership` then fails: the only residue of a failure is a
+        // node that is no longer marked removed but is still not a voter, which
+        // is exactly the state the operator asked for and which a retry (or a
+        // normal `Join`) can complete. Clearing it after the change instead
+        // would leave a member that can never re-join if the clear failed.
+        self.propose(ControlCommand::ReinstateMember {
+            node_id: request.node_id.clone(),
+        })
+        .await?;
         let target = raft_id(&request.node_id);
         self.raft
             .add_learner(
                 target.clone(),
-                BasicNode::new(request.endpoint_id.clone()),
+                // Persist the joiner's direct addresses with its voter entry so
+                // a restart can reach it without `--cluster-peer` and without
+                // Iroh discovery (see `encode_node_addr`).
+                BasicNode::new(encode_node_addr(
+                    &request.endpoint_id,
+                    &request.direct_addrs,
+                )),
                 true,
             )
             .await
@@ -1075,9 +1163,14 @@ impl ClusterNode {
             .map_err(|error| ClusterError::Unavailable(error.to_string()))?;
         for instance in self.state_machine.instances() {
             if let Some(state) = self.state_machine.control_state(&instance) {
-                if state.handoff().is_some() {
+                // Only a handoff this node is a party to blocks its removal.
+                // An unrelated instance's in-progress handoff must not stop an
+                // operator from removing a different node.
+                if let Some(handoff) = state.handoff()
+                    && (handoff.from == *node_id || handoff.to == *node_id)
+                {
                     return Err(ClusterError::InvalidState(format!(
-                        "instance `{instance}` has a handoff in progress; finish it before changing membership"
+                        "node `{node_id}` is part of the handoff in progress for instance `{instance}`; finish or force-release it before changing membership"
                     )));
                 }
                 if state.committed().owner == *node_id {
@@ -1099,14 +1192,25 @@ impl ClusterNode {
                 "cannot remove the last Active member".to_owned(),
             ));
         }
+        // Commit the removal mark to the replicated state machine *before*
+        // changing Raft membership. The order is fail-closed:
+        //  * Removing the voter first would open a window — until the mark
+        //    committed — in which the node is no longer a voter but not yet
+        //    denied, so it could `Join` straight back. A crash or a failed
+        //    proposal in that window is exactly the bug this mark prevents.
+        //  * Committing the mark first means the only residue of a later
+        //    failure is a node that is still a voter but is marked removed.
+        //    That is fail-closed (it can never re-join) and repairable: the
+        //    operator re-runs `remove_member`, which is idempotent, or
+        //    explicitly re-adds the node.
+        self.propose(ControlCommand::RemoveMember {
+            node_id: node_id.clone(),
+        })
+        .await?;
         self.raft
             .change_membership(voters, false)
             .await
             .map_err(|error| ClusterError::Unavailable(format!("change_membership: {error}")))?;
-        self.removed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(node_id.as_str().to_owned());
         Ok(())
     }
 
@@ -1119,11 +1223,46 @@ impl ClusterNode {
             endpoint_id: self.endpoint_id(),
             direct_addrs: self.direct_addrs(),
         };
-        let response: JoinResponse = self
-            .transport
-            .call(leader, ALPN_CONTROL, &ControlRequest::Join(request))
-            .await
-            .map_err(ClusterError::from)?;
+        // The leader's work for one `Join` (learner add, blocking catch-up,
+        // configuration change) can outlast the default RPC budget on a loaded
+        // host or with a large log to replicate. Retry within a bounded budget
+        // instead of leaving this node unable to start: the leader-side handler
+        // is idempotent for a node that is already a member, so a retry after a
+        // lost reply is safe.
+        let deadline = tokio::time::Instant::now() + self.config.join_timeout;
+        let rpc_timeout = RPC_TIMEOUT.max(Duration::from_secs(30));
+        let mut attempts: u32 = 0;
+        let response: JoinResponse = loop {
+            attempts += 1;
+            match self
+                .transport
+                .call_with_timeout(
+                    leader,
+                    None,
+                    ALPN_CONTROL,
+                    &ControlRequest::Join(request.clone()),
+                    rpc_timeout,
+                )
+                .await
+            {
+                Ok(response) => break response,
+                Err(error) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(ClusterError::Unavailable(format!(
+                            "join with `{leader}` failed after {attempts} attempts within {:?}: {}",
+                            self.config.join_timeout, error.message
+                        )));
+                    }
+                    tracing::warn!(
+                        leader = %leader,
+                        attempt = attempts,
+                        error = %error.message,
+                        "cluster join attempt failed; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
         for member in response.peers {
             self.register_peer(&member.node_id, &member.endpoint_id, &member.direct_addrs)?;
         }
@@ -1248,7 +1387,7 @@ impl ClusterNode {
                 ));
             }
             observed = fresh.committed().clone();
-            let local_now = now_micros();
+            let local_now = try_now_micros()?;
             match self
                 .begin_handoff(instance, &source, &target_node, &observed, local_now)
                 .await
@@ -1357,6 +1496,166 @@ impl ClusterNode {
             );
         }
         Ok(committed)
+    }
+
+    /// Operator-forced release of a `Committed` handoff whose target is lost.
+    ///
+    /// Once a handoff committed, only the target can clear it by activating.
+    /// If the target is permanently gone, the instance can neither start nor be
+    /// handed off, and the dead node cannot even be removed from the Active
+    /// set. This commits [`ControlCommand::ForceTakeover`], which deliberately
+    /// skips the lease/skew guard (the operator confirmed the target is lost)
+    /// and advances the epoch so a returning target is fenced.
+    ///
+    /// `new_owner` defaults to the handoff source, falling back to any Active
+    /// member other than the lost target.
+    pub async fn force_release_handoff(
+        &self,
+        instance: &InstanceId,
+        new_owner: Option<NodeId>,
+    ) -> Result<CommittedControl, ClusterError> {
+        // `ForceTakeover` is leader-only (like the membership commands), so a
+        // follower forwards the request to the leader rather than proposing it
+        // as a forwarded write, which the leader rejects by design.
+        if self.raft.is_leader() {
+            return self.force_release_handoff_local(instance, new_owner).await;
+        }
+        let leader = self.wait_for_leader(Duration::from_secs(5)).await?;
+        let committed = self
+            .transport
+            .call::<_, CommittedControl>(
+                &leader,
+                ALPN_CONTROL,
+                &ControlRequest::ForceRelease {
+                    instance: instance.clone(),
+                    target: new_owner,
+                },
+            )
+            .await
+            .map_err(ClusterError::from)?;
+        self.activate_forced_owner(instance, &committed).await?;
+        Ok(committed)
+    }
+
+    /// Leader-local implementation of [`Self::force_release_handoff`].
+    async fn force_release_handoff_local(
+        &self,
+        instance: &InstanceId,
+        new_owner: Option<NodeId>,
+    ) -> Result<CommittedControl, ClusterError> {
+        if !self.raft.is_leader() {
+            return Err(ClusterError::Unavailable(
+                "only the Raft leader can force-release a committed handoff".to_owned(),
+            ));
+        }
+        let state = self
+            .read_state_linearizable(instance)
+            .await?
+            .ok_or_else(|| ClusterError::NotFound(instance.clone()))?;
+        let handoff = state
+            .handoff()
+            .cloned()
+            .ok_or_else(|| ClusterError::InvalidState("no handoff in progress".to_owned()))?;
+        if handoff.stage != systemw_domain::HandoffStage::Committed {
+            return Err(ClusterError::InvalidState(
+                "handoff is not committed; abort or wait for it instead".to_owned(),
+            ));
+        }
+        let active = self.active_membership()?;
+        let chosen = match new_owner {
+            Some(node) => {
+                if !active.contains(&node) {
+                    return Err(ClusterError::InvalidState(format!(
+                        "node `{node}` is not an active member"
+                    )));
+                }
+                node
+            }
+            None => {
+                // Prefer the original owner: it already holds the instance's
+                // package and state, so recovery needs no re-staging. Fall
+                // back to any Active member that is not the lost target.
+                if active.contains(&handoff.from) {
+                    handoff.from.clone()
+                } else {
+                    active
+                        .iter()
+                        .find(|node| **node != handoff.to)
+                        .cloned()
+                        .ok_or_else(|| {
+                            ClusterError::InvalidState(
+                                "no eligible new owner for the forced release".to_owned(),
+                            )
+                        })?
+                }
+            }
+        };
+        let observed = state.committed().clone();
+        let reply = self
+            .propose(ControlCommand::ForceTakeover {
+                instance: instance.clone(),
+                new_owner: chosen,
+                active,
+                observed,
+                control_now: UnixMicros::ZERO,
+                lease_ttl_micros: self.config.lease_ttl_micros,
+            })
+            .await?;
+        let committed = match reply {
+            ControlReply::Committed(committed) => committed,
+            _ => {
+                return Err(ClusterError::InvalidState(
+                    "unexpected reply for force_release_handoff".to_owned(),
+                ));
+            }
+        };
+        self.activate_forced_owner(instance, &committed).await?;
+        Ok(committed)
+    }
+
+    /// Activates `instance` on its new owner after a forced release.
+    ///
+    /// A forced release clears the handoff, so the new owner's maintenance loop
+    /// cannot recognise the instance as a stuck handoff: its `stopped` flag
+    /// (set by the original source's `release_instance`) would never be
+    /// cleared and the instance would stay down. The releasing node therefore
+    /// has to tell the new owner to start, exactly as the graceful-handoff path
+    /// does after Commit.
+    ///
+    /// Only the new owner may start the instance, so when this node is not the
+    /// owner it asks the owner to start it over the control ALPN. A failed
+    /// activation is reported as an error naming that node, because ownership
+    /// has already moved and the operator needs to know the instance is still
+    /// down.
+    async fn activate_forced_owner(
+        &self,
+        instance: &InstanceId,
+        committed: &CommittedControl,
+    ) -> Result<(), ClusterError> {
+        let host = self.host_handle()?;
+        if committed.owner == self.node_id {
+            return host
+                .activate_instance(instance, committed.clone(), false)
+                .await
+                .map_err(ClusterError::Rejected);
+        }
+        self.transport
+            .call::<_, ()>(
+                &committed.owner,
+                ALPN_CONTROL,
+                &ControlRequest::Activate {
+                    instance: instance.clone(),
+                    committed: committed.clone(),
+                    from_handoff: false,
+                },
+            )
+            .await
+            .map_err(|error| {
+                ClusterError::Unavailable(format!(
+                    "ownership force-released to `{}` but activating it failed: {}",
+                    committed.owner, error.message
+                ))
+            })
     }
 
     /// Requests a graceful handoff; when this node is not the current owner
@@ -1683,7 +1982,11 @@ impl ClusterNode {
         if !active.contains(&self.node_id) {
             return Ok(None);
         }
-        let local_now = now_micros();
+        // An unreadable local clock means we cannot prove the old lease has
+        // expired, so no takeover is attempted (fail closed).
+        let Ok(local_now) = try_now_micros() else {
+            return Ok(None);
+        };
         if !committed.takeover_allowed_at(local_now, self.config.max_skew_micros) {
             return Ok(None);
         }
@@ -2089,7 +2392,13 @@ async fn dispatch_proxy(
             "instance `{instance}` has no committed owner"
         )));
     };
-    let local_now = now_micros();
+    // An unreadable local clock must not be treated as "lease valid": refuse
+    // to serve the proxy request locally rather than risk double execution.
+    let Ok(local_now) = try_now_micros() else {
+        return Ok(ProxyRouteResult::NotOwner {
+            owner: Some(state.committed().owner.clone()),
+        });
+    };
     if state.handoff().is_none() && state.can_execute(&node.node_id, local_now) {
         let host = node.host_handle()?;
         return match host.handle_proxy(request).await {
@@ -2149,10 +2458,23 @@ async fn dispatch_control(
     remote: &NodeId,
     request: ControlRequest,
 ) -> WireReply {
-    let allow_non_member = matches!(
-        request,
-        ControlRequest::Join(_) | ControlRequest::ClusterStatus
-    );
+    // A Raft RPC must be accepted from whichever node Raft itself currently
+    // considers the leader, even once that node is no longer a committed voter.
+    // Removing the current leader from the membership makes it hand leadership
+    // over, and that hand-over is itself a Raft RPC (`TransferLeader`).
+    // Rejecting it leaves the survivors without a leader until an election
+    // timeout, which makes `cluster leave` / `remove_member` look like a hang
+    // (and is what `acceptance-phase3.sh` step [6] was hitting).
+    //
+    // This stays narrow: the caller must be the leader *this* node believes in,
+    // which is local Raft state rather than anything the caller can assert.
+    let allow_non_member = match &request {
+        ControlRequest::Join(_) | ControlRequest::ClusterStatus => true,
+        ControlRequest::Raft(_) => {
+            node.raft.current_leader().await.as_deref() == Some(remote.as_str())
+        }
+        _ => false,
+    };
     if !allow_non_member && !node.peer_is_member(remote) {
         return WireReply::Err(format!("node `{remote}` is not an Active member"));
     }
@@ -2228,13 +2550,24 @@ async fn dispatch_control(
         } => {
             match node.read_state_linearizable(&instance).await {
                 Ok(Some(state)) => {
+                    // The handoff source/target may activate, and so may the
+                    // node the control plane currently considers the leader:
+                    // after an operator-forced release (`ForceTakeover`) the
+                    // handoff is already cleared, and the leader that proposed
+                    // the release is the node telling the new owner to start.
+                    // Without this, a forced release initiated from a third
+                    // node would move ownership but leave the instance stopped.
+                    let is_current_leader = node.raft.current_leader().await.as_deref()
+                        == Some(remote.as_str());
                     let allowed = state
                         .handoff()
                         .is_some_and(|h| h.from == *remote || h.to == *remote)
-                        || state.committed().owner == *remote;
+                        || state.committed().owner == *remote
+                        || is_current_leader;
                     if !allowed {
                         return WireReply::Err(
-                            "Activate must come from the handoff source or target".to_owned(),
+                            "Activate must come from the handoff source or target, the committed owner, or the current leader"
+                                .to_owned(),
                         );
                     }
                 }
@@ -2339,6 +2672,15 @@ async fn dispatch_control(
                 Err(error) => WireReply::Err(error.to_string()),
             }
         }
+        ControlRequest::ForceRelease { instance, target } => {
+            if !node.raft.is_leader() {
+                return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            match node.force_release_handoff_local(&instance, target).await {
+                Ok(committed) => ok_reply(&committed),
+                Err(error) => WireReply::Err(error.to_string()),
+            }
+        }
         ControlRequest::ReplicateSnapshot {
             instance,
             epoch,
@@ -2384,13 +2726,50 @@ async fn dispatch_control(
                     "Join endpoint id must match the registered endpoint".to_owned(),
                 );
             }
-            if node.is_removed(remote) {
-                return WireReply::Err(
-                    "removed node must be re-added explicitly before joining".to_owned(),
-                );
-            }
             if !node.raft.is_leader() {
                 return WireReply::NotLeader(node.raft.current_leader().await);
+            }
+            // The denial is read from the replicated, committed state machine —
+            // not from process memory — so it holds after a leader change or a
+            // restart. The leader check comes first: a follower cannot answer
+            // from a state machine that may lag the committed log.
+            match node.is_removed_committed(remote).await {
+                Ok(true) => {
+                    return WireReply::Err(
+                        "removed node must be re-added explicitly before joining".to_owned(),
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => return WireReply::Err(error.to_string()),
+            }
+            // Short-circuit for a node that is already an Active member: the
+            // caller retries `join` when its reply is lost, and answering
+            // straight away skips a redundant learner add plus configuration
+            // change on every retry. (The underlying operations are already
+            // idempotent — verified by `joining_an_existing_member_is_idempotent`,
+            // which also passes with this short-circuit removed — so this is a
+            // cost optimisation, not a correctness requirement.)
+            if node.peer_is_member(remote) {
+                return ok_reply(&JoinResponse {
+                    peers: node
+                        .transport
+                        .peers
+                        .all()
+                        .into_iter()
+                        .map(|(node_id, addr)| MemberInfo {
+                            node_id,
+                            endpoint_id: addr.id.to_string(),
+                            direct_addrs: addr
+                                .addrs
+                                .iter()
+                                .filter_map(|a| match a {
+                                    iroh::TransportAddr::Ip(socket) => Some(socket.to_string()),
+                                    _ => None,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                });
             }
             match node.add_member_local(request).await {
                 Ok(()) => {
@@ -2505,6 +2884,13 @@ mod wire_tests {
             kv_seq: 1,
             delta: WireKvDelta::from(&delta),
             alarm: None,
+        };
+        let bytes = bincode::serialize(&req).unwrap();
+        let _: ControlRequest = bincode::deserialize(&bytes).unwrap();
+
+        let req = ControlRequest::ForceRelease {
+            instance: InstanceId::parse("demo").unwrap(),
+            target: Some(NodeId::new("node-b").unwrap()),
         };
         let bytes = bincode::serialize(&req).unwrap();
         let _: ControlRequest = bincode::deserialize(&bytes).unwrap();

@@ -25,18 +25,26 @@
 //! daemon to execute build commands. Artifact bytes are uploaded through
 //! `PutBlob`, followed by exactly `size_bytes` raw bytes on the same
 //! connection (the same raw-payload framing as `SecretSet`).
+//!
+//! ## Extension operations
+//!
+//! Extension-specific operations are not part of this schema. The core carries
+//! them opaquely in [`AdminRequest::ExtensionCall`] /
+//! [`AdminResponse::ExtensionResult`]: an Extension id, an operation name, and
+//! an optional JSON payload that the Extension itself defines and interprets.
+//! Adding an Extension therefore never changes this contract.
 
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use systemw_domain::{AppId, ConsistencyPolicy, InstanceId, NodeId, TriggerName};
+use systemw_domain::{AppId, ConsistencyPolicy, Epoch, InstanceId, NodeId, TriggerName};
 
 use crate::capability::ApprovalDiff;
 use crate::digest::{BlobId, ContentDigest};
 
 /// Management API protocol version reported in envelopes and status replies.
-pub const ADMIN_PROTOCOL_VERSION: u32 = 3;
+pub const ADMIN_PROTOCOL_VERSION: u32 = 4;
 
 /// Maximum accepted JSON line frame on the local control socket.
 pub const MAX_ADMIN_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -88,12 +96,17 @@ impl AdminError {
         }
     }
 
-    /// Operation exists in the schema but is not implemented yet.
-    pub fn not_implemented(operation: &str) -> Self {
-        Self::new(
-            "not_implemented",
-            format!("`{operation}` is not implemented in this scaffold yet"),
-        )
+    /// Creates an error from a machine-readable code supplied by the producer
+    /// (for example an Extension's stable health code), never parsed out of
+    /// `message`.
+    ///
+    /// The code is normalized to the `lower_snake_case` shape the CLI relies
+    /// on; an empty or malformed code falls back to `internal` so the
+    /// machine-readable field is always a usable identifier.
+    pub fn from_stable_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        let code = normalize_error_code(&code);
+        Self::new(code, message)
     }
 
     /// Request could not be decoded or failed validation.
@@ -112,6 +125,21 @@ impl AdminError {
     /// Unexpected server-side failure.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new("internal", message)
+    }
+}
+
+/// Normalizes a producer-supplied error code to the stable `[a-z0-9_]`
+/// identifier shape, falling back to `internal` when it is unusable.
+fn normalize_error_code(code: &str) -> String {
+    let code = code.trim();
+    if !code.is_empty()
+        && code
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    {
+        code.to_owned()
+    } else {
+        "internal".to_owned()
     }
 }
 
@@ -219,7 +247,7 @@ pub enum AdminRequest {
     Ping,
     /// Node identity, version, and registered extensions.
     NodeStatus,
-    /// List running instances (empty in the scaffold).
+    /// List the instances known to this node.
     InstancePs,
     /// Dry-run an `instance.toml` and display the Capability diff/fingerprint.
     PlanInstance {
@@ -262,6 +290,17 @@ pub enum AdminRequest {
     StopInstance {
         /// Target instance.
         instance: InstanceId,
+    },
+    /// Force-release a `Committed` handoff whose target is lost.
+    ///
+    /// Unlike `StopInstance` this changes ownership: it clears a handoff that
+    /// committed but whose target can no longer activate, returning ownership
+    /// to a live node (the handoff source by default) at a new epoch.
+    ForceReleaseInstance {
+        /// Target instance.
+        instance: InstanceId,
+        /// New owner; `None` prefers the handoff source.
+        target: Option<NodeId>,
     },
     /// Fetch recent log entries (bounded, non-following).
     InstanceLogs {
@@ -310,27 +349,25 @@ pub enum AdminRequest {
         /// Secret name.
         name: String,
     },
-    /// Query node-local Harmion extension health and pending connection.
-    HarmionStatus,
-    /// Import a local Harmion connection and begin owner-approval connect flow.
-    HarmionConnectStart {
-        /// Harmion `connection.json` contents.
-        connection_json: String,
-        /// Optional OAuth root certificate in PEM form.
-        oauth_root_pem: Option<String>,
-        /// Loopback HTTP redirect URI for the connection offer.
-        redirect_uri: String,
-        /// Start a new request even when an unexpired pending request exists.
-        force_new: bool,
-    },
-    /// Poll the pending Harmion connection request.
-    HarmionConnectPoll,
-    /// Complete an approved Harmion connection and store tokens encrypted.
-    HarmionConnectComplete,
     /// Show cluster role, leader, Active Membership and known peers.
     ClusterStatus,
     /// Hand off owned instances and leave the Active Membership.
     ClusterLeave,
+    /// Invoke an extension-specific management operation.
+    ///
+    /// The core treats `op` and `payload` as opaque: each Extension defines its
+    /// own operation names and JSON payload shapes and answers through
+    /// [`AdminResponse::ExtensionResult`]. `extension` names the target
+    /// Extension id (`[ext.<id>]`); `None` asks the daemon to try every
+    /// registered Extension in registration order.
+    ExtensionCall {
+        /// Target Extension id, or `None` to try every registered Extension.
+        extension: Option<String>,
+        /// Extension-defined operation name.
+        op: String,
+        /// Optional Extension-defined JSON payload.
+        payload: Option<String>,
+    },
 }
 
 /// Summary of an instance for `ps` style listings.
@@ -405,74 +442,6 @@ pub struct ExtensionHealthStatus {
     pub message: Option<String>,
 }
 
-/// Safe summary of a pending Harmion connect request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct HarmionPendingSummary {
-    /// Harmion connection ID.
-    pub connection_id: String,
-    /// Loopback redirect URI used by the offer.
-    pub redirect_uri: String,
-    /// Connection expiry in Unix microseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_micros: Option<i64>,
-    /// Optional verification URL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verification_url: Option<String>,
-}
-
-/// Harmion extension status reply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarmionStatus {
-    /// Whether `ext-harmion` is registered on this daemon.
-    pub registered: bool,
-    /// Health code (`ok`, `reauth_required`, ...).
-    pub health_code: String,
-    /// Health message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_message: Option<String>,
-    /// Pending connection, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<HarmionPendingSummary>,
-}
-
-/// Result of starting a Harmion connection request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarmionConnectStarted {
-    /// Harmion connection ID.
-    pub connection_id: String,
-    /// Loopback redirect URI.
-    pub redirect_uri: String,
-    /// Expiry in Unix microseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_micros: Option<i64>,
-    /// Optional verification URL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verification_url: Option<String>,
-}
-
-/// Result of polling a Harmion connection request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarmionConnectPoll {
-    /// `pending`, `approved`, `denied`, `completed`, or `expired`.
-    pub status: String,
-    /// Expiry in Unix microseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_micros: Option<i64>,
-}
-
-/// Result of completing a Harmion connection request (no token values).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HarmionConnectComplete {
-    /// Completed connection ID.
-    pub connection_id: String,
-    /// OAuth client ID (not a secret).
-    pub client_id: String,
-    /// Granted scope string.
-    pub scope: String,
-    /// Health code after completion.
-    pub health_code: String,
-}
-
 /// Management API response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
@@ -521,30 +490,26 @@ pub enum AdminResponse {
         /// Secret names only; never values.
         names: Vec<String>,
     },
-    /// Reply to `HarmionStatus`.
-    HarmionStatus {
-        /// Harmion extension status.
-        status: HarmionStatus,
-    },
-    /// Reply to `HarmionConnectStart`.
-    HarmionConnectStarted {
-        /// Started connection summary.
-        started: HarmionConnectStarted,
-    },
-    /// Reply to `HarmionConnectPoll`.
-    HarmionConnectPolled {
-        /// Polled connection status.
-        poll: HarmionConnectPoll,
-    },
     /// Reply to `ClusterStatus`.
     ClusterStatus {
         /// Cluster status snapshot.
         status: ClusterStatusInfo,
     },
-    /// Reply to `HarmionConnectComplete`.
-    HarmionConnected {
-        /// Completion summary.
-        complete: HarmionConnectComplete,
+    /// Reply to `ForceReleaseInstance`.
+    InstanceReleased {
+        /// Instance that was released.
+        instance: InstanceId,
+        /// Node that now owns the instance.
+        owner: NodeId,
+        /// New fencing epoch.
+        epoch: Epoch,
+    },
+    /// Reply to `ExtensionCall`.
+    ExtensionResult {
+        /// Extension that handled the operation.
+        extension: String,
+        /// Extension-defined JSON payload.
+        payload: Option<String>,
     },
     /// Successful mutating request.
     Ack {
@@ -640,7 +605,7 @@ mod tests {
     fn request_envelopes_roundtrip_and_carry_version() {
         let frame = encode_request_frame(&AdminRequest::Ping).unwrap();
         let text = String::from_utf8(frame.clone()).unwrap();
-        assert!(text.contains("\"admin_version\":3"));
+        assert!(text.contains("\"admin_version\":4"));
         assert!(text.contains("\"method\":\"ping\""));
         assert_eq!(decode_request_frame(&frame).unwrap(), AdminRequest::Ping);
 
@@ -674,7 +639,7 @@ mod tests {
         assert!(
             String::from_utf8(frame.clone())
                 .unwrap()
-                .contains("\"admin_version\":3")
+                .contains("\"admin_version\":4")
         );
         assert_eq!(
             decode_response_frame(&frame).unwrap(),
@@ -716,7 +681,41 @@ mod tests {
         assert!(text.contains("\"method\":\"put-blob\""));
         assert!(text.contains(&digest.to_string()));
         assert_eq!(decode_request_frame(&frame).unwrap(), request);
-        assert!(ADMIN_PROTOCOL_VERSION == 3);
+        assert!(ADMIN_PROTOCOL_VERSION == 4);
+    }
+
+    #[test]
+    fn extension_calls_carry_opaque_op_and_payload() {
+        let request = AdminRequest::ExtensionCall {
+            extension: Some("example".to_owned()),
+            op: "connect-start".to_owned(),
+            payload: Some(r#"{"redirect_uri":"http://127.0.0.1:1/callback"}"#.to_owned()),
+        };
+        let frame = encode_request_frame(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(value["method"], "extension-call");
+        assert_eq!(value["extension"], "example");
+        assert_eq!(value["op"], "connect-start");
+        assert_eq!(decode_request_frame(&frame).unwrap(), request);
+
+        // An unspecified target lets the daemon try every registered
+        // Extension; the core never interprets `op` or `payload`.
+        let request = AdminRequest::ExtensionCall {
+            extension: None,
+            op: "status".to_owned(),
+            payload: None,
+        };
+        let frame = encode_request_frame(&request).unwrap();
+        assert_eq!(decode_request_frame(&frame).unwrap(), request);
+
+        let response = AdminResponse::ExtensionResult {
+            extension: "example".to_owned(),
+            payload: Some("{}".to_owned()),
+        };
+        let frame = encode_response_frame(&response).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(value["result"], "extension-result");
+        assert_eq!(decode_response_frame(&frame).unwrap(), response);
     }
 
     #[test]
@@ -782,5 +781,19 @@ mod tests {
         };
         let frame = encode_response_frame(&value).unwrap();
         assert_eq!(decode_response_frame(&frame).unwrap(), value);
+    }
+
+    #[test]
+    fn stable_codes_are_taken_from_the_argument_and_never_from_the_message() {
+        let error = AdminError::from_stable_code("reauth_required", "token: refresh failed");
+        assert_eq!(error.code, "reauth_required");
+        assert_eq!(error.message, "token: refresh failed");
+
+        // A malformed code falls back instead of leaking message text or
+        // producing an unusable identifier.
+        let error = AdminError::from_stable_code("Not A Code", "detail");
+        assert_eq!(error.code, "internal");
+        let error = AdminError::from_stable_code("  ", "detail");
+        assert_eq!(error.code, "internal");
     }
 }

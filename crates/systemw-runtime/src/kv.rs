@@ -18,10 +18,193 @@
 //! Key/value/instance limits are enforced for reads, writes, deletes, and
 //! snapshots loaded from the store.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use systemw_domain::{KvDelta, KvMutation};
 use thiserror::Error;
+
+/// Default interval after which a resident `simple` handler that wrote to
+/// `wasi:keyvalue` without calling `checkpoint()` is reported
+/// (systemw.md §9: 「一定時間（例: 30 秒）」).
+pub const DEFAULT_CHECKPOINT_WARN_AFTER: Duration = Duration::from_secs(30);
+
+/// Default number of un-checkpointed `wasi:keyvalue` writes after which a
+/// resident `simple` handler is reported (systemw.md §9: 「一定件数以上」).
+pub const DEFAULT_CHECKPOINT_WARN_WRITES: u64 = 1000;
+
+/// Thresholds for the host-side "forgotten `checkpoint()`" detector
+/// (systemw.md §9). Either threshold may be disabled by setting it to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvCheckpointPolicy {
+    /// Report when this long passes after the last checkpoint while writes
+    /// are still pending. `Duration::ZERO` disables the time threshold.
+    pub warn_after: Duration,
+    /// Report when this many writes accumulate since the last checkpoint.
+    /// `0` disables the write-count threshold.
+    pub warn_writes: u64,
+}
+
+impl Default for KvCheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            warn_after: DEFAULT_CHECKPOINT_WARN_AFTER,
+            warn_writes: DEFAULT_CHECKPOINT_WARN_WRITES,
+        }
+    }
+}
+
+/// A crossed checkpoint-forgotten threshold, returned at most once per
+/// un-checkpointed stretch by [`KvCheckpointHealth::take_overdue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvCheckpointOverdue {
+    /// Writes observed since the last successful checkpoint.
+    pub writes: u64,
+    /// Microseconds elapsed since the last successful checkpoint.
+    pub since_micros: i64,
+}
+
+/// Shared host-side counters behind the `simple` checkpoint-forgotten
+/// detector. One instance is registered per resident `simple` handler; the
+/// node inspects it from its periodic tick. This lives in `KvBuffer` rather
+/// than in the node because only the host observes `wasi:keyvalue` writes.
+#[derive(Debug)]
+pub struct KvCheckpointHealth {
+    policy: KvCheckpointPolicy,
+    writes_since_checkpoint: AtomicU64,
+    last_checkpoint_micros: AtomicI64,
+    warned: AtomicBool,
+}
+
+impl KvCheckpointHealth {
+    /// Creates a slot that is considered "just checkpointed" at `now_micros`.
+    pub fn new(policy: KvCheckpointPolicy, now_micros: i64) -> Self {
+        Self {
+            policy,
+            writes_since_checkpoint: AtomicU64::new(0),
+            last_checkpoint_micros: AtomicI64::new(now_micros),
+            warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Configured thresholds.
+    pub fn policy(&self) -> KvCheckpointPolicy {
+        self.policy
+    }
+
+    /// Starts a fresh un-checkpointed stretch (a new buffer/invocation).
+    pub fn begin(&self, now_micros: i64) {
+        self.writes_since_checkpoint.store(0, Ordering::Relaxed);
+        self.last_checkpoint_micros
+            .store(now_micros, Ordering::Relaxed);
+        self.warned.store(false, Ordering::Relaxed);
+    }
+
+    /// Records one effective `wasi:keyvalue` write.
+    pub fn record_write(&self) {
+        self.writes_since_checkpoint.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a successful checkpoint (or a rollback that discarded the
+    /// pending writes): nothing is left to lose, so both the counters and the
+    /// once-per-stretch warning latch reset.
+    pub fn record_checkpoint(&self, now_micros: i64) {
+        self.writes_since_checkpoint.store(0, Ordering::Relaxed);
+        self.last_checkpoint_micros
+            .store(now_micros, Ordering::Relaxed);
+        self.warned.store(false, Ordering::Relaxed);
+    }
+
+    /// Writes observed since the last checkpoint.
+    pub fn writes_since_checkpoint(&self) -> u64 {
+        self.writes_since_checkpoint.load(Ordering::Relaxed)
+    }
+
+    /// Returns `Some` at most once per un-checkpointed stretch when writes are
+    /// pending and either configured threshold is crossed. A buffer with no
+    /// pending writes is never reported, and the latch is reset by
+    /// [`Self::record_checkpoint`] so an immediate post-checkpoint tick is
+    /// silent.
+    pub fn take_overdue(&self, now_micros: i64) -> Option<KvCheckpointOverdue> {
+        let writes = self.writes_since_checkpoint.load(Ordering::Relaxed);
+        if writes == 0 {
+            return None;
+        }
+        let last = self.last_checkpoint_micros.load(Ordering::Relaxed);
+        let since_micros = now_micros.saturating_sub(last).max(0);
+        let count_overdue = self.policy.warn_writes > 0 && writes >= self.policy.warn_writes;
+        let time_overdue = !self.policy.warn_after.is_zero()
+            && since_micros >= duration_micros(self.policy.warn_after);
+        if !count_overdue && !time_overdue {
+            return None;
+        }
+        if self.warned.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(KvCheckpointOverdue {
+            writes,
+            since_micros,
+        })
+    }
+}
+
+/// Opaque handle for a process-wide [`KvCheckpointHealth`] slot.
+///
+/// The node cannot hold the slot itself on `KvLimits` (which must stay `Copy`
+/// because `RunConfig` is shared by reference), so the health slot travels
+/// from the node into the host as this small id and is resolved through a
+/// process-wide registry. The node keeps the same id to inspect the slot from
+/// its tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KvCheckpointHealthId(u64);
+
+static KV_HEALTH_REGISTRY: OnceLock<Mutex<HashMap<u64, Arc<KvCheckpointHealth>>>> = OnceLock::new();
+static NEXT_KV_HEALTH_ID: AtomicU64 = AtomicU64::new(1);
+
+fn kv_health_registry() -> &'static Mutex<HashMap<u64, Arc<KvCheckpointHealth>>> {
+    KV_HEALTH_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Registers a checkpoint-health slot and returns its handle.
+pub fn register_checkpoint_health(policy: KvCheckpointPolicy) -> KvCheckpointHealthId {
+    let id = NEXT_KV_HEALTH_ID.fetch_add(1, Ordering::Relaxed);
+    let health = Arc::new(KvCheckpointHealth::new(policy, now_micros()));
+    kv_health_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id, health);
+    KvCheckpointHealthId(id)
+}
+
+/// Resolves a registered checkpoint-health slot.
+pub fn checkpoint_health(id: KvCheckpointHealthId) -> Option<Arc<KvCheckpointHealth>> {
+    kv_health_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id.0)
+        .cloned()
+}
+
+/// Removes a checkpoint-health slot. Unknown ids are ignored.
+pub fn unregister_checkpoint_health(id: KvCheckpointHealthId) {
+    kv_health_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&id.0);
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn duration_micros(duration: Duration) -> i64 {
+    i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
+}
 
 /// Size limits enforced by the host (§4.4). A violation fails the operation
 /// without mutating the buffer, and therefore makes the enclosing
@@ -35,6 +218,10 @@ pub struct KvLimits {
     /// Maximum total bytes of all live key/value pairs in one instance
     /// (default 64 MiB; key and value bytes both count).
     pub max_instance_bytes: usize,
+    /// Optional checkpoint-forgotten detector slot (systemw.md §9). The node
+    /// sets this for resident `simple` handlers; the host updates the counters
+    /// as the guest writes and checkpoints.
+    pub checkpoint_health: Option<KvCheckpointHealthId>,
 }
 
 impl Default for KvLimits {
@@ -43,7 +230,16 @@ impl Default for KvLimits {
             max_key_bytes: 1024,
             max_value_bytes: 1024 * 1024,
             max_instance_bytes: 64 * 1024 * 1024,
+            checkpoint_health: None,
         }
+    }
+}
+
+impl KvLimits {
+    /// Returns a copy of these limits wired to the given health slot.
+    pub fn with_checkpoint_health(mut self, health: KvCheckpointHealthId) -> Self {
+        self.checkpoint_health = Some(health);
+        self
     }
 }
 
@@ -123,6 +319,8 @@ pub struct KvBuffer {
     /// `Some(Some(v))` = staged put, `Some(None)` = staged delete.
     staged: BTreeMap<String, Option<Vec<u8>>>,
     limits: KvLimits,
+    /// Resolved checkpoint-forgotten detector slot, if the node wired one.
+    health: Option<Arc<KvCheckpointHealth>>,
     /// Incremented on every effective mutation/rollback/commit to invalidate
     /// outstanding checkpoint tokens.
     generation: u64,
@@ -154,10 +352,16 @@ impl KvBuffer {
                 limit: limits.max_instance_bytes,
             });
         }
+        let health = limits.checkpoint_health.and_then(checkpoint_health);
+        if let Some(health) = &health {
+            // A fresh buffer starts a fresh un-checkpointed stretch.
+            health.begin(now_micros());
+        }
         Ok(Self {
             committed,
             staged: BTreeMap::new(),
             limits,
+            health,
             generation: 0,
         })
     }
@@ -229,6 +433,7 @@ impl KvBuffer {
         }
         self.staged.insert(key.to_owned(), Some(value));
         self.generation = self.generation.wrapping_add(1);
+        self.note_write();
         Ok(())
     }
 
@@ -247,6 +452,7 @@ impl KvBuffer {
             self.staged.remove(key);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.note_write();
         Ok(())
     }
 
@@ -337,6 +543,9 @@ impl KvBuffer {
         checkpoint.delta.apply_to(&mut self.committed);
         self.staged.clear();
         self.generation = self.generation.wrapping_add(1);
+        if let Some(health) = &self.health {
+            health.record_checkpoint(now_micros());
+        }
         Ok(checkpoint.delta.clone())
     }
 
@@ -344,6 +553,16 @@ impl KvBuffer {
     pub fn rollback(&mut self) {
         self.staged.clear();
         self.generation = self.generation.wrapping_add(1);
+        if let Some(health) = &self.health {
+            // Rolled-back writes are gone; they are no longer "forgotten".
+            health.record_checkpoint(now_micros());
+        }
+    }
+
+    fn note_write(&self) {
+        if let Some(health) = &self.health {
+            health.record_write();
+        }
     }
 
     /// Borrows the committed snapshot (used to build State Bundles).
@@ -470,6 +689,7 @@ mod tests {
                 max_key_bytes: 4,
                 max_value_bytes: 6,
                 max_instance_bytes: 12,
+                ..KvLimits::default()
             },
         )
         .unwrap();
@@ -523,6 +743,7 @@ mod tests {
             max_key_bytes: 4,
             max_value_bytes: 4,
             max_instance_bytes: 8,
+            ..KvLimits::default()
         };
         let mut too_large = BTreeMap::new();
         too_large.insert("12345".to_owned(), vec![0; 1]);
@@ -584,5 +805,88 @@ mod tests {
         assert_eq!(third.cursor, None);
 
         assert_eq!(kv.list_keys(None, Some(0)).keys, Vec::<String>::new());
+    }
+
+    fn health_slot(policy: KvCheckpointPolicy) -> (KvCheckpointHealthId, Arc<KvCheckpointHealth>) {
+        let id = register_checkpoint_health(policy);
+        let health = checkpoint_health(id).expect("registered slot");
+        (id, health)
+    }
+
+    #[test]
+    fn checkpoint_health_reports_only_pending_writes_and_only_once() {
+        let (id, health) = health_slot(KvCheckpointPolicy {
+            warn_after: Duration::from_secs(30),
+            warn_writes: 0,
+        });
+        let mut kv = KvBuffer::new(
+            BTreeMap::new(),
+            KvLimits::default().with_checkpoint_health(id),
+        )
+        .unwrap();
+
+        // A freshly created buffer has nothing pending, even long afterwards.
+        assert_eq!(health.take_overdue(1_000_000_000_000), None);
+
+        kv.set("a", b"1".to_vec()).unwrap();
+        // Pending, but neither threshold crossed yet.
+        assert_eq!(health.writes_since_checkpoint(), 1);
+        assert_eq!(health.take_overdue(0), None);
+
+        // Crossing the interval reports once, then stays quiet until the next
+        // checkpoint even if ticks keep coming.
+        let later = now_micros() + 31_000_000;
+        let overdue = health.take_overdue(later).expect("interval threshold");
+        assert_eq!(overdue.writes, 1);
+        assert!(overdue.since_micros >= 31_000_000);
+        assert_eq!(health.take_overdue(later + 60_000_000), None);
+
+        // A checkpoint clears the pending writes and re-arms the detector.
+        let token = kv.snapshot_checkpoint();
+        kv.commit_checkpoint(&token).unwrap();
+        assert_eq!(health.writes_since_checkpoint(), 0);
+        assert_eq!(health.take_overdue(later + 120_000_000), None);
+
+        unregister_checkpoint_health(id);
+    }
+
+    #[test]
+    fn checkpoint_health_reports_on_the_write_count_threshold() {
+        let (id, health) = health_slot(KvCheckpointPolicy {
+            warn_after: Duration::ZERO,
+            warn_writes: 2,
+        });
+        let mut kv = KvBuffer::new(
+            BTreeMap::new(),
+            KvLimits::default().with_checkpoint_health(id),
+        )
+        .unwrap();
+
+        kv.set("a", b"1".to_vec()).unwrap();
+        assert_eq!(health.take_overdue(now_micros()), None);
+        kv.set("b", b"2".to_vec()).unwrap();
+        let overdue = health.take_overdue(now_micros()).expect("count threshold");
+        assert_eq!(overdue.writes, 2);
+        // Rollback discards the pending writes, so nothing is forgotten.
+        kv.rollback();
+        assert_eq!(health.writes_since_checkpoint(), 0);
+        assert_eq!(health.take_overdue(now_micros()), None);
+
+        unregister_checkpoint_health(id);
+    }
+
+    #[test]
+    fn an_unregistered_health_id_does_not_panic() {
+        let id = register_checkpoint_health(KvCheckpointPolicy::default());
+        unregister_checkpoint_health(id);
+        assert!(checkpoint_health(id).is_none());
+        // A buffer built with a stale id still works, just without counters.
+        let mut kv = KvBuffer::new(
+            BTreeMap::new(),
+            KvLimits::default().with_checkpoint_health(id),
+        )
+        .unwrap();
+        kv.set("a", b"1".to_vec()).unwrap();
+        kv.rollback();
     }
 }

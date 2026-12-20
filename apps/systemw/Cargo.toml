@@ -1,6 +1,6 @@
 [package]
 name = "systemw"
-description = "systemw development, deployment, and operations CLI (scaffold)"
+description = "systemw development, deployment, and operations CLI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

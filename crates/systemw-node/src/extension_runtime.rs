@@ -2,19 +2,12 @@
 //! trigger invocations.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use systemw_domain::InstanceId;
 use systemw_runtime::TriggerEvent;
 
+use crate::clock::now_micros;
 use crate::node::{Node, NodeError};
-
-fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 
 impl Node {
     /// Stops all extension trigger source tasks for one instance.
@@ -123,6 +116,7 @@ impl Node {
                 Err(err) => {
                     return Err(NodeError::ExtensionUnavailable {
                         extension: ctx.extension_id.to_string(),
+                        code: "extension_trigger_unavailable".to_owned(),
                         reason: err.to_string(),
                     });
                 }

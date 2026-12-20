@@ -10,6 +10,7 @@ use systemw_node::{Node, NodeConfig, NodeError};
 use systemw_protocol::admin::{ArtifactRef, CapabilityApproval};
 use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
 use systemw_runtime::RuntimeConfig;
+use systemw_store::InstanceCapabilitiesRecord;
 
 const APP: &str = r#"
 [app]
@@ -311,6 +312,112 @@ async fn expanded_app_revision_blocks_execution_until_reapproved() {
         )
         .unwrap_err();
     assert!(matches!(err, NodeError::Artifact(_)), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_records_an_implicit_approval_when_no_capability_is_added() {
+    let Some(wasm) = wasm("acceptance", "guest_acceptance.wasm") else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    // The same instance with a narrower HTTP allowlist: narrowing adds no
+    // capability, so no owner approval is needed (systemw.md §3.5).
+    const NARROW_INSTANCE: &str = r#"
+[instance]
+id = "sched"
+app = "acceptance"
+consistency = "bounded-lease"
+
+[config]
+prompt_name = "tick-prompt"
+
+[secrets]
+OPENAI_API_KEY = "openai-personal"
+
+[capabilities]
+http_outgoing = []
+
+[triggers.scheduled.kv]
+cron = "* * * * *"
+
+[triggers.oneshot.seed]
+
+[triggers.http]
+ingress = "none"
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let node = open_node(dir.path());
+    publish_and_apply(&node, APP, INSTANCE, &wasm, Some("openai-personal")).await;
+    let id = InstanceId::parse("sched").unwrap();
+
+    let plan = node.plan_instance(NARROW_INSTANCE).unwrap();
+    assert!(
+        !plan.requires_approval,
+        "narrowing must not require approval: {:?}",
+        plan.capability_diff
+    );
+    node.apply_instance(NARROW_INSTANCE, None).await.unwrap();
+
+    let approvals = node
+        .with_store(|store| store.load_capability_approvals(&id))
+        .unwrap();
+    let baseline = node
+        .with_store(|store| store.load_instance_capabilities(&id))
+        .unwrap()
+        .expect("apply must store a baseline");
+    assert!(
+        approvals.iter().any(|approval| {
+            approval.approved_by == systemw_node::service::IMPLICIT_APPROVAL_APPROVER
+                && approval.capability_fingerprint == baseline.fingerprint
+        }),
+        "implicit approval for the baseline fingerprint is missing: {approvals:?}"
+    );
+    // The original explicit approver for the earlier fingerprint is preserved.
+    assert!(
+        approvals
+            .iter()
+            .any(|approval| approval.approved_by == "owner"),
+        "the explicit approval was erased: {approvals:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_baseline_without_a_matching_approval_row_blocks_execution() {
+    let Some(wasm) = wasm("acceptance", "guest_acceptance.wasm") else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let node = open_node(dir.path());
+    publish_and_apply(&node, APP, INSTANCE, &wasm, Some("openai-personal")).await;
+    let id = InstanceId::parse("sched").unwrap();
+    node.run_oneshot(&id, &TriggerName::parse("seed").unwrap())
+        .await
+        .unwrap();
+
+    // Simulate a baseline that exists without its approval record: the
+    // capability JSON is unchanged (so no *new* capability needs approval) but
+    // the stored fingerprint has no approval row. Execution must fail closed.
+    let baseline = node
+        .with_store(|store| store.load_instance_capabilities(&id))
+        .unwrap()
+        .expect("baseline");
+    node.with_store(|store| {
+        store.save_instance_capabilities(&InstanceCapabilitiesRecord {
+            instance_id: id.clone(),
+            fingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_owned(),
+            capabilities_json: baseline.capabilities_json,
+            updated_at_micros: baseline.updated_at_micros,
+        })
+    })
+    .unwrap();
+
+    let err = node
+        .run_oneshot(&id, &TriggerName::parse("seed").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NodeError::ApprovalRequired), "{err:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

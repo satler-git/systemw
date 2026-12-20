@@ -388,4 +388,6 @@ Harmion 側の `POST /app/v1/frontier` / `frontier-wait` は Harmion `ad37357` �
   health 遷移・connect の状態保護を unit テストで確認している（実 refresh 通信は未実行）。
   `harmion_capability` の実 Wasm テストは fixture wasm 未ビルド時に skip するため、
   検証を強制する環境では事前に fixtures をビルドすること。acceptance scripts は
-  `REQUIRE_HARMION=1` で Harmion バイナリ欠如時に fail する。
+  Harmion バイナリ欠如時に**既定で失敗**し、未検証を成功として扱わない。意図的に skip する
+  場合だけ `ALLOW_SKIP_HARMION=1` を指定する（終了コード 77 = SKIP）。`REQUIRE_HARMION=1` は
+  従来どおり即失敗する。

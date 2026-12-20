@@ -32,7 +32,18 @@ const REFRESH_AHEAD_MICROS: i64 = 30 * 1_000_000;
 /// Harmion refresh-token families are capped at 30 days from first issuance.
 const FAMILY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 /// Maximum accepted access-token lifetime reported by a node.
-const MAX_ACCESS_TTL_SECONDS: i64 = 60 * 60;
+///
+/// `docs/harmion-ext-contract.md` §「access token は最長 10 分」 and
+/// `docs/harmion-oauth-token-lifecycle.md` (`ACCESS_TTL_SECONDS = 10 * 60`)
+/// define the contract ceiling. An `expires_in` above this is outside the
+/// documented behaviour, so it is rejected as `InvalidResponse` rather than
+/// trusted: accepting up to 3600s would skip refresh for almost an hour and
+/// surface as a sustained 401 stream.
+///
+/// Scope: this bound is applied where the raw `expires_in` JSON field is read
+/// here. The proactive refresh path stores the lifetime parsed by
+/// `harmion-client` without re-checking this constant.
+const MAX_ACCESS_TTL_SECONDS: i64 = 10 * 60;
 /// Delay before retrying a refresh whose response may have been lost.
 const REFRESH_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Maximum length of a CLI-facing verification URL.

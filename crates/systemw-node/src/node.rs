@@ -8,17 +8,21 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use systemw_cluster::{ClusterError, ClusterNode, ControlPlane, StandaloneControlPlane};
 use systemw_domain::{CommittedControl, ExtId, InstanceId, NodeId, NodeType, UnixMicros};
 use systemw_protocol::admin::{ADMIN_PROTOCOL_VERSION, ExtensionHealthStatus, NodeStatus};
+use systemw_runtime::kv::{KvCheckpointHealthId, KvCheckpointPolicy};
 use systemw_runtime::{CompiledComponent, ComponentInterfaces, Extension, HealthStatus, Runtime};
 use systemw_store::{Store, StoreError};
 
-use crate::config::NodeConfig;
+use crate::config::{AlarmConfig, NodeConfig};
 
 /// SQLite database file stored under [`NodeConfig::data_dir`].
 pub const SQLITE_FILE_NAME: &str = "systemw.sqlite3";
-/// Persistent setting key holding the node identity.
-pub const NODE_ID_SETTING: &str = "node.id";
-/// Persistent setting key holding the node type.
-pub const NODE_TYPE_SETTING: &str = "node.type";
+/// Persistent setting key holding the node identity (`node.id`).
+///
+/// Re-exported from the store, which is the single definition: the atomic
+/// [`Store::init_node_identity`] writer lives there.
+pub use systemw_store::NODE_ID_SETTING_KEY as NODE_ID_SETTING;
+/// Persistent setting key holding the node type (`node.type`).
+pub use systemw_store::NODE_TYPE_SETTING_KEY as NODE_TYPE_SETTING;
 
 /// Errors from opening or operating a node.
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +90,10 @@ pub enum NodeError {
     ExtensionUnavailable {
         /// Extension identifier.
         extension: String,
+        /// Stable machine-readable reason code (for example `reauth_required`
+        /// or `harmion_unreachable`), set by the producer so consumers never
+        /// have to parse it out of `reason`.
+        code: String,
         /// Stable or human-readable reason (never contains secrets).
         reason: String,
     },
@@ -118,6 +126,12 @@ pub struct Node {
     pub(crate) stopped: Mutex<HashSet<InstanceId>>,
     pub(crate) schedule_last_fired: Mutex<HashMap<(InstanceId, String), i64>>,
     pub(crate) alarm_backoff: Mutex<HashMap<InstanceId, AlarmBackoffState>>,
+    /// Configurable dynamic-alarm retry policy (systemw.md §4.7).
+    pub(crate) alarm_config: AlarmConfig,
+    /// Resident `simple` checkpoint-forgotten detection policy (systemw.md §9).
+    pub(crate) checkpoint_policy: KvCheckpointPolicy,
+    /// Per-resident-instance checkpoint-health slots, inspected by `tick`.
+    pub(crate) checkpoint_health: Mutex<HashMap<InstanceId, KvCheckpointHealthId>>,
     pub(crate) extension_triggers: Mutex<HashMap<InstanceId, Vec<tokio::task::JoinHandle<()>>>>,
     pub(crate) extension_reconcile_lock: Mutex<()>,
     pub(crate) internal_waits: Arc<Mutex<HashMap<InstanceId, Vec<InstanceId>>>>,
@@ -162,7 +176,9 @@ pub(crate) struct ClusterGate {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AlarmBackoffState {
     pub(crate) attempts: u32,
-    pub(crate) next_attempt_micros: Option<i64>,
+    /// Next attempt time. Always set: after the configured retry budget the
+    /// host keeps retrying at `backoff_max` instead of stopping permanently.
+    pub(crate) next_attempt_micros: i64,
 }
 
 impl Node {
@@ -194,30 +210,27 @@ impl Node {
             std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let store = Store::open(config.data_dir.join(SQLITE_FILE_NAME))?;
-        match store.get_setting(NODE_ID_SETTING)? {
-            Some(stored) => {
-                if stored != config.node_id.as_str() {
-                    return Err(NodeError::NodeIdMismatch {
-                        stored,
-                        configured: config.node_id.to_string(),
-                    });
-                }
-            }
-            None => store.set_setting(NODE_ID_SETTING, config.node_id.as_str())?,
+        // `node.id` and `node.type` are initialized (or verified) atomically:
+        // a crash between two separate writes would otherwise let the next
+        // boot adopt a different node type.
+        let (stored_id, stored_type) =
+            store.init_node_identity(config.node_id.as_str(), config.node_type.as_str())?;
+        if stored_id != config.node_id.as_str() {
+            return Err(NodeError::NodeIdMismatch {
+                stored: stored_id,
+                configured: config.node_id.to_string(),
+            });
         }
-        match store.get_setting(NODE_TYPE_SETTING)? {
-            Some(stored) => {
-                if stored != config.node_type.as_str() {
-                    return Err(NodeError::NodeTypeMismatch {
-                        stored,
-                        configured: config.node_type.as_str().to_owned(),
-                    });
-                }
-            }
-            None => store.set_setting(NODE_TYPE_SETTING, config.node_type.as_str())?,
+        if stored_type != config.node_type.as_str() {
+            return Err(NodeError::NodeTypeMismatch {
+                stored: stored_type,
+                configured: config.node_type.as_str().to_owned(),
+            });
         }
         let runtime = Runtime::new(config.runtime)?;
         let lease_ttl_micros = config.lease_ttl_micros;
+        let alarm_config = config.alarm;
+        let checkpoint_policy = config.checkpoint_policy;
         let mut stopped_set = HashSet::new();
         for record in store.list_instances()? {
             if store
@@ -243,6 +256,9 @@ impl Node {
             stopped: Mutex::new(stopped_set),
             schedule_last_fired: Mutex::new(HashMap::new()),
             alarm_backoff: Mutex::new(HashMap::new()),
+            alarm_config,
+            checkpoint_policy,
+            checkpoint_health: Mutex::new(HashMap::new()),
             extension_triggers: Mutex::new(HashMap::new()),
             extension_reconcile_lock: Mutex::new(()),
             internal_waits: Arc::new(Mutex::new(HashMap::new())),
@@ -361,6 +377,35 @@ impl Node {
                 .entry(instance_id.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Returns (creating on first use) the checkpoint-forgotten detector slot
+    /// for a resident `simple` instance. The id is what travels to the host
+    /// through `KvLimits`; the node keeps it to inspect the slot from `tick`.
+    pub(crate) fn checkpoint_health_id(&self, instance_id: &InstanceId) -> KvCheckpointHealthId {
+        let mut slots = self
+            .checkpoint_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = slots.get(instance_id) {
+            return *id;
+        }
+        let id = systemw_runtime::kv::register_checkpoint_health(self.checkpoint_policy);
+        slots.insert(instance_id.clone(), id);
+        id
+    }
+
+    /// Drops the checkpoint-forgotten detector slot for an instance that no
+    /// longer runs a resident task, so the process-wide registry stays bounded.
+    pub(crate) fn drop_checkpoint_health(&self, instance_id: &InstanceId) {
+        let id = self
+            .checkpoint_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance_id);
+        if let Some(id) = id {
+            systemw_runtime::kv::unregister_checkpoint_health(id);
+        }
     }
 
     /// True when this node may run triggers for the instance based on the

@@ -3,9 +3,9 @@
 //! The transport is a Unix domain socket carrying newline-delimited JSON
 //! envelopes defined by [`systemw_protocol::admin`]. Both request and response
 //! envelopes are version-checked; a mismatched daemon/CLI pair fails loudly
-//! instead of misinterpreting fields. The scaffold implements request/response
-//! for read-only operations; socket permission and `SO_PEERCRED` checks live
-//! on the server side.
+//! instead of misinterpreting fields. It implements the request/response
+//! envelope for every operation; socket permission and `SO_PEERCRED` checks
+//! live on the server side.
 
 use std::path::Path;
 

@@ -140,12 +140,13 @@ echo "$run_out" | grep -q 'completed'
 [[ "$(systemw instance kv demo --key http_live_status)" == "200" ]]
 [[ "$(systemw instance kv demo --key http_live_authenticated)" == "true" ]]
 [[ "$(systemw instance kv demo --key http_live_guest_echo)" == "false" ]]
-if systemw instance kv demo --key http_live_error >/dev/null 2>&1; then
-  kv_error="$(systemw instance kv demo --key http_live_error || true)"
-  if [[ "$kv_error" != "(missing)" ]]; then
-    echo "http-live error: $kv_error" >&2
-    exit 1
-  fi
+# A successful http-live trigger must not have recorded an error: assert the
+# key is explicitly absent rather than relying on a command that exits 0 even
+# for a missing key.
+kv_error="$(systemw instance kv demo --key http_live_error 2>/dev/null || true)"
+if [[ "$kv_error" != "(missing)" ]]; then
+  echo "http-live error: $kv_error" >&2
+  exit 1
 fi
 # The injected secret must not appear in plaintext anywhere in node data/logs.
 if grep -R -a -q 'phase1-secret' "$DATA" "$TMP/daemon.log"; then

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use systemw_cluster::{ControlPlane as _, ProxyError, ProxyRequest};
-use systemw_domain::{AppId, Epoch, ExtId, InstanceId, NodeType, TriggerName, UnixMicros};
+use systemw_domain::{AppId, Epoch, ExtId, InstanceId, TriggerName, UnixMicros};
 use systemw_protocol::admin::{ArtifactRef, CapabilityApproval, InstancePlan, InstanceSummary};
 use systemw_protocol::capability::EffectiveCapabilities;
 use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
@@ -28,7 +28,11 @@ use systemw_store::{
     StoredLog,
 };
 
+use crate::clock::now_micros;
 use crate::node::{Node, NodeError, stopped_setting_key};
+use crate::trigger::TriggerKind;
+
+pub(crate) use crate::trigger::node_type_allowed;
 
 /// Summary returned after a node-triggered invocation.
 #[derive(Debug, Clone)]
@@ -45,6 +49,22 @@ pub struct NodeRunSummary {
 
 /// Maximum number of distinct instances in one internal mesh call chain.
 const MAX_INTERNAL_HTTP_HOPS: usize = 8;
+
+/// `approved_by` marker recorded when an apply needs no explicit approval
+/// because the effective capability set did not grow (systemw.md §3.5). It is
+/// deliberately distinguishable from a human approver so audits can tell the
+/// two apart.
+pub const IMPLICIT_APPROVAL_APPROVER: &str = "implicit:no-new-capabilities";
+
+/// Maps store failures to a `NodeError` the management API can present with a
+/// meaningful code. A baseline without an approval is an approval problem, not
+/// an internal error.
+fn map_store_error(err: systemw_store::StoreError) -> NodeError {
+    match err {
+        systemw_store::StoreError::MissingCapabilityApproval { .. } => NodeError::ApprovalRequired,
+        other => NodeError::Store(other),
+    }
+}
 
 /// Routes `http://<instance>.systemw.internal/...` to a local instance's
 /// `wasi:http/handler` while preventing cycles and unbounded chains.
@@ -252,13 +272,6 @@ pub struct ResolvedInstance {
     pub(crate) extension_contexts: Vec<(Arc<dyn Extension>, ExtensionContext)>,
 }
 
-fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
 fn sha256_digest(bytes: &[u8]) -> ContentDigest {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
@@ -288,6 +301,19 @@ fn contract_from_interfaces(interfaces: &ComponentInterfaces) -> Result<WitContr
     })
 }
 
+/// True when the component exports the WIT interface a trigger kind routes to.
+///
+/// Takes a [`TriggerKind`] rather than a string so a typo is a compile error
+/// and the namespace/interface mapping lives only in `trigger.rs`.
+pub(crate) fn instance_exports_trigger(contract: &WitContract, kind: &TriggerKind) -> bool {
+    kind.is_exported_by(contract)
+}
+
+/// True when the component exports an interface given by its three segments.
+///
+/// Only used for extension-defined trigger interfaces (e.g.
+/// `harmion:subscribe/trigger`), which are not part of the manifest trigger
+/// table: their export set is owned by the registered Extension.
 fn contract_has_export(
     contract: &WitContract,
     namespace: &str,
@@ -300,54 +326,26 @@ fn contract_has_export(
         .any(|i| i.namespace() == namespace && i.package() == package && i.interface() == iface)
 }
 
-pub(crate) fn instance_exports_trigger(contract: &WitContract, kind: &str) -> bool {
-    match kind {
-        "http" => contract_has_export(contract, "wasi", "http", "handler"),
-        other => contract_has_export(contract, "systemw", "trigger", other),
-    }
-}
-
-pub(crate) fn node_type_allowed(node_type: NodeType, allowed: &Option<Vec<NodeType>>) -> bool {
-    match allowed {
-        None => true,
-        Some(list) => list.contains(&node_type),
-    }
-}
-
 fn validate_trigger_exports(
     instance: &InstanceManifest,
     contract: &WitContract,
 ) -> Result<(), NodeError> {
-    let has = |kind: &str| instance_exports_trigger(contract, kind);
-    if instance.triggers.http.is_some() && !has("http") {
-        return Err(NodeError::Manifest(
-            "`[triggers.http]` is configured but the component does not export `wasi:http/handler`"
-                .to_owned(),
-        ));
-    }
-    if !instance.triggers.scheduled.is_empty() && !has("scheduled") {
-        return Err(NodeError::Manifest(
-            "scheduled triggers are configured but the component does not export `systemw:trigger/scheduled`"
-                .to_owned(),
-        ));
-    }
-    if !instance.triggers.oneshot.is_empty() && !has("oneshot") {
-        return Err(NodeError::Manifest(
-            "oneshot triggers are configured but the component does not export `systemw:trigger/oneshot`"
-                .to_owned(),
-        ));
-    }
-    if instance.triggers.simple.is_some() && !has("simple") {
-        return Err(NodeError::Manifest(
-            "`[triggers.simple]` is configured but the component does not export `systemw:trigger/simple`"
-                .to_owned(),
-        ));
-    }
-    if instance.triggers.alarm.is_some() && !has("alarm") {
-        return Err(NodeError::Manifest(
-            "`[triggers.alarm]` is configured but the component does not export `systemw:trigger/alarm`"
-                .to_owned(),
-        ));
+    // Every configured kind is checked, enabled or not: a disabled endpoint can
+    // be enabled later without re-uploading the component, so the export
+    // requirement still holds (unchanged from the previous per-literal checks).
+    for kind in TriggerKind::ALL {
+        if !kind.is_configured(instance) {
+            continue;
+        }
+        let Some(export) = kind.wit_export() else {
+            continue;
+        };
+        if !instance_exports_trigger(contract, kind) {
+            return Err(NodeError::Manifest(format!(
+                "{} is configured but the component does not export `{export}`",
+                kind.manifest_label()
+            )));
+        }
     }
     Ok(())
 }
@@ -377,6 +375,21 @@ impl CheckpointSink for StoreCheckpointSink {
 }
 
 impl StoreCheckpointSink {
+    /// Persists one checkpoint.
+    ///
+    /// Ordering contract for `strict`: the delta is replicated to a majority
+    /// **before** it becomes the local committed cut. Replicating afterwards
+    /// (as the previous implementation did) could leave this node holding a
+    /// locally committed `kv_seq` that no peer ever acknowledged — the exact
+    /// loss `strict` promises not to have.
+    ///
+    /// The `(owner, epoch, lease)` check and the local apply are not atomic
+    /// with respect to each other, but they do not need to be: this runs
+    /// inside the per-instance invocation lock
+    /// (`Node::execute_invocation_with_drain`), so no handoff can commit and
+    /// no other trigger can checkpoint for the same instance meanwhile.
+    /// Lease renewal changes only `lease_until`, never the epoch, so the
+    /// post-replication apply still sees the epoch it validated.
     async fn persist_inner(
         &self,
         instance_id: &InstanceId,
@@ -385,7 +398,7 @@ impl StoreCheckpointSink {
         alarm: Option<systemw_domain::AlarmUpdate>,
     ) -> Result<(), String> {
         let (strict, next) = {
-            let mut store = self
+            let store = self
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -416,9 +429,6 @@ impl StoreCheckpointSink {
             let next = current
                 .checked_add(1)
                 .ok_or_else(|| "kv_seq overflow".to_owned())?;
-            store
-                .apply_checkpoint(instance_id, epoch, next, delta, alarm)
-                .map_err(|e| e.to_string())?;
             let strict = store
                 .load_instance(instance_id)
                 .map_err(|e| e.to_string())?
@@ -427,31 +437,54 @@ impl StoreCheckpointSink {
                 });
             (strict, next)
         };
-        if let Some(cluster) = &self.cluster {
-            if strict {
-                if let Err(error) = cluster
-                    .replicate_checkpoint(instance_id, epoch, next, delta, alarm)
-                    .await
-                {
-                    if let Some(node) = self.node.as_ref().and_then(Weak::upgrade) {
-                        node.fence_strict_failure(instance_id).await;
-                    }
-                    return Err(format!("strict replication failed: {error}"));
+
+        let Some(cluster) = &self.cluster else {
+            return self.apply_local_checkpoint(instance_id, epoch, next, delta, alarm);
+        };
+
+        if strict {
+            // Replicate first; only a majority acknowledgement makes this
+            // delta durable enough to become the local cut.
+            if let Err(error) = cluster
+                .replicate_checkpoint(instance_id, epoch, next, delta, alarm)
+                .await
+            {
+                if let Some(node) = self.node.as_ref().and_then(Weak::upgrade) {
+                    node.fence_strict_failure(instance_id).await;
                 }
-            } else {
-                // Non-strict policies replicate asynchronously; missed deltas
-                // are repaired by periodic full snapshots in maintenance.
-                let cluster = Arc::clone(cluster);
-                let instance = instance_id.clone();
-                let delta = delta.clone();
-                tokio::spawn(async move {
-                    let _ = cluster
-                        .replicate_checkpoint(&instance, epoch, next, &delta, alarm)
-                        .await;
-                });
+                return Err(format!("strict replication failed: {error}"));
             }
+            return self.apply_local_checkpoint(instance_id, epoch, next, delta, alarm);
         }
+
+        // Non-strict policies commit locally and replicate asynchronously;
+        // missed deltas are repaired by periodic full snapshots in maintenance.
+        self.apply_local_checkpoint(instance_id, epoch, next, delta, alarm)?;
+        let cluster = Arc::clone(cluster);
+        let instance = instance_id.clone();
+        let delta = delta.clone();
+        tokio::spawn(async move {
+            let _ = cluster
+                .replicate_checkpoint(&instance, epoch, next, &delta, alarm)
+                .await;
+        });
         Ok(())
+    }
+
+    /// Applies an already-validated checkpoint to the local store.
+    fn apply_local_checkpoint(
+        &self,
+        instance_id: &InstanceId,
+        epoch: Epoch,
+        next: u64,
+        delta: &systemw_domain::KvDelta,
+        alarm: Option<systemw_domain::AlarmUpdate>,
+    ) -> Result<(), String> {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .apply_checkpoint(instance_id, epoch, next, delta, alarm)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -896,14 +929,24 @@ impl Node {
         if !exists || self.is_stopped(&instance_id) || extension_changed {
             for (extension, ctx) in &resolved.extension_contexts {
                 extension.check_provisioned(ctx).await.map_err(|err| {
+                    // The provisioning error is a plain message; the stable
+                    // code comes from the extension's health reason when it
+                    // has one, otherwise a generic provisioning code.
+                    let code = extension
+                        .health()
+                        .reason()
+                        .map(|reason| reason.code.clone())
+                        .unwrap_or_else(|| "extension_provisioning_failed".to_owned());
                     NodeError::ExtensionUnavailable {
                         extension: ctx.extension_id.to_string(),
+                        code,
                         reason: err.to_string(),
                     }
                 })?;
                 if let Some(reason) = extension.health().reason() {
                     return Err(NodeError::ExtensionUnavailable {
                         extension: ctx.extension_id.to_string(),
+                        code: reason.code.clone(),
                         reason: format!("{}: {}", reason.code, reason.message),
                     });
                 }
@@ -929,24 +972,52 @@ impl Node {
                 .map_err(|e| NodeError::Serialization(e.to_string()))?,
             updated_at_micros: now,
         };
-        let approval_record = approval.as_ref().map(|approval| CapabilityApprovalRecord {
-            instance_id: instance_id.clone(),
-            app_id: resolved.instance.instance.app.clone(),
-            app_revision_id: resolved.instance.instance.app_revision.clone(),
-            capability_fingerprint: approval.fingerprint.to_string(),
-            approved_by: approval.approved_by.clone(),
-            approved_at_micros: approval.approved_at_micros,
-        });
-        self.with_store(|store| {
+        let (approval_record, implicit_approval) = match &approval {
+            Some(approval) => (
+                CapabilityApprovalRecord {
+                    instance_id: instance_id.clone(),
+                    app_id: resolved.instance.instance.app.clone(),
+                    app_revision_id: resolved.instance.instance.app_revision.clone(),
+                    capability_fingerprint: approval.fingerprint.to_string(),
+                    approved_by: approval.approved_by.clone(),
+                    approved_at_micros: approval.approved_at_micros,
+                },
+                false,
+            ),
+            // No explicit approval is required only when the effective
+            // capability set did not grow (a fresh instance with no
+            // capabilities, or a deletion/shrink: systemw.md §3.5). Record
+            // that decision explicitly so the baseline always has an approval
+            // row to check at execution time. An already-approved fingerprint
+            // keeps its original approver.
+            None => (
+                CapabilityApprovalRecord {
+                    instance_id: instance_id.clone(),
+                    app_id: resolved.instance.instance.app.clone(),
+                    app_revision_id: resolved.instance.instance.app_revision.clone(),
+                    capability_fingerprint: plan.capability_fingerprint.to_string(),
+                    approved_by: IMPLICIT_APPROVAL_APPROVER.to_owned(),
+                    approved_at_micros: now,
+                },
+                true,
+            ),
+        };
+        let stored = self.with_store(|store| {
             store.upsert_instance(&record)?;
             store.commit_control(&instance_id, &committed_control)?;
-            store.save_instance_capabilities(&baseline)?;
-            if let Some(approval_record) = &approval_record {
-                store.record_capability_approval(approval_record)?;
+            if implicit_approval {
+                store.ensure_capability_approval(&approval_record)?;
+            } else {
+                store.record_capability_approval(&approval_record)?;
             }
+            // Enforce that the baseline's fingerprint has an approval row.
+            store.save_instance_capabilities_checked(&baseline)?;
             store.set_setting(&stopped_setting_key(&instance_id), "0")?;
             Ok::<_, systemw_store::StoreError>(())
-        })?;
+        });
+        if let Err(err) = stored {
+            return Err(map_store_error(err));
+        }
         // Re-applying replaces any resident (`simple`) execution of the old
         // manifest before the daemon reconciles the new revision.
         let resident = self
@@ -978,6 +1049,7 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&instance_id);
+        self.drop_checkpoint_health(&instance_id);
         self.stop_extension_triggers(&instance_id);
         Ok(plan)
     }
@@ -1252,16 +1324,29 @@ impl Node {
         resolved: &ResolvedInstance,
     ) -> Result<(), NodeError> {
         let instance_id = &resolved.instance.instance.id;
-        let baseline = self.with_store(|store| store.load_instance_capabilities(instance_id))?;
-        let previous = match baseline {
-            Some(record) => serde_json::from_str::<EffectiveCapabilities>(
-                &record.capabilities_json,
-            )
-            .map_err(|e| NodeError::Serialization(format!("stored capability baseline: {e}")))?,
-            None => EffectiveCapabilities::default(),
+        let (baseline, approvals) = self.with_store(|store| {
+            let baseline = store.load_instance_capabilities(instance_id)?;
+            let approvals = store.load_capability_approvals(instance_id)?;
+            Ok::<_, systemw_store::StoreError>((baseline, approvals))
+        })?;
+        let Some(record) = baseline else {
+            // No applied baseline means this capability set was never
+            // approved through `apply_instance`.
+            return Err(NodeError::ApprovalRequired);
         };
+        let previous = serde_json::from_str::<EffectiveCapabilities>(&record.capabilities_json)
+            .map_err(|e| NodeError::Serialization(format!("stored capability baseline: {e}")))?;
         let diff = resolved.capabilities.diff_against(&previous);
         if diff.requires_approval() {
+            return Err(NodeError::ApprovalRequired);
+        }
+        // The baseline must itself be backed by an approval row: a baseline
+        // written without one (for example after the approval record was lost)
+        // must not keep executing.
+        if !approvals
+            .iter()
+            .any(|approval| approval.capability_fingerprint == record.fingerprint)
+        {
             return Err(NodeError::ApprovalRequired);
         }
         Ok(())
@@ -1361,6 +1446,14 @@ impl Node {
         config.committed_alarm = committed_alarm;
         config.config = resolved.instance.config.clone();
         config.http_policy = http_policy;
+        // Resident `simple` handlers are the only ones the host keeps running
+        // for a long time, so they are the only ones whose forgotten
+        // `checkpoint()` the node's tick can observe (systemw.md §9).
+        if let TriggerInvocation::Simple = &invocation {
+            config.kv_limits = config
+                .kv_limits
+                .with_checkpoint_health(self.checkpoint_health_id(&instance_id));
+        }
         if let Some(weak) = self.self_ref.get() {
             let mut chain = (*internal_chain).clone();
             chain.insert(instance_id.clone());
@@ -1484,7 +1577,7 @@ impl Node {
                 self.node_type.as_str()
             )));
         }
-        if !instance_exports_trigger(&resolved.contract, "oneshot") {
+        if !instance_exports_trigger(&resolved.contract, &TriggerKind::Oneshot) {
             return Err(NodeError::Conflict(
                 "component does not export `systemw:trigger/oneshot`".to_owned(),
             ));
@@ -1553,7 +1646,7 @@ impl Node {
             )));
         }
         let resolved = self.resolve_stored_instance(instance_id)?;
-        if !instance_exports_trigger(&resolved.contract, "alarm") {
+        if !instance_exports_trigger(&resolved.contract, &TriggerKind::Alarm) {
             return Err(NodeError::Conflict(
                 "component does not export `systemw:trigger/alarm`".to_owned(),
             ));
@@ -1646,7 +1739,7 @@ impl Node {
                 self.node_type.as_str()
             )));
         }
-        if !instance_exports_trigger(&resolved.contract, "http") {
+        if !instance_exports_trigger(&resolved.contract, &TriggerKind::Http) {
             return Err(NodeError::Conflict(
                 "component does not export `wasi:http/handler`".to_owned(),
             ));
@@ -1687,7 +1780,7 @@ impl Node {
             .http
             .as_ref()
             .is_some_and(|http| http.enabled && http.ingress == Ingress::Local)
-            && instance_exports_trigger(&resolved.contract, "http");
+            && instance_exports_trigger(&resolved.contract, &TriggerKind::Http);
         if !exposed {
             return Err(NodeError::NotFound(format!(
                 "instance `{instance_id}` does not expose a local Surface"
