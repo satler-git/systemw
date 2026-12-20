@@ -43,7 +43,7 @@
   - `CheckpointSink` を async 化し、strict 時のみローカル commit 後に複製 ACK を待つ
 - `systemwd`: `--cluster-bootstrap` / `--cluster-join` / `--cluster-peer` / `--cluster-listen` / `--cluster-n0` / `--cluster-secret-key`、`HandoffInstance` の実動作、tick での `maintain_cluster`、shutdown 時の cluster close
 - `systemw`: `cluster endpoint-id --secret-key <64hex>`（peer 設定用）、`cluster status [--json]`、`cluster members [--json]`、`cluster leave`
-- 管理 API v3: `ClusterStatus`（role / leader / Active Membership / peer 一覧）と `ClusterLeave`（所有インスタンスの自動 handoff 後に Raft 構成変更で離脱）
+- 管理 API v4: `ClusterStatus`（role / leader / Active Membership / peer 一覧）と `ClusterLeave`（所有インスタンスの自動 handoff 後に Raft 構成変更で離脱）
 
 ## 3. 検証
 
@@ -135,6 +135,6 @@
     `replicate_package_to_peers` による package 配布
   - strict 失敗時のフェンス (`fence_strict_failure`) と全量スナップショット再同期解除
   - optimistic のローカル takeover / ローカル lease 更新 / Raft 回復時調停
-  - SIGINT/SIGTERM の正常離脱（handoff + remove_member）、管理 API v3 の `ClusterStatus` / `ClusterLeave` と CLI `cluster status` / `cluster members` / `cluster leave`
+  - SIGINT/SIGTERM の正常離脱（handoff + remove_member）、管理 API v4 の `ClusterStatus` / `ClusterLeave` と CLI `cluster status` / `cluster members` / `cluster leave`
   - 追加テスト: `new_follower_receives_full_snapshot_after_log_purge`、
     `non_strict_replication_and_optimistic_isolated_start`
