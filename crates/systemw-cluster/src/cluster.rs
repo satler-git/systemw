@@ -24,7 +24,7 @@ use crate::host::{Artifact, HandoffPackage, HostReadiness, NodeHost, ProxyReques
 use crate::raft::{
     ControlCommand, ControlReply, LogStore, RaftNetworkFactory, RaftWireRpc, StateMachineStore,
     TypeConfig, WireAppendResult, WireInstallSnapshot, WireSnapshotResponse,
-    WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
+    RaftTiming, WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
 };
 use crate::transport::{
     ALPN_CONTROL, ALPN_HTTP, ALPN_STATE, PeerDirectory, RPC_TIMEOUT, Transport, WireReply,
@@ -50,6 +50,8 @@ pub struct ClusterConfig {
     pub max_skew_micros: u64,
     /// Maximum time a proxy holds a request during a handoff.
     pub proxy_hold_timeout: Duration,
+    /// Raft heartbeat and election timing.
+    pub raft_timing: RaftTiming,
     /// Overall budget for `ClusterNode::join`.
     ///
     /// A join is one long leader-side operation (learner add, blocking
@@ -108,6 +110,7 @@ impl ClusterConfig {
             lease_ttl_micros: 30_000_000,
             max_skew_micros: 1_000_000,
             proxy_hold_timeout: Duration::from_secs(5),
+            raft_timing: RaftTiming::default(),
             join_timeout: Duration::from_secs(90),
             rpc_timeout: RPC_TIMEOUT,
             bootstrap_leader_timeout: Duration::from_secs(10),
@@ -157,6 +160,12 @@ impl ClusterConfig {
     /// Sets the overall budget for [`ClusterNode::join`].
     pub fn with_join_timeout(mut self, timeout: Duration) -> Self {
         self.join_timeout = timeout;
+        self
+    }
+
+    /// Sets the Raft heartbeat and election timing.
+    pub fn with_raft_timing(mut self, timing: RaftTiming) -> Self {
+        self.raft_timing = timing;
         self
     }
 
@@ -590,7 +599,7 @@ impl ClusterNode {
         let state_machine = StateMachineStore::new(db)?;
         let raft = Raft::new(
             raft_id(&config.node_id),
-            raft_config(config.snapshot_logs)?,
+            raft_config(config.snapshot_logs, config.raft_timing)?,
             RaftNetworkFactory::new(Arc::clone(&transport)),
             log_store,
             state_machine.clone(),

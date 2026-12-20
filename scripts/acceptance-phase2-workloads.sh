@@ -137,7 +137,7 @@ start_systemwd() {
   SP=$!
   for _ in $(seq 1 100); do systemw status >/dev/null 2>&1 && break; sleep 0.1; done
   for _ in $(seq 1 100); do
-    systemw harmion status 2>/dev/null | grep -q '"health_code": "ok"' && break
+    grep -q '"health_code": "ok"' <<<"$(systemw harmion status 2>/dev/null)" && break
     sleep 0.1
   done
 }
@@ -176,7 +176,7 @@ PY
 "$HARMION_BIN" --node "$NODE" connect-approve "$CID" >/dev/null 2>&1 || fail "connect-approve failed"
 if ! wait "$CP"; then fail "harmion connect failed"; fi
 CP=""
-systemw harmion status | grep -q '"health_code": "ok"' || fail "health not ok after connect"
+grep -q '"health_code": "ok"' <<<"$(systemw harmion status)" || fail "health not ok after connect"
 
 cp "$WASM_HARMION" "$WORK/guest_harmion.wasm"
 cp "$WASM_COLLECTOR" "$WORK/billing_collector.wasm"

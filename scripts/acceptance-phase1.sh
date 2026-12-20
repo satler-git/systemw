@@ -115,28 +115,28 @@ start_daemon() {
 
 echo "[1] daemon start, app build/publish + status"
 start_daemon
-systemw status | grep -q '"node_id": "accept-node"'
-target/debug/systemw app build --manifest "$WORK/systemw-app.toml" | grep -q 'digest sha256:'
-systemw app publish --manifest "$WORK/systemw-app.toml" | grep -q 'published'
+grep -q '"node_id": "accept-node"' <<<"$(systemw status)"
+grep -q 'digest sha256:' <<<"$(target/debug/systemw app build --manifest "$WORK/systemw-app.toml")"
+grep -q 'published' <<<"$(systemw app publish --manifest "$WORK/systemw-app.toml")"
 
 echo "[2] secret set, instance apply approval"
-printf 'phase1-secret\n' | systemw secret set openai-personal | grep -q 'stored'
-systemw secret list | grep -qx 'openai-personal'
+grep -q 'stored' <<<"$(printf 'phase1-secret\n' | systemw secret set openai-personal)"
+grep -qx 'openai-personal' <<<"$(systemw secret list)"
 apply_out="$(systemw instance apply "$WORK/instance.toml" --yes)"
-echo "$apply_out" | grep -q 'fingerprint: sha256:'
-echo "$apply_out" | grep -q 'applied instance `demo`'
-systemw instance ps | grep -q '"instance_id": "demo"'
+grep -q 'fingerprint: sha256:' <<<"$(echo "$apply_out")"
+grep -q 'applied instance `demo`' <<<"$(echo "$apply_out")"
+grep -q '"instance_id": "demo"' <<<"$(systemw instance ps)"
 
 echo "[3] oneshot + external HTTPS Secret injection"
 if [[ "$(systemw instance kv demo --key seed_prompt)" == "acceptance-prompt" ]]; then
   echo "unexpected pre-run seed_prompt" >&2
   exit 1
 fi
-systemw instance run demo --trigger seed | grep -q 'completed'
+grep -q 'completed' <<<"$(systemw instance run demo --trigger seed)"
 [[ "$(systemw instance kv demo --key seed_prompt)" == "acceptance-prompt" ]]
 [[ "$(systemw instance kv demo --key seed_count)" == "1" ]]
 run_out="$(systemw instance run demo --trigger http-live)"
-echo "$run_out" | grep -q 'completed'
+grep -q 'completed' <<<"$(echo "$run_out")"
 [[ "$(systemw instance kv demo --key http_live_status)" == "200" ]]
 [[ "$(systemw instance kv demo --key http_live_authenticated)" == "true" ]]
 [[ "$(systemw instance kv demo --key http_live_guest_echo)" == "false" ]]
@@ -191,13 +191,13 @@ for _ in $(seq 1 30); do
   sleep 0.5
 done
 [[ "$(systemw instance kv demo --key schedule_prompt)" == "acceptance-prompt" ]]
-systemw instance logs demo | grep -q 'scheduled:poll'
-systemw instance logs demo | grep -q 'oneshot:http-live'
-systemw instance kv demo | grep -q 'seed_prompt'
-systemw instance kv demo | grep -q 'acceptance-prompt'
+grep -q 'scheduled:poll' <<<"$(systemw instance logs demo)"
+grep -q 'oneshot:http-live' <<<"$(systemw instance logs demo)"
+grep -q 'seed_prompt' <<<"$(systemw instance kv demo)"
+grep -q 'acceptance-prompt' <<<"$(systemw instance kv demo)"
 
 echo "[6] stop blocks new triggers; handoff unsupported on standalone; secret rm"
-systemw instance stop demo | grep -q 'stopped'
+grep -q 'stopped' <<<"$(systemw instance stop demo)"
 if systemw instance run demo --trigger seed >/dev/null 2>&1; then
   echo "stopped instance still accepted a trigger" >&2
   exit 1
@@ -206,7 +206,7 @@ if systemw instance handoff demo >/dev/null 2>&1; then
   echo "standalone handoff should fail" >&2
   exit 1
 fi
-systemw secret rm openai-personal | grep -q 'removed'
+grep -q 'removed' <<<"$(systemw secret rm openai-personal)"
 [[ -z "$(systemw secret list)" ]]
 
 echo "[7] daemon restart restores committed KV/logs"
@@ -217,12 +217,12 @@ start_daemon
 [[ "$(systemw instance kv demo --key seed_prompt)" == "acceptance-prompt" ]]
 [[ "$(systemw instance kv demo --key http_last_path)" == "/ok" ]]
 [[ "$(systemw instance kv demo --key schedule_prompt)" == "acceptance-prompt" ]]
-systemw instance ps | grep -q '"instance_id": "demo"'
-systemw instance logs demo | grep -q 'scheduled:poll'
+grep -q '"instance_id": "demo"' <<<"$(systemw instance ps)"
+grep -q 'scheduled:poll' <<<"$(systemw instance logs demo)"
 
 echo "[8] systemw dev (ephemeral in-process runtime)"
 DEV="$(SYSTEMW_SECRET_OPENAI_PERSONAL=phase1-secret target/debug/systemw dev --instance "$WORK/instance.toml" --trigger seed)"
-echo "$DEV" | grep -q 'dev: trigger completed'
-echo "$DEV" | grep -q '"seed_prompt": "acceptance-prompt"'
+grep -q 'dev: trigger completed' <<<"$(echo "$DEV")"
+grep -q '"seed_prompt": "acceptance-prompt"' <<<"$(echo "$DEV")"
 
 echo "PHASE1 ACCEPTANCE OK"

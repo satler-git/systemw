@@ -156,19 +156,19 @@ PY
 echo "[1] start two clustered daemons"
 start_a
 start_b
-cli_a status | grep -q '"node_id": "node-a"'
-cli_b status | grep -q '"node_id": "node-b"'
+grep -q '"node_id": "node-a"' <<<"$(cli_a status)"
+grep -q '"node_id": "node-b"' <<<"$(cli_b status)"
 
 echo "[2] publish/apply on A, node-local secret on both"
-cli_a app build --manifest "$WORK/systemw-app.toml" | grep -q 'digest sha256:'
-cli_a app publish --manifest "$WORK/systemw-app.toml" | grep -q 'published'
-printf 'phase3-secret\n' | cli_a secret set openai-personal | grep -q 'stored'
-printf 'phase3-secret\n' | cli_b secret set openai-personal | grep -q 'stored'
+grep -q 'digest sha256:' <<<"$(cli_a app build --manifest "$WORK/systemw-app.toml")"
+grep -q 'published' <<<"$(cli_a app publish --manifest "$WORK/systemw-app.toml")"
+grep -q 'stored' <<<"$(printf 'phase3-secret\n' | cli_a secret set openai-personal)"
+grep -q 'stored' <<<"$(printf 'phase3-secret\n' | cli_b secret set openai-personal)"
 apply_out="$(cli_a instance apply "$WORK/instance.toml" --yes)"
-echo "$apply_out" | grep -q 'applied instance `demo`'
+grep -q 'applied instance `demo`' <<<"$(echo "$apply_out")"
 
 echo "[3] strict checkpoint on A replicates to B"
-cli_a instance run demo --trigger seed | grep -q 'completed'
+grep -q 'completed' <<<"$(cli_a instance run demo --trigger seed)"
 [[ "$(cli_a instance kv demo --key seed_count)" == "1" ]]
 replicated=0
 for _ in $(seq 1 100); do
@@ -189,7 +189,7 @@ if cli_a instance run demo --trigger seed >/dev/null 2>&1; then
   echo "old owner still accepted a trigger after handoff" >&2
   exit 1
 fi
-cli_b instance run demo --trigger seed | grep -q 'completed'
+grep -q 'completed' <<<"$(cli_b instance run demo --trigger seed)"
 [[ "$(cli_b instance kv demo --key seed_count)" == "2" ]]
 back=0
 for _ in $(seq 1 100); do
@@ -207,7 +207,7 @@ EPOCH_BA="$(handoff_epoch "$TMP/handoff-ba.out" node-a)" \
   || { echo "handoff B->A failed: $(cat "$TMP/handoff-ba.out")" >&2; exit 1; }
 [[ "$EPOCH_BA" -gt "$EPOCH_AB" ]] \
   || { echo "handoff epoch did not increase: $EPOCH_AB -> $EPOCH_BA" >&2; exit 1; }
-cli_a instance run demo --trigger seed | grep -q 'completed'
+grep -q 'completed' <<<"$(cli_a instance run demo --trigger seed)"
 [[ "$(cli_a instance kv demo --key seed_count)" == "3" ]]
 
 if grep -R -a -q 'phase3-secret' "$TMP/data-a" "$TMP/data-b" "$TMP/daemon-a.log" "$TMP/daemon-b.log"; then
@@ -216,7 +216,7 @@ if grep -R -a -q 'phase3-secret' "$TMP/data-a" "$TMP/data-b" "$TMP/daemon-a.log"
 fi
 
 echo "[6] cluster status/members and manual leave"
-cli_a cluster status | grep -q 'active members:'
+grep -q 'active members:' <<<"$(cli_a cluster status)"
 cli_a cluster status --json | python3 -c '
 import json, sys
 status = json.load(sys.stdin)
@@ -237,7 +237,7 @@ for node_id, peer in peers.items():
         sys.exit(f"member {node_id} has no endpoint_id")
 ' || { echo "cluster members did not report node-a and node-b with endpoint ids" >&2; exit 1; }
 # A owns demo here; leave must hand it off to B before removing A.
-cli_a cluster leave | grep -q 'left the Active Membership'
+grep -q 'left the Active Membership' <<<"$(cli_a cluster leave)"
 left=0
 for _ in $(seq 1 150); do
   if cli_b cluster status --json | python3 -c 'import json,sys; status=json.load(sys.stdin); sys.exit(0 if status["active_members"] == ["node-b"] else 1)'; then
@@ -262,7 +262,7 @@ for _ in $(seq 1 150); do
 done
 [[ "$leader" == "1" ]] || { echo "B did not become the Raft leader after A left" >&2; exit 1; }
 [[ "$(cli_b instance kv demo --key seed_count)" == "3" ]]
-cli_b instance run demo --trigger seed | grep -q 'completed'
+grep -q 'completed' <<<"$(cli_b instance run demo --trigger seed)"
 [[ "$(cli_b instance kv demo --key seed_count)" == "4" ]]
 
 echo "PHASE3 ACCEPTANCE OK"

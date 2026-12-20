@@ -1311,13 +1311,41 @@ pub struct WireTransferLeaderResponse {
 /// Application state machine wrapper re-exported for the cluster.
 pub type RaftHandle = Raft<TypeConfig, StateMachineStore>;
 
+/// Raft heartbeat and election timing, in milliseconds.
+///
+/// These were fixed constants, which leaves no way to trade faster failover
+/// against spurious elections on a loaded host or a high-latency link. The
+/// defaults are the values that were hardcoded before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaftTiming {
+    /// Interval between leader heartbeats.
+    pub heartbeat_interval_ms: u64,
+    /// Lower bound of the randomised election timeout.
+    pub election_timeout_min_ms: u64,
+    /// Upper bound of the randomised election timeout.
+    pub election_timeout_max_ms: u64,
+}
+
+impl Default for RaftTiming {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval_ms: 100,
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+        }
+    }
+}
+
 /// Helper for building the validated OpenRaft configuration.
-pub fn raft_config(snapshot_logs: Option<u64>) -> Result<Arc<Config>, ClusterError> {
+pub fn raft_config(
+    snapshot_logs: Option<u64>,
+    timing: RaftTiming,
+) -> Result<Arc<Config>, ClusterError> {
     let mut config = Config {
         cluster_name: "systemw".to_owned(),
-        heartbeat_interval: 100,
-        election_timeout_min: 300,
-        election_timeout_max: 600,
+        heartbeat_interval: timing.heartbeat_interval_ms,
+        election_timeout_min: timing.election_timeout_min_ms,
+        election_timeout_max: timing.election_timeout_max_ms,
         enable_tick: true,
         enable_heartbeat: true,
         enable_elect: true,
@@ -1354,6 +1382,29 @@ pub type ClientWriteResult = Result<
 mod tests {
     use super::*;
     use openraft::type_config::alias::MembershipOf;
+
+    #[test]
+    fn raft_timing_is_applied_to_the_validated_config() {
+        // Defaults must reproduce the constants that were hardcoded before the
+        // timing became configurable.
+        let default = raft_config(None, RaftTiming::default()).unwrap();
+        assert_eq!(default.heartbeat_interval, 100);
+        assert_eq!(default.election_timeout_min, 300);
+        assert_eq!(default.election_timeout_max, 600);
+
+        let tuned = raft_config(
+            None,
+            RaftTiming {
+                heartbeat_interval_ms: 250,
+                election_timeout_min_ms: 1_500,
+                election_timeout_max_ms: 3_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(tuned.heartbeat_interval, 250);
+        assert_eq!(tuned.election_timeout_min, 1_500);
+        assert_eq!(tuned.election_timeout_max, 3_000);
+    }
 
     #[test]
     fn vote_request_bincode_roundtrip() {

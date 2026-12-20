@@ -216,10 +216,10 @@ SP=""
   --surface-addr 127.0.0.1:0 >> "$TMP/systemwd.log" 2>&1 & SP=$!
 for _ in $(seq 1 100); do systemw status >/dev/null 2>&1 && break; sleep 0.1; done
 for _ in $(seq 1 100); do
-  systemw harmion status 2>/dev/null | grep -q '"health_code": "ok"' && break
+  grep -q '"health_code": "ok"' <<<"$(systemw harmion status 2>/dev/null)" && break
   sleep 0.1
 done
-systemw harmion status | grep -q '"health_code": "ok"' || fail "health not restored after restart"
+grep -q '"health_code": "ok"' <<<"$(systemw harmion status)" || fail "health not restored after restart"
 wait_kv_ge sub_snapshot_events "$((SNAP_BEFORE + 1))" >/dev/null \
   || fail "subscription did not deliver an initial snapshot after restart"
 [[ "$(kv sub_processed)" == "$PROCESSED_BEFORE" ]] \
@@ -235,7 +235,7 @@ systemw instance run harmion-demo --trigger typed-error > "$TMP/run-typed-error.
 TYPED="$(kv typed_error)"
 [[ "$TYPED" != "ok" && "$TYPED" != "(missing)" ]] || fail "typed error was not returned to guest: $TYPED"
 for _ in $(seq 1 100); do
-  systemw harmion status 2>/dev/null | grep -q '"health_code": "harmion_unreachable"' && break
+  grep -q '"health_code": "harmion_unreachable"' <<<"$(systemw harmion status 2>/dev/null)" && break
   sleep 0.1
 done
 systemw harmion status > "$TMP/status-after-outage.json" || true
