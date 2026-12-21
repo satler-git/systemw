@@ -1,5 +1,15 @@
 //! Node-level integration for an optional extension providing
 //! `harmion:content` and a host-managed subscribe trigger source.
+//!
+//! This exercises the runtime's Harmion host bindings, which are compiled only
+//! under `systemw-runtime/ext-harmion`. The node crate forwards that as its own
+//! `ext-harmion` feature, and it is *not* a default: the bindings are what makes
+//! the core runtime depend on a concrete external system. Run this suite with
+//! `cargo test -p systemw-node --features ext-harmion`, or as part of
+//! `cargo test --workspace` (which unifies features and enables it through
+//! `systemwd`'s default `ext-harmion`). Without the feature the guest cannot be
+//! instantiated at all, so the suite is skipped rather than failing.
+#![cfg(feature = "ext-harmion")]
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;

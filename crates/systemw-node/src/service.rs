@@ -463,10 +463,37 @@ impl StoreCheckpointSink {
         let cluster = Arc::clone(cluster);
         let instance = instance_id.clone();
         let delta = delta.clone();
+        // Hold the node weakly so a failed replication can be recorded in the
+        // instance log, not just dropped. The store rejects a stale `kv_seq`
+        // with `SequenceRegression`, so an out-of-order async delta is refused
+        // rather than applied — but it is then *lost* until the periodic full
+        // snapshot repairs it, and that must be visible to an operator.
+        let node = self.node.clone();
         tokio::spawn(async move {
-            let _ = cluster
+            if let Err(error) = cluster
                 .replicate_checkpoint(&instance, epoch, next, &delta, alarm)
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    instance = %instance,
+                    epoch = epoch.get(),
+                    kv_seq = next,
+                    error = %error,
+                    "asynchronous checkpoint replication failed; the delta is lost until a full snapshot"
+                );
+                if let Some(node) = node.as_ref().and_then(Weak::upgrade) {
+                    let entry = StoredLog {
+                        timestamp_micros: now_micros(),
+                        level: "warn".to_owned(),
+                        message: format!(
+                            "asynchronous checkpoint replication failed at kv_seq {next}: {error}"
+                        ),
+                    };
+                    let _ = node.with_store(|store| {
+                        store.append_logs(&instance, std::slice::from_ref(&entry))
+                    });
+                }
+            }
         });
         Ok(())
     }

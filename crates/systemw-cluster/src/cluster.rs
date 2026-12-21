@@ -1978,8 +1978,14 @@ impl ClusterNode {
                 hash: hash.to_hex(),
             });
         }
+        // Every peer is told to stage the package so a later handoff can move to
+        // it. A peer that cannot be reached, or that reports itself unable to
+        // host the instance, must be visible: silently ignoring it leaves the
+        // cluster believing a handoff target is prepared when it is not.
+        let mut ready: Vec<NodeId> = Vec::new();
+        let mut unavailable: Vec<String> = Vec::new();
         for peer in active.iter().filter(|node| **node != source) {
-            let _ = self
+            let outcome = self
                 .transport
                 .call::<_, HostReadiness>(
                     peer,
@@ -1992,7 +1998,48 @@ impl ClusterNode {
                     },
                 )
                 .await;
+            match outcome {
+                Ok(HostReadiness::Ready) => ready.push(peer.clone()),
+                Ok(HostReadiness::Unavailable(reason)) => {
+                    tracing::debug!(
+                        instance = %instance,
+                        peer = %peer,
+                        reason = %reason,
+                        "peer declined to stage the handoff package"
+                    );
+                    unavailable.push(format!("{peer} (unavailable: {reason})"));
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        instance = %instance,
+                        peer = %peer,
+                        error = %error.message,
+                        "peer did not stage the handoff package"
+                    );
+                    unavailable.push(format!("{peer} ({})", error.message));
+                }
+            }
         }
+        if ready.is_empty() && !unavailable.is_empty() {
+            // One actionable line rather than a warn per peer: this runs on a
+            // timer, and a peer being down is not itself a problem — having no
+            // prepared handoff target anywhere is.
+            tracing::warn!(
+                instance = %instance,
+                peers = %unavailable.join("; "),
+                "no peer staged the handoff package"
+            );
+            return Err(ClusterError::Unavailable(format!(
+                "no peer staged the handoff package for `{instance}`: {}",
+                unavailable.join("; ")
+            )));
+        }
+        tracing::debug!(
+            instance = %instance,
+            ready = ready.len(),
+            unavailable = unavailable.len(),
+            "handoff package staged on peers"
+        );
         Ok(())
     }
 

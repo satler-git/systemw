@@ -1313,7 +1313,18 @@ impl Node {
                             let cluster = Arc::clone(&cluster);
                             let task_instance = instance.clone();
                             tokio::spawn(async move {
-                                let _ = cluster.replicate_package_to_peers(&task_instance).await;
+                                // Logged by `replicate_package_to_peers`; the
+                                // error only matters for observability here,
+                                // since this task is retried on the next tick.
+                                if let Err(error) =
+                                    cluster.replicate_package_to_peers(&task_instance).await
+                                {
+                                    tracing::debug!(
+                                        instance = %task_instance,
+                                        error = %error,
+                                        "handoff package sync did not reach any peer"
+                                    );
+                                }
                             });
                         }
                         let snapshot_due = {

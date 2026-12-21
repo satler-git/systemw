@@ -567,6 +567,32 @@ async fn non_strict_replication_and_optimistic_isolated_start() {
         b.kv_get(&instance, "seed_count").unwrap().as_deref(),
         Some(b"2".as_slice())
     );
+    // B committed locally while isolated, so its asynchronous replication must
+    // have failed. That delta is lost until a full snapshot repairs it, so the
+    // failure has to be visible in the instance log rather than discarded. The
+    // replication runs in a spawned task, so wait for it rather than reading
+    // immediately.
+    let deadline = std::time::Instant::now() + convergence_deadline();
+    loop {
+        let logged = b
+            .instance_logs(&instance, Some(200))
+            .unwrap()
+            .iter()
+            .any(|entry| entry.message.contains("asynchronous checkpoint replication failed"));
+        if logged {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a failed asynchronous replication must be recorded in the instance log; got: {:?}",
+            b.instance_logs(&instance, Some(200))
+                .unwrap()
+                .iter()
+                .map(|entry| entry.message.clone())
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     maint_a.abort();
     maint_b.abort();
     maint_c.abort();
