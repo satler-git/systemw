@@ -668,10 +668,17 @@ impl Node {
             let id = ExtId::parse(name).map_err(|err| {
                 NodeError::Manifest(format!("invalid `[ext.{name}]` identifier: {err}"))
             })?;
-            let extension = self.extension(&id).ok_or_else(|| {
-                NodeError::Manifest(format!(
+            // A stable code, not a `Manifest` error: "this node does not have
+            // the extension enabled" is an availability fact an operator acts
+            // on (place the instance elsewhere, or enable the extension), not a
+            // malformed manifest. Reporting it as a manifest error also made
+            // the placement path look like a validation failure.
+            let extension = self.extension(&id).ok_or_else(|| NodeError::ExtensionUnavailable {
+                extension: id.to_string(),
+                code: "extension_not_enabled".to_owned(),
+                reason: format!(
                     "extension `{id}` is configured by `[ext.{name}]` but is not enabled on this node"
-                ))
+                ),
             })?;
             let raw = toml::to_string(table).map_err(|err| {
                 NodeError::Manifest(format!(
