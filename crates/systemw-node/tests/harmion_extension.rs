@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
+use systemw_cluster::{HostReadiness, NodeHost};
 use systemw_domain::{ExtId, InstanceId, NodeId, TriggerName};
+use systemw_node::cluster_handler::NodeClusterHost;
 use systemw_node::{Node, NodeConfig, NodeError};
 use systemw_protocol::admin::{ArtifactRef, CapabilityApproval};
 use systemw_protocol::digest::{BlobId, ContentDigest, compute_revision_id};
@@ -336,4 +338,29 @@ async fn unhealthy_extension_rejects_placement_and_ready_extension_runs_triggers
         Some(b"node-body".as_slice())
     );
     node.stop_extension_triggers(&id);
+
+    // The placement gate that handoff target selection and takeover use is
+    // `probe_readiness`. A healthy extension makes this node eligible; an
+    // unhealthy one must make it ineligible, so an instance is never migrated
+    // onto a node whose extension cannot serve it.
+    let host = NodeClusterHost::new(Arc::downgrade(&node));
+    assert!(
+        matches!(
+            host.probe_readiness(&id).await.unwrap(),
+            HostReadiness::Ready
+        ),
+        "a node with a healthy extension must be a placement candidate"
+    );
+    *extension.health.write().unwrap() = HealthStatus::unavailable(
+        "reauth_required",
+        "the Harmion credential expired while the instance was running",
+    );
+    match host.probe_readiness(&id).await.unwrap() {
+        HostReadiness::Unavailable(reason) => assert!(
+            reason.contains("harmion") && reason.contains("reauth_required"),
+            "the reason must name the unhealthy extension, got: {reason}"
+        ),
+        HostReadiness::Ready => panic!("an unhealthy extension must not be a placement candidate"),
+    }
+    *extension.health.write().unwrap() = HealthStatus::Ready;
 }
