@@ -6,16 +6,24 @@
 背景・監査結果・残リストは [audit-2026-12-20.md](audit-2026-12-20.md)、Extension 境界の設計は
 [extension-capability-boundary.md](extension-capability-boundary.md) を参照。
 
-現在地: Phase 1〜3 は実装・検証済み（テスト 257 件、受入 4 本、TLA+ 3 設定）。
+現在地: Phase 1〜3 は実装・検証済み（テスト 258 件、受入 4 本、TLA+ 3 設定）。
 「単一実行保証を壊す」問題はすべて解消済み。**実運用はまだ行っていない**ため、
 Stage 1〜2 を終えたら実運用のタイミングまで待つ方針。
+
+> **実施済み（2026-12-21）**: Stage 1〜2 は完了した。CI（`.github/workflows/ci.yml`）、
+> 既知フレークの隔離（`scripts/ci/run-workspace-tests.sh`）、不変条件の規約
+> （[architecture.md](architecture.md) §4）、死んだピア検知の実測
+> （[operations.md](operations.md) §6.1）、3 ノード受入
+> （`scripts/acceptance-phase3-3node.sh`）、運用ガイド（[operations.md](operations.md)）が入っている。
+> 結果と新しい所見は [audit-2026-12-20.md](audit-2026-12-20.md) の「Stage 1〜2 の結果」を参照。
+> **Stage 2.1 の結論: QUIC keep-alive は既定で有効であり、追加しない**（15s は `rpc_timeout` そのもの）。
 
 ## 前提: 検証の実行方法
 
 ```sh
 cargo fmt --all -- --check                                  # 差分 0 を保つ
 cargo check --workspace --all-targets                       # 警告 0 を保つ
-cargo test --workspace --no-fail-fast -- --test-threads=1   # 257 passed が基準
+cargo test --workspace --no-fail-fast -- --test-threads=1   # 258 passed が基準
 cargo build -p systemwd -p systemw
 SKIP_BUILD=1 bash scripts/acceptance-phase1.sh              # 同 phase2 / phase2-workloads / phase3
 ```

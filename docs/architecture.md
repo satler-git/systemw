@@ -241,6 +241,27 @@ CI を追加する場合も `--test-threads=1` を必須とすること。
 
 `cargo fmt --all -- --check` は差分 0 を保つこと。
 
+### 安全性の不変条件は「突然変異で落ちるテスト」で固定する
+
+規約: **不変条件を守っていると認めるのは、その不変条件を破る変更（突然変異）を入れたときに
+実際に FAIL することを確認したテストだけ**とする。テストが存在するだけでは認めない。
+対象コードに到達していない・常に真になる「空虚なテスト」を防ぐのが目的
+（過去に、有権者を落とす strict テストが checkpoint に到達していないことが検証で判明した）。
+
+現在この規約で固定している不変条件:
+
+| 不変条件 | テスト | 突然変異（確認方法） |
+|---|---|---|
+| strict 複製失敗時にローカル `kv_seq` が前進しない | `a_failed_strict_replication_does_not_advance_the_local_cut`（`crates/systemw-node/tests/cluster.rs`） | 失敗時にローカル確定させると FAIL |
+| baseline には承認行が必要 | `apply_instance_atomic_rolls_back_every_write_when_the_baseline_is_unapproved`（`crates/systemw-store/tests/store.rs`） | 承認検査を外すと FAIL |
+| unhealthy な Extension のノードは配置候補にならない | `unhealthy_extension_rejects_placement_and_ready_extension_runs_triggers`（`crates/systemw-node/tests/harmion_extension.rs`、`ext-harmion` feature） | health チェックを無効化すると FAIL |
+| 除名ノードは再参加できない（リーダー再起動後も） | `a_removed_node_stays_removed_after_the_leader_restarts`（`crates/systemw-cluster/tests/cluster.rs`） | 除名集合をメモリに戻すと FAIL |
+| strict checkpoint は複製 ACK が先 | `three_node_strict_replication_requires_majority`（`crates/systemw-cluster/tests/cluster.rs`） | 順序を戻すと FAIL |
+
+新しい不変条件を足すときは、同じく突然変異で FAIL することを確認してからこの表に載せる。
+突然変異の内容と結果は PR / コミットメッセージ、または `docs/audit-2026-12-20.md` の
+残リストに記録する。
+
 Phase 1 の検証:
 - `cargo test --workspace`（runtime/store/node/protocol/client/CLI/daemon のユニット・統合テスト）
 - `scripts/acceptance-phase1.sh`: daemon 起動 → `app build/publish` → `secret set` → `instance apply --yes` → oneshot/HTTP Surface → scheduled cron → 再起動復元 → 実 HTTPS（httpbin `/bearer` の応答本文で認証とゲスト指定ヘッダ上書きを確認）への Secret 注入 → `systemw dev` までを確認
