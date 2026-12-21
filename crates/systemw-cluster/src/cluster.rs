@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use systemw_domain::{
     ActiveMembership, AlarmUpdate, CommittedControl, ControlState, Epoch, InstanceId, KvDelta,
     NodeId, UnixMicros,
 };
+use tokio::sync::Semaphore;
 
 use crate::host::{Artifact, HandoffPackage, HostReadiness, NodeHost, ProxyRequest, ProxyResponse};
 use crate::raft::{
@@ -31,6 +33,22 @@ use crate::transport::{
     encode_node_addr, endpoint_addr, ok_reply, read_frame, write_frame,
 };
 use crate::{ClusterError, ControlPlane};
+
+/// QUIC application error code used to reset a bi-directional stream that is
+/// refused because the node is already serving [`ClusterConfig::max_streams`]
+/// streams concurrently.
+///
+/// Non-zero so a peer can tell an overload rejection apart from a normal
+/// stream error.
+const STREAM_OVERLOAD_CODE: u32 = 11;
+
+/// Default cap on concurrent inbound cluster connections (see
+/// [`ClusterConfig::max_connections`]).
+const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// Default cap on concurrently served bi-directional streams (see
+/// [`ClusterConfig::max_streams`]).
+const DEFAULT_MAX_STREAMS: usize = 1024;
 
 /// Configuration for one cluster node.
 #[derive(Debug, Clone)]
@@ -86,6 +104,23 @@ pub struct ClusterConfig {
     pub secret_key: Option<[u8; 32]>,
     /// Optional Raft snapshot threshold (logs since last snapshot).
     pub snapshot_logs: Option<u64>,
+    /// Maximum number of inbound cluster connections accepted concurrently.
+    ///
+    /// Each accepted connection owns one task, so this bounds how many
+    /// connection tasks a peer (or any reachable endpoint) can make this node
+    /// run. A connection beyond the limit is refused at the QUIC layer rather
+    /// than queued, so the refusal costs no task and no growing queue. The
+    /// default is far above the steady state (a handful of short-lived RPC
+    /// connections per peer) so it is not observable in normal operation.
+    pub max_connections: usize,
+    /// Maximum number of bi-directional streams served concurrently across all
+    /// connections.
+    ///
+    /// Each accepted stream owns one task, so this bounds how many stream
+    /// tasks a peer can make this node run. A stream beyond the limit is reset
+    /// immediately rather than queued. The default is far above the steady
+    /// state so it is not observable in normal operation.
+    pub max_streams: usize,
 }
 
 /// A statically configured peer.
@@ -124,6 +159,8 @@ impl ClusterConfig {
             peers: Vec::new(),
             secret_key: None,
             snapshot_logs: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_streams: DEFAULT_MAX_STREAMS,
         }
     }
 
@@ -248,6 +285,24 @@ impl ClusterConfig {
         self.secret_key = key;
         self
     }
+
+    /// Sets the maximum number of concurrently accepted inbound connections.
+    ///
+    /// Values above [`Semaphore::MAX_PERMITS`] are clamped when the node
+    /// starts; a value of zero is treated as one.
+    pub fn with_max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
+    /// Sets the maximum number of concurrently served bi-directional streams.
+    ///
+    /// Values above [`Semaphore::MAX_PERMITS`] are clamped when the node
+    /// starts; a value of zero is treated as one.
+    pub fn with_max_streams(mut self, max: usize) -> Self {
+        self.max_streams = max;
+        self
+    }
 }
 
 /// Returns the Iroh endpoint id string for a secret key.
@@ -258,6 +313,15 @@ pub fn endpoint_id_from_secret(secret: &[u8; 32]) -> String {
 /// Generates a new random secret key.
 pub fn generate_secret_key() -> [u8; 32] {
     SecretKey::generate().to_bytes()
+}
+
+/// Builds an admission semaphore from a configured limit.
+///
+/// [`Semaphore::new`] panics above [`Semaphore::MAX_PERMITS`], so the value is
+/// clamped rather than allowed to panic on the production path, and kept at
+/// least one so a zero limit cannot deadlock the node permanently.
+fn admission_semaphore(max: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(max.clamp(1, Semaphore::MAX_PERMITS)))
 }
 
 /// Reads the local wall clock as control-plane-relative microseconds.
@@ -526,6 +590,17 @@ pub struct ClusterNode {
     /// Handoffs currently executing in this process (for crash-recovery
     /// distinction by node maintenance).
     local_handoffs: RwLock<BTreeSet<String>>,
+    /// Admission control for inbound connections: one permit per connection
+    /// task, released when that task ends.
+    connections: Arc<Semaphore>,
+    /// Admission control for bi-directional streams: one permit per stream
+    /// task, released when that task ends.
+    streams: Arc<Semaphore>,
+    /// Running count of connections refused at the admission limit; drives the
+    /// rate-limited warning in [`log_capacity_rejection`].
+    conn_rejections: AtomicU64,
+    /// Running count of streams refused at the admission limit.
+    stream_rejections: AtomicU64,
 }
 
 struct LocalHandoffGuard<'a> {
@@ -607,6 +682,9 @@ impl ClusterNode {
         .await
         .map_err(|error| ClusterError::Unavailable(format!("start raft: {error}")))?;
 
+        let connections = admission_semaphore(config.max_connections);
+        let streams = admission_semaphore(config.max_streams);
+
         let node = Arc::new(Self {
             node_id: config.node_id.clone(),
             config,
@@ -617,6 +695,10 @@ impl ClusterNode {
             state_machine,
             handler: RwLock::new(None),
             local_handoffs: RwLock::new(BTreeSet::new()),
+            connections,
+            streams,
+            conn_rejections: AtomicU64::new(0),
+            stream_rejections: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&node);
         tokio::spawn(async move {
@@ -883,36 +965,42 @@ impl ClusterNode {
 
     /// Waits for a known leader and returns its node id.
     pub async fn wait_for_leader(&self, timeout: Duration) -> Result<NodeId, ClusterError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if let Some(leader) = self.raft.current_leader().await {
-                return node_from_raft(&leader);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ClusterError::Unavailable(
-                    "timed out waiting for a Raft leader".to_owned(),
-                ));
-            }
-            // The poll interval is an implementation detail of the wait loop,
-            // not a deployment threshold, so it is not configurable.
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Event-driven on openraft's metrics watch rather than polling a
+        // snapshot every 25 ms. The budget and the success condition ("some
+        // leader is known") are unchanged, as is the timeout error message.
+        let metrics = self
+            .raft
+            .wait(Some(timeout))
+            .metrics(
+                |metrics| metrics.current_leader.is_some(),
+                "wait_for_leader: a Raft leader is known",
+            )
+            .await
+            .map_err(|_| {
+                ClusterError::Unavailable("timed out waiting for a Raft leader".to_owned())
+            })?;
+        let leader = metrics.current_leader.ok_or_else(|| {
+            ClusterError::Unavailable("timed out waiting for a Raft leader".to_owned())
+        })?;
+        node_from_raft(&leader)
     }
 
     /// Waits until this node is the Raft leader.
     pub async fn wait_until_leader(&self, timeout: Duration) -> Result<(), ClusterError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.raft.is_leader() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ClusterError::Unavailable(
-                    "timed out waiting to become Raft leader".to_owned(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Event-driven on openraft's metrics watch. `is_leader()` is exactly
+        // `metrics.state == ServerState::Leader`, so this is the same success
+        // condition and the same budget as the polling loop it replaces.
+        self.raft
+            .wait(Some(timeout))
+            .state(
+                ServerState::Leader,
+                "wait_until_leader: this node is the Raft leader",
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| {
+                ClusterError::Unavailable("timed out waiting to become Raft leader".to_owned())
+            })
     }
 
     /// Current committed Raft membership as an [`ActiveMembership`].
@@ -1062,7 +1150,8 @@ impl ClusterNode {
                     "no Raft leader or quorum available".to_owned(),
                 ));
             }
-            // Retry poll interval: an implementation detail, not a threshold.
+            // Retry backoff, not a metrics poll: each iteration drives a write
+            // or a forwarded RPC, which a metrics watch would not re-drive.
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
@@ -1111,7 +1200,8 @@ impl ClusterNode {
                     "cannot reach a Raft leader for a linearizable read".to_owned(),
                 ));
             }
-            // Retry poll interval: an implementation detail, not a threshold.
+            // Retry backoff, not a metrics poll: each iteration issues a
+            // linearizable read or a forwarded read RPC.
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
@@ -1495,6 +1585,8 @@ impl ClusterNode {
                 }
                 Err(error) => {
                     last_error = Some(error);
+                    // Retry backoff for a write attempt (up to 10), not a
+                    // metrics poll: the loop re-proposes `BeginHandoff`.
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }
@@ -2104,6 +2196,10 @@ impl ClusterNode {
             if tokio::time::Instant::now() >= deadline {
                 return Err(ProxyError::RetryAfter);
             }
+            // Retry backoff, not a metrics poll: each iteration re-reads the
+            // linearizable state (and may forward the request), waiting for a
+            // handoff to finish; that transition is state-machine state, not a
+            // RaftMetrics field a watch could select on.
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -2388,13 +2484,49 @@ impl ControlPlane for ClusterNode {
     }
 }
 
+/// Logs an admission-control rejection at a bounded rate.
+///
+/// Each rejection increments `counter`; the message is emitted for the first
+/// rejection and then only when the running count is a power of two. Under a
+/// sustained flood that keeps log volume logarithmic while still reporting the
+/// total in `rejected`, with no clock and no background task. `resource` names
+/// what was refused ("connection" / "stream").
+fn log_capacity_rejection(counter: &AtomicU64, resource: &'static str) {
+    let rejected = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if rejected == 1 || rejected.is_power_of_two() {
+        tracing::warn!(
+            rejected,
+            resource,
+            "cluster {resource} limit reached; refusing new {resource}"
+        );
+    }
+}
+
 async fn accept_loop(weak: Weak<ClusterNode>, endpoint: Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let Some(node) = weak.upgrade() else {
             endpoint.close().await;
             return;
         };
+        // Admission control for connections. The permit is moved into the task
+        // below and released when the task ends. When the limit is reached the
+        // connection is refused at the QUIC layer instead of waiting: waiting
+        // here would stop draining `endpoint.accept()`, and the QUIC endpoint
+        // queues new incoming attempts in an unbounded `VecDeque`, so a flood
+        // would grow that queue without limit. Refusing keeps the accept loop
+        // draining and costs no task.
+        let permit = match Arc::clone(&node.connections).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log_capacity_rejection(&node.conn_rejections, "connection");
+                incoming.refuse();
+                continue;
+            }
+        };
         tokio::spawn(async move {
+            // Held for the whole connection task; dropping it (on any return
+            // path below) releases the connection slot.
+            let _permit = permit;
             let connection = match incoming.await {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -2465,9 +2597,23 @@ async fn serve_control(
     remote: NodeId,
 ) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        // Admission control for streams: one permit per stream task, released
+        // when the task ends. A stream over the limit is reset immediately
+        // rather than waited for, for the same reason as connections above
+        // (waiting would stop draining `accept_bi`, whose queue is unbounded).
+        let permit = match Arc::clone(&node.streams).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log_capacity_rejection(&node.stream_rejections, "stream");
+                let _ = send.reset(STREAM_OVERLOAD_CODE.into());
+                let _ = recv.stop(STREAM_OVERLOAD_CODE.into());
+                continue;
+            }
+        };
         let node = Arc::clone(&node);
         let remote = remote.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let reply = match read_frame(&mut recv).await {
                 Ok(bytes) => match bincode::deserialize::<ControlRequest>(&bytes) {
                     Ok(request) => dispatch_control(&node, &remote, request).await,
@@ -2489,9 +2635,20 @@ async fn serve_state(
     remote: NodeId,
 ) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        // Stream admission control, as in `serve_control`.
+        let permit = match Arc::clone(&node.streams).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log_capacity_rejection(&node.stream_rejections, "stream");
+                let _ = send.reset(STREAM_OVERLOAD_CODE.into());
+                let _ = recv.stop(STREAM_OVERLOAD_CODE.into());
+                continue;
+            }
+        };
         let node = Arc::clone(&node);
         let remote = remote.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let reply = match read_frame(&mut recv).await {
                 Ok(bytes) => match bincode::deserialize::<StateRequest>(&bytes) {
                     Ok(request) => dispatch_state(&node, &remote, request).await,
@@ -2509,8 +2666,19 @@ async fn serve_state(
 
 async fn serve_http(node: Arc<ClusterNode>, connection: iroh::endpoint::Connection) {
     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        // Stream admission control, as in `serve_control`.
+        let permit = match Arc::clone(&node.streams).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                log_capacity_rejection(&node.stream_rejections, "stream");
+                let _ = send.reset(STREAM_OVERLOAD_CODE.into());
+                let _ = recv.stop(STREAM_OVERLOAD_CODE.into());
+                continue;
+            }
+        };
         let node = Arc::clone(&node);
         tokio::spawn(async move {
+            let _permit = permit;
             let reply = match read_frame(&mut recv).await {
                 Ok(bytes) => match bincode::deserialize::<ProxyRequest>(&bytes) {
                     Ok(request) => match dispatch_proxy(&node, request).await {
@@ -3041,5 +3209,56 @@ mod wire_tests {
         };
         let bytes = bincode::serialize(&req).unwrap();
         let _: ControlRequest = bincode::deserialize(&bytes).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn cluster_config_admission_defaults_are_finite_and_large() {
+        let config = ClusterConfig::new(NodeId::new("node-a").unwrap(), "/tmp/systemw-cfg");
+        // The defaults must be finite (the point of the change) but far above
+        // the steady state so normal operation is unchanged.
+        assert_eq!(config.max_connections, 256);
+        assert_eq!(config.max_streams, 1024);
+    }
+
+    #[test]
+    fn cluster_config_admission_builders_override_defaults() {
+        let config = ClusterConfig::new(NodeId::new("node-a").unwrap(), "/tmp/systemw-cfg")
+            .with_max_connections(8)
+            .with_max_streams(16);
+        assert_eq!(config.max_connections, 8);
+        assert_eq!(config.max_streams, 16);
+    }
+
+    #[test]
+    fn admission_semaphore_clamps_and_keeps_one_permit() {
+        assert_eq!(admission_semaphore(0).available_permits(), 1);
+        assert_eq!(admission_semaphore(3).available_permits(), 3);
+        assert_eq!(
+            admission_semaphore(usize::MAX).available_permits(),
+            Semaphore::MAX_PERMITS
+        );
+    }
+
+    #[test]
+    fn admission_semaphore_permits_are_released_on_drop() {
+        let semaphore = admission_semaphore(1);
+        let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
+        assert!(Arc::clone(&semaphore).try_acquire_owned().is_err());
+        drop(permit);
+        assert!(Arc::clone(&semaphore).try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn capacity_rejection_counter_counts_every_rejection() {
+        let counter = AtomicU64::new(0);
+        for expected in 1..=5 {
+            log_capacity_rejection(&counter, "stream");
+            assert_eq!(counter.load(Ordering::Relaxed), expected);
+        }
     }
 }
