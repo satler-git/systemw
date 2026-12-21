@@ -123,7 +123,7 @@ systemw-ext-harmion / systemw-harmion-sdk (Phase 2, implemented) / systemw-andro
 | | `systemw-sdk` | 型付き KV JSON ヘルパと `MemoryKv`、`ConfigProvider`/`MemoryConfig`。wasm32 では `wit-bindgen` でゲスト WIT バインディング（`systemw_sdk::wasm`）を生成し checkpoint/alarm/KV/config/log ヘルパを提供。`systemw-sdk-macros` が `#[scheduled]` / `#[oneshot]` / `#[simple]` / `#[alarm]` / `#[http]` 属性マクロを提供 |
 | | `systemw-harmion-sdk` | ゲスト側 Harmion SDK。条件 JSON の型付き AST と検証、編集トークンセッション（V2、受領時ローテーション）、`VersionLedger` / `MemoryVersionStore` による購読冪等化、`wasm32-wasip3` 向け生成バインディング・KV 版 `WasmVersionStore`・Query/Search/Save/Save-Batch/原本ラッパー |
 | | `apps/systemwd` | 管理 API 全ハンドラ、raw Secret/成果物チャネル（過大ペイロード時は接続を閉じる）、Loopback Surface（`127.0.0.1:<port>`、`<instance>.localhost:<port>` Host 検査、同一 Origin 必須/GET 以外の Origin 必須、`Sec-Fetch-Site` 検査、`ingress="local"` のみ）、cron/alarm ticker、SIGINT/SIGTERM graceful shutdown（所有インスタンスの handoff と Active 離脱を含む）と resident drain、`cluster status` / `cluster members` / `cluster leave` 管理 API。`ext-harmion` feature（既定有効）で Extension 登録、10 秒 health probe、TriggerSource 調停、`harmion status` / `connect-start/poll/complete` 管理 API |
-| | `apps/systemw` | `status` / `dev` / `app build` / `app publish`（CAS アップロード・assets tar 対応）/ `instance apply`（diff 表示 + 対話または `--yes` 承認）/ `ps` / `logs` / `run` / `handoff` / `stop` / `kv` / `secret set`（端末ではエコー無効）/ `list` / `rm` / `harmion status` / `harmion connect`（一時 loopback callback + 所有者承認待ちポーリング） |
+| | `apps/systemw` | `status` / `dev` / `app build` / `app publish`（CAS アップロード・assets tar 対応）/ `instance apply`（diff 表示 + 対話または `--yes` 承認）/ `ps` / `logs` / `run` / `handoff` / `stop` / `rm` / `kv` / `secret set`（端末ではエコー無効）/ `list` / `rm` / `harmion status` / `harmion connect`（一時 loopback callback + 所有者承認待ちポーリング） |
 | | `systemw-android-ffi` | Phase 4 プレースホルダ（`cdylib`） |
 
 Phase 1・2・3 の範囲は実装・検証済み。未実装は Phase 4 以降の担当:
@@ -174,7 +174,7 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 2. トリガー駆動（HTTP/Scheduled/Oneshot/Simple/Alarm）、リース更新と自己フェンシング、`simple` の Drain。
 3. `systemwd` の各管理 API ハンドラ（Plan/Apply の承認、PublishApp の成果物ステージ連携、logs/KV、
    Secret の暗号化保存と raw チャネル処理）、Surface ローカル入口（`127.0.0.1:<port>` + Host/Origin 検査）。
-4. `systemw` CLI: `app build/publish`, `instance apply/ps/logs/handoff/stop/kv`, `run`, `secret`, `dev`。
+4. `systemw` CLI: `app build/publish`, `instance apply/ps/logs/handoff/stop/rm/kv`, `run`, `secret`, `dev`。
 5. `systemw-sdk` の WIT バインディング生成と属性マクロ、ユニットテスト用モック。
 6. 受入: ローカル 1 台で「ゲスト登録 → HTTP/Scheduled 起動 → KV checkpoint → 再起動復元 →
    Secret 注入付き外部 HTTPS 送信」。
@@ -229,6 +229,10 @@ CI を追加する場合も `--test-threads=1` を必須とすること。
 `non_strict_replication_and_optimistic_isolated_start`、
 `health_driven_handoff_respects_minimum_residency`。非同期複製の「最終的に収束する」待ち時間は
 `SYSTEMW_TEST_CONVERGENCE_SECS` で延長できる。
+
+受入スクリプト側にも既知のフレークがある。`acceptance-phase2-workloads.sh` の
+「worker did not record ACK」は Billing Collector の ACK 待ちが負荷で間に合わないもので、
+再実行すると通る（無関係な変更の検証中にも同じ失敗が出ることを確認済み）。落ちたら再実行すること。
 
 `cargo test -p systemw-node` を単独で実行する場合、既定 feature では `ext-harmion` が無効なため
 `tests/harmion_extension.rs` は skip される（`#![cfg(feature = "ext-harmion")]`）。
