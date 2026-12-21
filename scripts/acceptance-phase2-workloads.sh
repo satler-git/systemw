@@ -113,6 +113,24 @@ wait_kv_of() { # instance key min
   done
   return 1
 }
+# Budget for the Billing Worker's counters. The collector's `run` returns once
+# its own checkpoint is committed, but the Worker it delivered to records its
+# ACK on its own turn; under load that lag is what produced the known
+# "worker did not record ACK" flake. Wait for the value instead of asserting it
+# immediately, and make the budget overridable so a loaded host can extend it
+# (docs/next-steps.md Stage 1.2).
+ACK_WAIT_ITERS="${SYSTEMW_ACK_WAIT_ITERS:-400}"
+wait_kv_eq() { # instance key expected
+  local instance="$1" key="$2" expected="$3" value
+  for _ in $(seq 1 "$ACK_WAIT_ITERS"); do
+    value="$(kv_of "$instance" "$key")"
+    if [[ "$value" == "$expected" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
 wait_instance_present() { # instance
   local instance="$1"
   for _ in $(seq 1 200); do
@@ -311,8 +329,8 @@ systemw instance run billing-collector --trigger poll > "$TMP/billing-poll1.out"
 [[ "$(kv_of billing-collector billing_emails_seen)" == "2" ]] || fail "first poll did not save 2 emails"
 [[ "$(kv_of billing-collector billing_payments_seen)" == "1" ]] || fail "first poll did not fold payment"
 [[ "$(kv_of billing-collector billing_acked_cursor)" == "cursor-1" ]] || fail "first poll did not ACK"
-[[ "$(kv_of billing-worker ack_count)" == "1" ]] || fail "worker did not record ACK"
-[[ "$(kv_of billing-worker deliver_count)" == "1" ]] || fail "worker deliver count mismatch"
+wait_kv_eq billing-worker ack_count 1 || fail "worker did not record ACK"
+wait_kv_eq billing-worker deliver_count 1 || fail "worker deliver count mismatch"
 systemw instance run harmion-demo --trigger query-billing > "$TMP/query-billing1.out" 2>&1 \
   || fail "query-billing 1: $(cat "$TMP/query-billing1.out")"
 [[ "$(kv_of harmion-demo billing_email_count)" == "2" ]] || fail "Harmion did not store 2 emails"
@@ -332,8 +350,8 @@ systemw instance run billing-collector --trigger poll > "$TMP/billing-poll2.out"
 [[ "$(kv_of billing-collector billing_emails_seen)" == "2" ]] || fail "replay double-counted emails"
 [[ "$(kv_of billing-collector billing_payments_seen)" == "1" ]] || fail "replay double-counted payments"
 [[ "$(kv_of billing-collector billing_batches)" == "2" ]] || fail "replay did not record second batch"
-[[ "$(kv_of billing-worker deliver_count)" == "2" ]] || fail "worker did not re-deliver"
-[[ "$(kv_of billing-worker ack_count)" == "2" ]] || fail "worker did not re-ACK"
+wait_kv_eq billing-worker deliver_count 2 || fail "worker did not re-deliver"
+wait_kv_eq billing-worker ack_count 2 || fail "worker did not re-ACK"
 systemw instance run harmion-demo --trigger query-billing > "$TMP/query-billing2.out" 2>&1 \
   || fail "query-billing 2: $(cat "$TMP/query-billing2.out")"
 [[ "$(kv_of harmion-demo billing_email_count)" == "2" ]] || fail "replay duplicated emails in Harmion"

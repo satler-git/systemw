@@ -1,0 +1,131 @@
+name: ci
+
+# Stage 1.1（docs/next-steps.md）: 手元の検証を「信用できる装置」にするための CI。
+# 方針:
+#   - toolchain は flake.nix の devShell が正本なので、全ジョブを `nix develop --command` で実行する。
+#   - `cargo test` は必ず `--test-threads=1`（2 ノード Iroh と実 Wasm 移管テストが資源競合する）。
+#   - Stage 1.2: 既知フレーク 3 件だけを再試行で許容し、それ以外の失敗は赤にする。
+#     その判定は scripts/ci/run-workspace-tests.sh に閉じ込めてある。
+#   - 軽い phase1 / phase3 から CI に載せ、Harmion 依存の重い phase2 系は
+#     バイナリを用意できてからリポジトリ変数で有効化する（Stage 1.1 の段取り）。
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NIX_CONFIG: |
+    experimental-features = nix-command flakes
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: systemw-rust
+      - name: cargo fmt --all -- --check
+        run: nix develop --command cargo fmt --all -- --check
+
+  check:
+    name: check (warnings = 0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: systemw-rust
+      # RUSTFLAGS="-D warnings" で警告 0 を強制する（Stage 1.1）。
+      - name: cargo check --workspace --all-targets
+        run: |
+          nix develop --command bash -euo pipefail -c '
+            RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked
+          '
+
+  test:
+    name: test (workspace, serial)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # 非同期複製テストの収束待ちを延長する（crates/systemw-node/tests/cluster.rs の
+      # convergence_deadline）。既定は 120s なので、負荷の高い CI ではむしろ長くする。
+      SYSTEMW_TEST_CONVERGENCE_SECS: "300"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: systemw-rust
+      # `--workspace` は feature が統一され `ext-harmion` が有効になる
+      # （`-p systemw-node` 単独では無効で tests/harmion_extension.rs が skip される）。
+      # 既知フレークの隔離はスクリプト側の責務。
+      - name: Workspace tests (known flakes isolated)
+        run: nix develop --command bash -euo pipefail -c 'bash scripts/ci/run-workspace-tests.sh'
+
+  acceptance:
+    name: acceptance (phase1 / phase3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: systemw-rust
+      # Harmion 非依存の受入（phase1 / phase3、存在すれば phase3-3node）を順に実行する。
+      - name: Acceptance without Harmion
+        run: nix develop --command bash -euo pipefail -c 'bash scripts/ci/run-acceptance-light.sh'
+
+  # Harmion バイナリ（target/harmion-e2e/debug/{harmiond,harmion}）を用意できてから、
+  # リポジトリ変数 SYSTEMW_CI_HARMION=1 で有効化する。それまでは phase2 系はローカルで回す。
+  # 既定では実行しない（外部バイナリと重い fixture wasm ビルドに依存するため）。
+  acceptance-harmion:
+    name: acceptance (phase2, opt-in)
+    if: vars.SYSTEMW_CI_HARMION == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: ${{ env.NIX_CONFIG }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: systemw-rust
+      - name: Phase 2 acceptance
+        run: nix develop --command bash -euo pipefail -c 'bash scripts/acceptance-phase2.sh'
+      - name: Phase 2 workload acceptance
+        run: nix develop --command bash -euo pipefail -c 'bash scripts/acceptance-phase2-workloads.sh'
