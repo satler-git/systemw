@@ -939,3 +939,157 @@ async fn maintenance_reclaims_an_orphaned_staged_handoff_bundle() {
 
     cluster_a.shutdown().await;
 }
+
+/// Like `start_node`, but with a replication ACK budget so short that a strict
+/// checkpoint cannot collect a peer acknowledgement while the control plane
+/// still has a quorum. That is what makes the strict failure reachable: killing
+/// voters instead would take the control plane down first, and `run_oneshot`
+/// would fail before it ever reached the checkpoint.
+async fn start_node_with_ack_timeout(
+    name: &str,
+    secret: [u8; 32],
+    ack: Duration,
+) -> (Arc<Node>, Arc<ClusterNode>) {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let node_id = NodeId::new(name).unwrap();
+    let cluster_config = ClusterConfig::new(node_id.clone(), dir.join("cluster"))
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret)
+        .with_lease_ttl_micros(30_000_000)
+        .with_max_skew_micros(1_000)
+        .with_replication_ack_timeout(ack);
+    let cluster = ClusterNode::start(cluster_config).await.unwrap();
+    let node = Arc::new(
+        Node::open_with_control(
+            NodeConfig::new(node_id, &dir).with_lease_ttl_micros(30_000_000),
+            cluster.clone(),
+        )
+        .unwrap(),
+    );
+    node.bind_self();
+    node.attach_cluster(cluster.clone());
+    cluster.attach_host(Arc::new(NodeClusterHost::new(Arc::downgrade(&node))));
+    (node, cluster)
+}
+
+/// The committed KV sequence on `node`, or 0 when the instance has no cut yet.
+fn local_kv_seq(node: &Arc<Node>, instance: &InstanceId) -> u64 {
+    node.with_store(|store| {
+        store
+            .load_kv_meta(instance)
+            .ok()
+            .flatten()
+            .map(|meta| meta.kv_seq)
+            .unwrap_or(0)
+    })
+}
+
+/// A strict checkpoint replicates first and commits locally only after a
+/// majority acknowledged it. When replication fails there is no such
+/// acknowledgement, so the local cut must not move — advancing it would claim a
+/// durability the cluster never agreed to, which is exactly the property the
+/// strict path was reversed to obtain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_strict_replication_does_not_advance_the_local_cut() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+    // A budget of zero makes the ACK timeout expire as soon as the replicate
+    // RPCs are in flight, so the strict path fails while every voter is still
+    // reachable and the control plane keeps its quorum.
+    let no_ack_budget = Duration::from_millis(0);
+    let (a, cluster_a) = start_node_with_ack_timeout("node-a", secret_a, no_ack_budget).await;
+    let (b, cluster_b) = start_node_with_ack_timeout("node-b", secret_b, no_ack_budget).await;
+    let (c, cluster_c) = start_node_with_ack_timeout("node-c", secret_c, no_ack_budget).await;
+    let a_addrs = cluster_a.direct_addrs();
+    let b_addrs = cluster_b.direct_addrs();
+    let c_addrs = cluster_c.direct_addrs();
+    for (cluster, peer, endpoint, addrs) in [
+        (&cluster_a, &node_b, &endpoint_b, &b_addrs),
+        (&cluster_a, &node_c, &endpoint_c, &c_addrs),
+        (&cluster_b, &node_a, &endpoint_a, &a_addrs),
+        (&cluster_b, &node_c, &endpoint_c, &c_addrs),
+        (&cluster_c, &node_a, &endpoint_a, &a_addrs),
+        (&cluster_c, &node_b, &endpoint_b, &b_addrs),
+    ] {
+        cluster.register_peer(peer, endpoint, addrs).unwrap();
+    }
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+    cluster_b.join(&node_a).await.unwrap();
+    cluster_c.join(&node_a).await.unwrap();
+    let deadline = std::time::Instant::now() + convergence_deadline();
+    loop {
+        if [&cluster_a, &cluster_b, &cluster_c]
+            .iter()
+            .all(|cluster| cluster.active_membership().map(|m| m.len()).unwrap_or(0) == 3)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "membership did not converge"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let digest = digest_hex(&wasm);
+    a.put_blob(&digest, &wasm).unwrap();
+    let wasm_ref = artifact(&digest, &wasm);
+    let revision_id = compute_revision_id(APP, &digest, None);
+    a.publish_app(APP, revision_id, wasm_ref, None).unwrap();
+    let plan = a.plan_instance(INSTANCE).unwrap();
+    a.apply_instance(
+        INSTANCE,
+        Some(CapabilityApproval {
+            fingerprint: plan.capability_fingerprint.clone(),
+            approved_by: "owner".to_owned(),
+            approved_at_micros: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    a.secret_set("openai-personal", b"secret-a").unwrap();
+    b.secret_set("openai-personal", b"secret-b").unwrap();
+    c.secret_set("openai-personal", b"secret-c").unwrap();
+    let instance = InstanceId::parse("demo").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+
+    // No peer can acknowledge within the budget, so the strict checkpoint must
+    // fail -- and the local cut must not move, because advancing it would claim
+    // a durability the cluster never agreed to.
+    let error = a
+        .run_oneshot(&instance, &seed)
+        .await
+        .expect_err("strict replication must fail without a peer acknowledgement");
+    assert_eq!(
+        local_kv_seq(&a, &instance),
+        0,
+        "a failed strict replication must not advance the local cut; got: {error}"
+    );
+
+    // The control plane is still healthy, so the instance has not been fenced
+    // into an unrecoverable state: it simply has no committed cut.
+    assert!(
+        a.with_store(|store| store.load_kv(&instance))
+            .unwrap()
+            .is_empty()
+    );
+
+    cluster_a.shutdown().await;
+    cluster_b.shutdown().await;
+    cluster_c.shutdown().await;
+}
