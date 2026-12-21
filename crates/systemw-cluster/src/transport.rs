@@ -1363,4 +1363,178 @@ mod tests {
         );
         assert_eq!(accepted_b.load(Ordering::SeqCst), 1);
     }
+
+    /// The loopback socket an endpoint is actually bound to.
+    fn loopback_socket(endpoint: &Endpoint) -> std::net::SocketAddr {
+        endpoint
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("a bound socket")
+    }
+
+    /// A transparent UDP relay in front of a peer's endpoint.
+    ///
+    /// Stage 2.1 of `docs/next-steps.md` needs a peer that dies *without* a
+    /// graceful close: the endpoint must stay alive, so no QUIC
+    /// `CONNECTION_CLOSE` is ever sent, while none of its packets get through.
+    /// A relay gives exactly that — after [`Self::cut`] it keeps reading
+    /// datagrams off its socket and drops them, in both directions.
+    struct SilentBlackhole {
+        socket: Arc<tokio::net::UdpSocket>,
+        forward: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SilentBlackhole {
+        /// Binds a relay that forwards to `server` until [`Self::cut`].
+        async fn in_front_of(server: std::net::SocketAddr) -> Self {
+            let socket = Arc::new(
+                tokio::net::UdpSocket::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind the relay"),
+            );
+            let forward = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let relay = Arc::clone(&socket);
+            let enabled = Arc::clone(&forward);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut client: Option<std::net::SocketAddr> = None;
+                loop {
+                    let Ok((len, from)) = relay.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    if !enabled.load(Ordering::SeqCst) {
+                        // The peer is "dead" but nothing was closed: the packet
+                        // is consumed and dropped, so the client sees no ACK
+                        // and no close.
+                        continue;
+                    }
+                    if from == server {
+                        if let Some(client) = client {
+                            let _ = relay.send_to(&buf[..len], client).await;
+                        }
+                    } else {
+                        client = Some(from);
+                        let _ = relay.send_to(&buf[..len], server).await;
+                    }
+                }
+            });
+            Self { socket, forward }
+        }
+
+        /// The relay's own address, which the peer directory advertises.
+        fn addr(&self) -> std::net::SocketAddr {
+            self.socket.local_addr().expect("relay local addr")
+        }
+
+        /// Stops forwarding in both directions without touching either endpoint.
+        fn cut(&self) {
+            self.forward.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Stage 2.1: how long does the first control RPC take when the path to a
+    /// peer dies without a graceful close?
+    ///
+    /// The connection cache keeps a `(node id, alpn)` connection alive, so a
+    /// peer that is gone but never closed its QUIC connection is only noticed
+    /// when the connection itself fails or the RPC budget runs out. The peer's
+    /// endpoint stays alive behind [`SilentBlackhole`], so nothing is closed;
+    /// only its packets stop arriving.
+    ///
+    /// Run at production settings — Iroh's own keep-alive (5s) and direct-path
+    /// idle timeout (15s), and the transport's [`RPC_TIMEOUT`] — and prints what
+    /// it measures, so the decision in `docs/next-steps.md` §2.1 rests on data
+    /// rather than a guess. `--nocapture` shows the numbers.
+    ///
+    /// The assertion is the *bound*, not a particular outcome: Iroh's multipath
+    /// can route around a single dead path, so the first call either spends the
+    /// whole budget and fails, or succeeds quickly — depending on whether path
+    /// migration won the race. The worst case is recorded in
+    /// `docs/operations.md` §6.1.
+    ///
+    /// `SYSTEMW_DEAD_PEER_PATH_IDLE_MS` lowers the client's per-path idle
+    /// timeout for re-measuring whether that knob bounds the first call; unset
+    /// means the production default.
+    #[tokio::test]
+    async fn a_silently_dead_path_costs_at_most_one_rpc_budget() {
+        let (server, accepted) = counting_peer().await;
+        let relay = SilentBlackhole::in_front_of(loopback_socket(&server)).await;
+        let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap();
+        if let Some(ms) = std::env::var("SYSTEMW_DEAD_PEER_PATH_IDLE_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            builder = builder.transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .default_path_max_idle_timeout(std::time::Duration::from_millis(ms))
+                    .build(),
+            );
+        }
+        let client = builder.bind().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = node_id_for(&server);
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            EndpointAddr::new(server.id()).with_ip_addr(relay.addr()),
+        )]));
+        let transport = Transport::new(client, peers, blobs);
+
+        // A healthy RPC through the relay caches the connection.
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("healthy rpc");
+        assert_eq!(transport.cached_connection_count(), 1);
+
+        // The peer is now unreachable, but its endpoint is still alive and has
+        // sent no close: the cached connection looks healthy to the transport.
+        relay.cut();
+
+        let first_started = std::time::Instant::now();
+        let first: Result<(), _> = transport.call(&target, ALPN_CONTROL, &()).await;
+        let first_elapsed = first_started.elapsed();
+
+        // The second call starts from a fresh dial. It is printed, not asserted:
+        // Iroh's multipath may have learned the peer's real address during the
+        // first handshake and can route around a single dead path, which is the
+        // difference between "this path died" and "the whole peer died".
+        let second_started = std::time::Instant::now();
+        let second: Result<(), _> = transport.call(&target, ALPN_CONTROL, &()).await;
+        let second_elapsed = second_started.elapsed();
+
+        println!(
+            "silently dead path: first RPC {first_elapsed:?} (failed: {}), second RPC \
+             {second_elapsed:?} (failed: {}), accepted connections {}",
+            first.is_err(),
+            second.is_err(),
+            accepted.load(Ordering::SeqCst)
+        );
+
+        // Whichever way Iroh reacts, the operator-visible wait for the first
+        // call after the path dies is bounded by the transport's own budget.
+        //
+        // There are two outcomes and both are acceptable:
+        //  * no alternate path — the call spends the whole budget and fails,
+        //    which is the recorded worst case in `docs/operations.md` §6.1; or
+        //  * Iroh's multipath already learned the peer's real address during the
+        //    handshake and routes around the dead path, so the call succeeds
+        //    quickly. Whether that migration has happened by the time the path
+        //    is cut is a race, so the test must not assert either outcome.
+        //
+        // What must never happen is a call that outlives `RPC_TIMEOUT`: that
+        // would mean failover detection regressed.
+        assert!(
+            first_elapsed <= RPC_TIMEOUT + std::time::Duration::from_secs(1),
+            "the first RPC after a silent path death took {first_elapsed:?}, over the {RPC_TIMEOUT:?} rpc budget"
+        );
+        assert!(
+            second_elapsed <= RPC_TIMEOUT + std::time::Duration::from_secs(1),
+            "the second RPC after a silent path death took {second_elapsed:?}, over the {RPC_TIMEOUT:?} rpc budget"
+        );
+    }
 }
