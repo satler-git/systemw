@@ -7,7 +7,6 @@
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -241,6 +240,13 @@ enum HarmionCommand {
         /// Start a new request instead of resuming a pending one.
         #[arg(long)]
         new: bool,
+        /// Override how long to wait for owner approval, in seconds.
+        ///
+        /// Defaults to the request expiry the daemon reports
+        /// (`expires_at_micros`), capped by the daemon's expiry when it is
+        /// sooner.
+        #[arg(long, value_name = "SECS")]
+        timeout_secs: Option<u64>,
     },
 }
 
@@ -1215,6 +1221,174 @@ async fn extension_call(
     }
 }
 
+/// Fallback wait when the daemon reports no connection expiry.
+const HARMION_CONNECT_DEFAULT_WAIT_SECS: u64 = 16 * 60;
+/// Upper bound on any wait, so an absurd `expires_at_micros` or `--timeout-secs`
+/// cannot overflow the deadline arithmetic.
+const HARMION_CONNECT_MAX_WAIT_SECS: u64 = 7 * 24 * 60 * 60;
+/// Most bytes read from a loopback callback request head.
+const CALLBACK_REQUEST_MAX_BYTES: usize = 8 * 1024;
+/// Bound on reading and answering one callback request, so a loopback client
+/// that connects and stalls cannot hold the wait loop past its deadline.
+const CALLBACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for owner approval, in microseconds from `now_micros`.
+///
+/// The daemon's `expires_at_micros` is authoritative: an expiry that has
+/// already passed yields `None` (the caller must fail immediately), and an
+/// explicit `--timeout-secs` override never extends past it. Without an expiry
+/// the fallback is [`HARMION_CONNECT_DEFAULT_WAIT_SECS`].
+fn connect_wait_micros(
+    expires_at_micros: Option<i64>,
+    now_micros: i64,
+    timeout_secs: Option<u64>,
+) -> Option<i64> {
+    let server_budget = match expires_at_micros {
+        Some(expires) => {
+            if expires <= now_micros {
+                return None;
+            }
+            Some(expires.saturating_sub(now_micros))
+        }
+        None => None,
+    };
+    let requested = timeout_secs
+        .map(|secs| {
+            i64::try_from(secs)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000)
+        })
+        .or(server_budget)
+        .unwrap_or_else(|| {
+            i64::try_from(HARMION_CONNECT_DEFAULT_WAIT_SECS)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000)
+        });
+    let requested = match (timeout_secs, server_budget) {
+        (Some(_), Some(server)) => requested.min(server),
+        _ => requested,
+    };
+    let max = i64::try_from(HARMION_CONNECT_MAX_WAIT_SECS)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000);
+    Some(requested.clamp(0, max))
+}
+
+/// Binds the loopback callback listener and returns its redirect URI.
+///
+/// The listener is deliberately loopback-only so an off-host peer can never
+/// reach the OAuth callback. The returned URI is what the connection offer
+/// registers with Harmion.
+async fn bind_loopback_callback_listener() -> Result<(tokio::net::TcpListener, String)> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .context("failed to bind loopback callback listener")?;
+    let addr = listener
+        .local_addr()
+        .context("callback listener has no local address")?;
+    if !addr.ip().is_loopback() {
+        bail!("refusing to listen for Harmion callbacks on non-loopback address {addr}");
+    }
+    Ok((listener, format!("http://{addr}/callback")))
+}
+
+/// What a loopback callback request turned out to be.
+///
+/// The authorization code and state values are never retained or printed; an
+/// approved request collapses to [`CallbackOutcome::Authorized`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallbackOutcome {
+    /// The request carried an authorization code.
+    Authorized,
+    /// The request reported an OAuth error (only the sanitized error code).
+    Denied(String),
+    /// A request that carries neither, e.g. a stray probe.
+    Unrelated,
+}
+
+/// Classifies an HTTP request target such as `/callback?code=…&state=…`.
+fn classify_callback_target(target: &str) -> CallbackOutcome {
+    let Some((_, query)) = target.split_once('?') else {
+        return CallbackOutcome::Unrelated;
+    };
+    let mut has_code = false;
+    let mut error = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "code" if !value.is_empty() => has_code = true,
+            "error" if !value.is_empty() => error = Some(sanitize_callback_error(value)),
+            _ => {}
+        }
+    }
+    if let Some(error) = error {
+        return CallbackOutcome::Denied(error);
+    }
+    if has_code {
+        CallbackOutcome::Authorized
+    } else {
+        CallbackOutcome::Unrelated
+    }
+}
+
+/// Keeps an OAuth error code printable without echoing attacker-controlled
+/// bytes (or anything secret) into the terminal.
+fn sanitize_callback_error(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown_error".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Reads one callback request head and answers it, returning what it carried.
+async fn serve_callback(mut stream: tokio::net::TcpStream) -> std::io::Result<CallbackOutcome> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n")
+            || buf.len() >= CALLBACK_REQUEST_MAX_BYTES
+        {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let target = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default();
+    let outcome = classify_callback_target(target);
+    let body = match &outcome {
+        CallbackOutcome::Authorized => {
+            "Harmion connection approved. You can close this window and return to the terminal.\n"
+        }
+        CallbackOutcome::Denied(_) => {
+            "Harmion denied the connection. Return to the terminal for details.\n"
+        }
+        CallbackOutcome::Unrelated => "Nothing to do here.\n",
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(outcome)
+}
+
 async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Result<()> {
     match command {
         HarmionCommand::Status => {
@@ -1230,6 +1404,7 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             harmion_dir,
             oauth_root,
             new,
+            timeout_secs,
         } => {
             let harmion_dir = harmion_dir.unwrap_or(default_harmion_dir()?);
             let connection_bytes = read_file_limited(
@@ -1247,12 +1422,13 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             let oauth_root_pem =
                 find_oauth_root(oauth_root.as_deref(), &harmion_dir, oauth_configured)?;
 
-            // Prepare a temporary loopback callback listener for this flow.
-            // The integrated connection flow is approved through Harmion's
-            // owner UI/CLI; the listener only reserves a valid callback URI.
-            let _callback_listener = TcpListener::bind("127.0.0.1:0")
-                .context("failed to bind loopback callback listener")?;
-            let redirect_uri = format!("http://{}/callback", _callback_listener.local_addr()?);
+            // Prepare a loopback callback listener for this flow. The
+            // integrated connection flow is normally approved through Harmion's
+            // owner UI/CLI, but when the owner approves through a browser
+            // Harmion redirects it here. The listener therefore accepts a
+            // request and uses it to end the wait early; it is bound to
+            // 127.0.0.1 only, so nothing off-host can reach it.
+            let (callback_listener, redirect_uri) = bind_loopback_callback_listener().await?;
 
             let mut client = connect_client(socket).await?;
             let start_payload = serde_json::to_string(&harmion_admin::HarmionConnectStartRequest {
@@ -1285,30 +1461,81 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             }
             println!("Waiting for owner approval...");
 
-            let deadline = Instant::now() + Duration::from_secs(16 * 60);
+            let expires_label = started
+                .expires_at_micros
+                .map_or_else(|| "unknown".to_owned(), |value| value.to_string());
+            let wait_micros =
+                connect_wait_micros(started.expires_at_micros, now_micros(), timeout_secs)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Harmion connection request is already expired (expires_at_micros {expires_label}); run the command again with --new"
+                        )
+                    })?;
+            let deadline =
+                Instant::now() + Duration::from_micros(u64::try_from(wait_micros).unwrap_or(0));
+            let deadline_sleep = tokio::time::sleep_until(deadline.into());
+            tokio::pin!(deadline_sleep);
+
+            let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
+            poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             loop {
-                if Instant::now() >= deadline {
-                    bail!("timed out waiting for Harmion owner approval");
+                tokio::select! {
+                    // The daemon's expiry (or `--timeout-secs`) elapsed without
+                    // an approval: say so explicitly, since this is the
+                    // "expired" outcome rather than an approval failure.
+                    _ = &mut deadline_sleep => {
+                        bail!(
+                            "stopped waiting for Harmion owner approval: the connection request expired (expires_at_micros {expires_label}); run the command again with --new"
+                        );
+                    }
+                    accepted = callback_listener.accept() => {
+                        let (stream, peer) = accepted.context("callback listener failed")?;
+                        // Defense in depth: the listener is loopback-only, so a
+                        // non-loopback peer is unexpected; ignore it.
+                        if !peer.ip().is_loopback() {
+                            continue;
+                        }
+                        match tokio::time::timeout(
+                            CALLBACK_REQUEST_TIMEOUT,
+                            serve_callback(stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(CallbackOutcome::Authorized)) => break,
+                            Ok(Ok(CallbackOutcome::Denied(code))) => {
+                                bail!("Harmion owner denied the connection request ({code})");
+                            }
+                            Ok(Ok(CallbackOutcome::Unrelated)) => {}
+                            Ok(Err(error)) => {
+                                eprintln!("ignoring malformed callback request: {error}");
+                            }
+                            Err(_) => {
+                                eprintln!("ignoring stalled callback request");
+                            }
+                        }
+                    }
+                    _ = poll_tick.tick() => {
+                        let poll: harmion_admin::HarmionConnectPoll = serde_json::from_str(
+                            &extension_call(&mut client, EXTENSION_ID, harmion_admin::OP_CONNECT_POLL, None)
+                                .await?,
+                        )
+                        .context("invalid Harmion connect-poll payload")?;
+                        match poll.status.as_str() {
+                            "pending" => {}
+                            "approved" => break,
+                            "denied" => bail!("Harmion owner denied the connection request"),
+                            "expired" => bail!(
+                                "Harmion connection request expired before owner approval; run the command again with --new"
+                            ),
+                            // Harmion keeps the completed grant for a short
+                            // completion cache; proceed to `connect-complete` to
+                            // recover credentials after a lost response/restart.
+                            "completed" => break,
+                            other => bail!("unexpected Harmion connection status `{other}`"),
+                        }
+                    }
                 }
-                let poll: harmion_admin::HarmionConnectPoll = serde_json::from_str(
-                    &extension_call(&mut client, EXTENSION_ID, harmion_admin::OP_CONNECT_POLL, None)
-                        .await?,
-                )
-                .context("invalid Harmion connect-poll payload")?;
-                match poll.status.as_str() {
-                    "pending" => {}
-                    "approved" => break,
-                    "denied" => bail!("Harmion owner denied the connection request"),
-                    "expired" => bail!(
-                        "Harmion connection request expired; run the command again with --new"
-                    ),
-                    // Harmion keeps the completed grant for a short completion
-                    // cache; proceed to `connect-complete` to recover
-                    // credentials after a lost response/restart.
-                    "completed" => break,
-                    other => bail!("unexpected Harmion connection status `{other}`"),
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
 
             let complete: harmion_admin::HarmionConnectComplete = serde_json::from_str(
@@ -1843,5 +2070,98 @@ mod tests {
             .to_string();
         assert!(error.contains("unknown bundled Extension `nope`"));
         assert!(error.contains(systemw_ext_harmion::EXTENSION_ID));
+    }
+
+    #[test]
+    fn connect_wait_follows_the_daemon_expiry() {
+        let now = 1_000_000;
+        assert_eq!(
+            connect_wait_micros(Some(now + 60_000_000), now, None),
+            Some(60_000_000)
+        );
+    }
+
+    #[test]
+    fn connect_wait_rejects_an_already_expired_request() {
+        let now = 1_000_000;
+        assert_eq!(connect_wait_micros(Some(now), now, None), None);
+        assert_eq!(connect_wait_micros(Some(now - 1), now, None), None);
+        // Even an explicit override must not revive a dead request.
+        assert_eq!(connect_wait_micros(Some(now - 1), now, Some(600)), None);
+    }
+
+    #[test]
+    fn connect_wait_override_never_extends_past_the_daemon_expiry() {
+        let now = 1_000_000;
+        // A long override is capped by the daemon's nearer expiry.
+        assert_eq!(
+            connect_wait_micros(Some(now + 10_000_000), now, Some(600)),
+            Some(10_000_000)
+        );
+        // A short override still wins over a later expiry.
+        assert_eq!(
+            connect_wait_micros(Some(now + 10_000_000), now, Some(3)),
+            Some(3_000_000)
+        );
+        // Without an expiry the override is used verbatim.
+        assert_eq!(connect_wait_micros(None, now, Some(30)), Some(30_000_000));
+    }
+
+    #[test]
+    fn connect_wait_falls_back_and_is_bounded() {
+        let now = 1_000_000;
+        assert_eq!(
+            connect_wait_micros(None, now, None),
+            Some(i64::try_from(HARMION_CONNECT_DEFAULT_WAIT_SECS).unwrap() * 1_000_000)
+        );
+        // An absurd expiry cannot overflow the deadline arithmetic.
+        let bounded = connect_wait_micros(Some(i64::MAX), now, None).unwrap();
+        assert_eq!(
+            bounded,
+            i64::try_from(HARMION_CONNECT_MAX_WAIT_SECS).unwrap() * 1_000_000
+        );
+    }
+
+    #[test]
+    fn callback_classification_never_keeps_the_authorization_code() {
+        // The approved request collapses to a unit outcome: the code value is
+        // not retained anywhere it could be printed.
+        assert_eq!(
+            classify_callback_target("/callback?code=super-secret-code&state=abc"),
+            CallbackOutcome::Authorized
+        );
+        assert_eq!(
+            classify_callback_target("/callback?code=super-secret-code"),
+            CallbackOutcome::Authorized
+        );
+    }
+
+    #[test]
+    fn callback_classification_reports_errors_and_ignores_stray_requests() {
+        assert_eq!(
+            classify_callback_target("/callback?error=access_denied"),
+            CallbackOutcome::Denied("access_denied".to_owned())
+        );
+        assert_eq!(
+            classify_callback_target("/callback?state=only"),
+            CallbackOutcome::Unrelated
+        );
+        assert_eq!(
+            classify_callback_target("/callback"),
+            CallbackOutcome::Unrelated
+        );
+        assert_eq!(
+            classify_callback_target("/favicon.ico"),
+            CallbackOutcome::Unrelated
+        );
+        // Attacker-controlled bytes are stripped rather than echoed.
+        assert_eq!(
+            classify_callback_target("/callback?error=%3Cscript%3E"),
+            CallbackOutcome::Denied("3Cscript3E".to_owned())
+        );
+        assert_eq!(
+            classify_callback_target("/callback?error=@@@"),
+            CallbackOutcome::Denied("unknown_error".to_owned())
+        );
     }
 }
