@@ -519,10 +519,9 @@ async fn resolve_extension_allowlist(
     match probe {
         Ok(Ok(AdminResponse::NodeStatus { status })) => {
             let registered: BTreeSet<String> = status.extensions.into_iter().collect();
-            let (included, excluded): (Vec<&BundledExtension>, Vec<&BundledExtension>) =
-                selected
-                    .into_iter()
-                    .partition(|extension| registered.contains(extension.id));
+            let (included, excluded): (Vec<&BundledExtension>, Vec<&BundledExtension>) = selected
+                .into_iter()
+                .partition(|extension| registered.contains(extension.id));
             if !excluded.is_empty() {
                 eprintln!(
                     "note: the daemon registers [{}]; bundled Extension(s) [{}] are not registered and their interfaces are not allowed",
@@ -1431,12 +1430,13 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             let (callback_listener, redirect_uri) = bind_loopback_callback_listener().await?;
 
             let mut client = connect_client(socket).await?;
-            let start_payload = serde_json::to_string(&harmion_admin::HarmionConnectStartRequest {
-                connection_json,
-                oauth_root_pem,
-                redirect_uri,
-                force_new: new,
-            })?;
+            let start_payload =
+                serde_json::to_string(&harmion_admin::HarmionConnectStartRequest {
+                    connection_json,
+                    oauth_root_pem,
+                    redirect_uri,
+                    force_new: new,
+                })?;
             let started: harmion_admin::HarmionConnectStarted = serde_json::from_str(
                 &extension_call(
                     &mut client,

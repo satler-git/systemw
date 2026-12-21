@@ -336,10 +336,7 @@ impl<'a> EndpointRef<'a> {
     }
 
     fn unnamed<C: TriggerConfig>(config: &'a C) -> Self {
-        Self {
-            name: None,
-            config,
-        }
+        Self { name: None, config }
     }
 }
 

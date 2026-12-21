@@ -24,9 +24,9 @@ use tokio::sync::Semaphore;
 
 use crate::host::{Artifact, HandoffPackage, HostReadiness, NodeHost, ProxyRequest, ProxyResponse};
 use crate::raft::{
-    ControlCommand, ControlReply, LogStore, RaftNetworkFactory, RaftWireRpc, StateMachineStore,
-    TypeConfig, WireAppendResult, WireInstallSnapshot, WireSnapshotResponse,
-    RaftTiming, WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
+    ControlCommand, ControlReply, LogStore, RaftNetworkFactory, RaftTiming, RaftWireRpc,
+    StateMachineStore, TypeConfig, WireAppendResult, WireInstallSnapshot, WireSnapshotResponse,
+    WireTransferLeaderResponse, WireVoteResponse, node_from_raft, raft_config, raft_id,
 };
 use crate::transport::{
     ALPN_CONTROL, ALPN_HTTP, ALPN_STATE, PeerDirectory, RPC_TIMEOUT, Transport, WireReply,
@@ -803,9 +803,7 @@ impl ClusterNode {
             // *forwarded* write: the leader's own membership/recovery path is
             // the only proposer. Rejecting them explicitly keeps a future
             // `ControlCommand` from silently gaining a wildcard fallback.
-            Cmd::RemoveMember { .. }
-            | Cmd::ReinstateMember { .. }
-            | Cmd::ForceTakeover { .. } => {
+            Cmd::RemoveMember { .. } | Cmd::ReinstateMember { .. } | Cmd::ForceTakeover { .. } => {
                 return Err(
                     "membership and forced-release commands must be proposed by the Raft leader"
                         .to_owned(),
@@ -863,9 +861,9 @@ impl ClusterNode {
             // Unreachable: membership and forced-release commands return above.
             // Kept explicit and fail-closed so a future variant cannot inherit
             // an allow.
-            Cmd::RemoveMember { .. }
-            | Cmd::ReinstateMember { .. }
-            | Cmd::ForceTakeover { .. } => false,
+            Cmd::RemoveMember { .. } | Cmd::ReinstateMember { .. } | Cmd::ForceTakeover { .. } => {
+                false
+            }
         };
         if allowed {
             Ok(())
@@ -1236,7 +1234,9 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.add_member_local(request).await;
         }
-        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
+        let leader = self
+            .wait_for_leader(self.config.leader_forward_timeout)
+            .await?;
         self.transport
             .call::<_, ()>(&leader, ALPN_CONTROL, &ControlRequest::AddMember(request))
             .await
@@ -1324,7 +1324,9 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.remove_member_local(node_id).await;
         }
-        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
+        let leader = self
+            .wait_for_leader(self.config.leader_forward_timeout)
+            .await?;
         self.transport
             .call::<_, ()>(
                 &leader,
@@ -1709,7 +1711,9 @@ impl ClusterNode {
         if self.raft.is_leader() {
             return self.force_release_handoff_local(instance, new_owner).await;
         }
-        let leader = self.wait_for_leader(self.config.leader_forward_timeout).await?;
+        let leader = self
+            .wait_for_leader(self.config.leader_forward_timeout)
+            .await?;
         let committed = self
             .transport
             .call::<_, CommittedControl>(
@@ -2872,8 +2876,8 @@ async fn dispatch_control(
                     // the release is the node telling the new owner to start.
                     // Without this, a forced release initiated from a third
                     // node would move ownership but leave the instance stopped.
-                    let is_current_leader = node.raft.current_leader().await.as_deref()
-                        == Some(remote.as_str());
+                    let is_current_leader =
+                        node.raft.current_leader().await.as_deref() == Some(remote.as_str());
                     let allowed = state
                         .handoff()
                         .is_some_and(|h| h.from == *remote || h.to == *remote)

@@ -739,7 +739,11 @@ async fn non_strict_replication_and_optimistic_isolated_start() {
             .instance_logs(&instance, Some(200))
             .unwrap()
             .iter()
-            .any(|entry| entry.message.contains("asynchronous checkpoint replication failed"));
+            .any(|entry| {
+                entry
+                    .message
+                    .contains("asynchronous checkpoint replication failed")
+            });
         if logged {
             break;
         }
@@ -846,7 +850,10 @@ async fn force_release_recovers_a_stuck_committed_handoff() {
         .unwrap();
     cluster_a.finish_drain(&instance, &node_a_id).await.unwrap();
     cluster_a.stage_bundle(&instance, &node_b_id).await.unwrap();
-    let committed = cluster_a.commit_handoff(&instance, &observed).await.unwrap();
+    let committed = cluster_a
+        .commit_handoff(&instance, &observed)
+        .await
+        .unwrap();
     assert_eq!(committed.owner, node_b_id);
     assert_eq!(committed.epoch.get(), 2);
     assert!(
@@ -856,7 +863,10 @@ async fn force_release_recovers_a_stuck_committed_handoff() {
 
     // The recovery returns ownership to A (the handoff source) and starts the
     // instance there again.
-    let released = node_a.force_release_instance(&instance, None).await.unwrap();
+    let released = node_a
+        .force_release_instance(&instance, None)
+        .await
+        .unwrap();
     assert_eq!(released.owner, node_a_id);
     assert_eq!(released.epoch.get(), 3);
     let state = cluster_a
@@ -878,9 +888,7 @@ async fn force_release_recovers_a_stuck_committed_handoff() {
 #[tokio::test]
 async fn force_release_requires_cluster_mode() {
     let dir = tempfile::tempdir().unwrap().keep();
-    let node = Arc::new(
-        Node::open(NodeConfig::new(NodeId::new("solo").unwrap(), &dir)).unwrap(),
-    );
+    let node = Arc::new(Node::open(NodeConfig::new(NodeId::new("solo").unwrap(), &dir)).unwrap());
     let instance = InstanceId::parse("demo").unwrap();
     let error = node
         .force_release_instance(&instance, None)

@@ -1045,7 +1045,10 @@ async fn force_release_recovers_a_committed_handoff() {
     );
 
     let released = a.force_release_handoff(&stuck, None).await.unwrap();
-    assert_eq!(released.owner, node_a, "the source is the default new owner");
+    assert_eq!(
+        released.owner, node_a,
+        "the source is the default new owner"
+    );
     assert_eq!(released.epoch, Epoch::new(3).unwrap());
     let state = a.read_control_state(&stuck).await.unwrap().unwrap();
     assert!(state.is_running_normally());

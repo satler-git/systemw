@@ -998,12 +998,14 @@ mod tests {
         let with_ip = EndpointAddr::new(peer.id()).with_ip_addr("127.0.0.1:9".parse().unwrap());
         let mut entries = BTreeMap::new();
         entries.insert(target.clone(), with_ip.clone());
-        let transport =
-            Transport::new(local, Arc::new(PeerDirectory::new(entries)), blobs);
+        let transport = Transport::new(local, Arc::new(PeerDirectory::new(entries)), blobs);
 
         // The `BasicNode` fallback is endpoint-id-only and must NOT win.
         let bare = EndpointAddr::new(peer.id());
-        assert_eq!(transport.resolve_target(&target, Some(bare)).unwrap(), with_ip);
+        assert_eq!(
+            transport.resolve_target(&target, Some(bare)).unwrap(),
+            with_ip
+        );
         assert_eq!(transport.resolve_target(&target, None).unwrap(), with_ip);
     }
 
@@ -1049,10 +1051,7 @@ mod tests {
     #[test]
     fn node_addr_round_trips_endpoint_id_and_direct_addrs() {
         let id = "00".repeat(32);
-        let encoded = encode_node_addr(
-            &id,
-            &["127.0.0.1:9".to_owned(), "10.0.0.1:10".to_owned()],
-        );
+        let encoded = encode_node_addr(&id, &["127.0.0.1:9".to_owned(), "10.0.0.1:10".to_owned()]);
         assert_eq!(encoded, format!("{id}@127.0.0.1:9,10.0.0.1:10"));
 
         let addr = endpoint_addr_from_id(&encoded).unwrap();

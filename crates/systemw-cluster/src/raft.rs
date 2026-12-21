@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
+use iroh::EndpointAddr;
+use openraft::BasicNode;
 use openraft::entry::RaftEntry;
 use openraft::errors::{ClientWriteError, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkV2};
@@ -24,8 +26,6 @@ use openraft::storage::{
 use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
 };
-use iroh::EndpointAddr;
-use openraft::BasicNode;
 use openraft::{Config, Raft};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -518,7 +518,13 @@ impl AppState {
                     .get_mut(&instance)
                     .ok_or_else(|| format!("instance not found: {instance}"))?;
                 let committed = state
-                    .force_takeover(&new_owner, &active, &observed, control_now, lease_ttl_micros)
+                    .force_takeover(
+                        &new_owner,
+                        &active,
+                        &observed,
+                        control_now,
+                        lease_ttl_micros,
+                    )
                     .map_err(|error| error.to_string())?;
                 Ok(ControlReply::Committed(committed))
             }
@@ -1139,8 +1145,7 @@ impl openraft::RaftNetworkFactory<TypeConfig> for RaftNetworkFactory {
                     raft_node_id = %target,
                     "raft node id is not a valid domain node id; RPCs to it will fail"
                 );
-                NodeId::new("raft-node-id-invalid")
-                    .expect("static placeholder is a valid node id")
+                NodeId::new("raft-node-id-invalid").expect("static placeholder is a valid node id")
             }),
             target_addr: crate::transport::endpoint_addr_from_id(&node.addr).ok(),
         }

@@ -499,7 +499,9 @@ fn logs_are_bounded_and_instance_capability_baselines_roundtrip() {
         capabilities_json: "{\"http_outgoing\":[]}".to_owned(),
         updated_at_micros: 5,
     };
-    store.save_instance_capabilities_unchecked(&baseline).unwrap();
+    store
+        .save_instance_capabilities_unchecked(&baseline)
+        .unwrap();
     assert_eq!(
         store
             .load_instance_capabilities(&instance)
@@ -741,8 +743,18 @@ fn delete_instance_removes_every_piece_of_node_local_state() {
     assert!(store.load_kv_meta(&instance).unwrap().is_none());
     assert!(store.load_alarm(&instance).unwrap().is_none());
     assert!(store.load_logs(&instance, 10).unwrap().is_empty());
-    assert!(store.load_capability_approvals(&instance).unwrap().is_empty());
-    assert!(store.load_instance_capabilities(&instance).unwrap().is_none());
+    assert!(
+        store
+            .load_capability_approvals(&instance)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store.get_setting("instance.stopped.mote-to-anki").unwrap(),
         None
@@ -814,12 +826,20 @@ fn apply_instance_atomic_rolls_back_every_write_when_the_baseline_is_unapproved(
     // the control state, not the approval, not the baseline, not the flag.
     assert!(store.load_instance(&instance).unwrap().is_none());
     assert!(store.load_control(&instance).unwrap().is_none());
-    assert!(store.load_instance_capabilities(&instance).unwrap().is_none());
-    assert!(store.load_capability_approvals(&instance).unwrap().is_empty());
-    assert_eq!(
+    assert!(
         store
-            .get_setting("instance:mote-to-anki:stopped")
-            .unwrap(),
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .load_capability_approvals(&instance)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.get_setting("instance:mote-to-anki:stopped").unwrap(),
         None
     );
 
@@ -909,7 +929,10 @@ fn prepare_instance_atomic_lands_the_baseline_and_its_approvals_together() {
             .fingerprint,
         fp
     );
-    assert_eq!(store.load_capability_approvals(&instance).unwrap(), approvals);
+    assert_eq!(
+        store.load_capability_approvals(&instance).unwrap(),
+        approvals
+    );
     // A prepared target is staged stopped until activation.
     assert_eq!(
         store

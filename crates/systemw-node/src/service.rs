@@ -1209,8 +1209,7 @@ impl Node {
             .map_err(NodeError::Manifest)
             .map(|policy| {
                 policy.with_timeouts(HttpTimeouts {
-                    connect: invocation_timeout
-                        .min(crate::config::DEFAULT_HTTP_CONNECT_TIMEOUT),
+                    connect: invocation_timeout.min(crate::config::DEFAULT_HTTP_CONNECT_TIMEOUT),
                     total: invocation_timeout,
                 })
             })
@@ -1461,11 +1460,10 @@ impl Node {
         // Bounds are named constants in `crate::config` (see
         // `DEFAULT_HTTP_CONNECT_TIMEOUT` for why they are not `NodeConfig`
         // fields). The defaults are unchanged.
-        let renew_interval =
-            std::time::Duration::from_micros((remaining / 3).clamp(
-                crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MIN.as_micros() as u64,
-                crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MAX.as_micros() as u64,
-            ));
+        let renew_interval = std::time::Duration::from_micros((remaining / 3).clamp(
+            crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MIN.as_micros() as u64,
+            crate::config::DEFAULT_LEASE_RENEW_INTERVAL_MAX.as_micros() as u64,
+        ));
         let mut lease_keeper = LeaseKeeperGuard::new(self.spawn_lease_keeper(
             &instance_id,
             epoch,

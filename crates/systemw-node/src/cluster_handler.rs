@@ -188,8 +188,12 @@ impl Node {
             gate.strict_blocked.remove(instance);
             gate.strict_resync_at.remove(instance);
         }
-        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
-            .await;
+        self.warn_on_err(
+            instance,
+            "resident reconcile",
+            self.reconcile_instance(instance),
+        )
+        .await;
         self.warn_on_err(
             instance,
             "extension trigger reconcile",
@@ -695,8 +699,12 @@ impl Node {
             ),
         };
         let _ = self.with_store(|store| store.append_logs(instance, std::slice::from_ref(&entry)));
-        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
-            .await;
+        self.warn_on_err(
+            instance,
+            "resident reconcile",
+            self.reconcile_instance(instance),
+        )
+        .await;
         self.warn_on_err(
             instance,
             "extension trigger reconcile",
@@ -769,8 +777,12 @@ impl Node {
             message: "handoff aborted before commit; resuming instance".to_owned(),
         };
         let _ = self.with_store(|store| store.append_logs(instance, std::slice::from_ref(&entry)));
-        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
-            .await;
+        self.warn_on_err(
+            instance,
+            "resident reconcile",
+            self.reconcile_instance(instance),
+        )
+        .await;
         self.warn_on_err(
             instance,
             "extension trigger reconcile",
@@ -1056,8 +1068,12 @@ impl Node {
             gate.unhealthy.remove(instance);
             gate.strict_blocked.remove(instance);
         }
-        self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
-            .await;
+        self.warn_on_err(
+            instance,
+            "resident reconcile",
+            self.reconcile_instance(instance),
+        )
+        .await;
         self.warn_on_err(
             instance,
             "extension trigger reconcile",
@@ -1613,8 +1629,12 @@ impl Node {
             gate.unhealthy.remove(instance)
         };
         if removed {
-            self.warn_on_err(instance, "resident reconcile", self.reconcile_instance(instance))
-                .await;
+            self.warn_on_err(
+                instance,
+                "resident reconcile",
+                self.reconcile_instance(instance),
+            )
+            .await;
             self.warn_on_err(
                 instance,
                 "extension trigger reconcile",

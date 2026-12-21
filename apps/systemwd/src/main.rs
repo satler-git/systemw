@@ -611,11 +611,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(
-    listener: UnixListener,
-    node: Arc<Node>,
-    daemon_uid: u32,
-) -> Result<()> {
+async fn run_loop(listener: UnixListener, node: Arc<Node>, daemon_uid: u32) -> Result<()> {
     let mut sigterm =
         signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
     loop {
@@ -1154,13 +1150,8 @@ mod tests {
 
         // A named extension that is not registered (for example when the
         // daemon was built without `ext-harmion`).
-        let response = extension_call(
-            &node,
-            Some("harmion".to_owned()),
-            "status".to_owned(),
-            None,
-        )
-        .await;
+        let response =
+            extension_call(&node, Some("harmion".to_owned()), "status".to_owned(), None).await;
         match response {
             AdminResponse::Error { error } => assert_eq!(error.code, "unknown_extension"),
             other => panic!("unexpected response: {other:?}"),

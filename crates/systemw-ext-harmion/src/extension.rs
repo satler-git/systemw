@@ -14,7 +14,7 @@ use systemw_runtime::{
 
 use crate::EXTENSION_ID;
 use crate::admin::{
-    HarmionConnectComplete, HarmionConnectPoll, HarmionConnectStarted, HarmionConnectStartRequest,
+    HarmionConnectComplete, HarmionConnectPoll, HarmionConnectStartRequest, HarmionConnectStarted,
     HarmionPendingSummary, HarmionStatus, OP_CONNECT_COMPLETE, OP_CONNECT_POLL, OP_CONNECT_START,
     OP_STATUS, manager_error_code,
 };
