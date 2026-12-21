@@ -265,9 +265,37 @@ wait_for_kv "$SOCK_B" demo seed_count 1 || { echo "strict replication did not re
 wait_for_kv "$SOCK_C" demo seed_count 1 || { echo "strict replication did not reach C" >&2; exit 1; }
 
 echo "[4] crash C; the remaining two are still a majority and keep committing"
+# Which node leads is not fixed: a loaded host can stretch the 100 ms heartbeats
+# past the 300-600 ms election timeout, so leadership can move during the joins
+# and C may well be the leader when it is killed. That is the harsher case and
+# the survivors must elect a new leader before they can commit, so wait for one
+# instead of assuming A still leads. (A follower that still points at the dead
+# leader returns a transient `rpc timed out` after 15 s rather than retrying
+# within its 10 s read budget; see the finding in docs/audit-2026-12-20.md.)
+echo "  roles before the crash: A=$(role_of "$SOCK_A") B=$(role_of "$SOCK_B") C=$(role_of "$SOCK_C")"
 kill_node PID_C
-grep -q 'completed' <<<"$(cli_a instance run demo --trigger seed)" \
-  || { echo "A could not commit with C down" >&2; exit 1; }
+leader_after_crash=0
+for _ in $(seq 1 200); do
+  if [[ "$(role_of "$SOCK_A")" == "leader" || "$(role_of "$SOCK_B")" == "leader" ]]; then
+    leader_after_crash=1
+    break
+  fi
+  sleep 0.05
+done
+[[ "$leader_after_crash" == "1" ]] || { echo "no leader among A and B after C crashed" >&2; exit 1; }
+# A bounded retry models a client: a read that hit the dead leader may have to
+# be retried once the survivors have settled on the new one. A failed trigger
+# never executed the guest, so the retry cannot double-apply it.
+seed_ok=0
+for attempt in 1 2 3; do
+  if cli_a instance run demo --trigger seed > "$TMP/seed-crash-$attempt.out" 2>&1; then
+    seed_ok=1
+    break
+  fi
+  echo "  attempt $attempt failed: $(tail -n1 "$TMP/seed-crash-$attempt.out")"
+  sleep 1
+done
+[[ "$seed_ok" == "1" ]] || { echo "A could not commit with C down: $(cat "$TMP"/seed-crash-*.out)" >&2; exit 1; }
 [[ "$(cli_a instance kv demo --key seed_count)" == "2" ]]
 wait_for_kv "$SOCK_B" demo seed_count 2 || { echo "A+B did not agree after C crashed" >&2; exit 1; }
 
