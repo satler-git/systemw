@@ -625,7 +625,8 @@ StateBundle {
 
 - **正常離脱フック**: Linux は systemd / D-Bus の `PrepareForSleep`・シャットダウンシグナル、Android は OS ホストからのライフサイクル停止・バックグラウンド移行通知で自動移管を発動する。`systemwd` は SIGINT/SIGTERM で所有インスタンスの handoff と Active Membership からの離脱を期限付きで試行し、失敗時は通常のフェンス（停止 + リース失効）へフォールバックする。
 - **手動移管**: CLI（`systemw instance handoff`）や管理 UI からの明示指示。
-- **リバランスとクールダウン**: 優先ノード復帰時に自動で実行権を戻す場合、回線不安定時のピンポン往復を防ぐため最低滞在時間（クールダウン、例: 5 分）を設ける。**Phase 3 では未実装**（[docs/phase3.md](docs/phase3.md) §4 に既知の制限として記載）。health 駆動の移管は実装済みなので、優先ノードが復帰するとクールダウン無しで戻り得る。
+- **リバランス**: 優先ノード復帰時に自動で実行権を戻す仕組みは **Phase 3 では未実装**（health 駆動の移管に「優先ノード」の概念が無く、Active なノードが対等な候補になる）。
+- **クールダウン（実装済み）**: Handoff の `Activate` でインスタンスを受け取ったノードは、`Node::set_health_handoff_cooldown` の窓（既定 `DEFAULT_HEALTH_HANDOFF_COOLDOWN` = 5 分）のあいだ、そのインスタンスを health 駆動の自動移管で動かさない（`ClusterGate::health_handoff_cooldown_until`）。窓の間は移管を試みない代わりに admission gate を閉じたままにする（ローカル Extension が unhealthy であることは変わらないため）。窓を過ぎると通常どおり移管を試みる。`systemw instance handoff` の手動移管はクールダウンで抑制されない（ただし移管先のノードには到着時点で窓が設定される）。期限はインスタンスを受け取ったノードが持ち、ノードを跨いで共有はしない（A→B→C→A の巡回でも各ノードが直近の到着から窓を持つため往復は止まる）。実装は `crates/systemw-node/src/cluster_handler.rs` の `maintain_cluster` と `activate_local_instance`、テストは `crates/systemw-node/tests/cluster.rs` の `health_driven_handoff_respects_minimum_residency`。
 
 ---
 
@@ -678,6 +679,7 @@ Phase 2 の契約詳細（WIT の型・編集トークン V2・購読のメモ�
 ## 9. 実装・運用上のガードレール
 
 - **DB ロック中のネットワーク待機禁止**: `checkpoint()` 実行時は、まず書き込みバッファの差分スナップショットを切り出してローカル永続化（またはステージング）を完了させてから、Iroh による他ノード複製を行う。`strict` ポリシー時の複製 ACK 待ちでローカル DB を長時間ロックしない。
+- **ローカル store 呼び出しは同期のまま**: `Node::with_store` は async 文脈から直接呼び、`spawn_blocking` は必須としない。守るのは「ロック中に await・sleep・ネットワーク待機をしない」と「ロック内を短く保つ（点読み・単行 write に限る）」の 2 点。実測（このツリー、`/home` 上の DB）では点読みが約 11〜16 µs、200 インスタンスの `list_instances` が約 0.4 ms で、ランタイム worker を塞ぐには至らない。遅いのは `synchronous = FULL` の write で、`commit_control` / `append_logs` が約 2 ms かかる。fsync が問題になった場合は store 専用スレッド化やバッチ commit を検討する（呼び出しごとの `spawn_blocking` は同じ mutex で直列化されるため効果がない）。
 - **`simple` サービスの `checkpoint()` 忘れ検知**: 常駐サービスで `wasi:keyvalue` への書き込みが発生したにもかかわらず、一定時間（例: 30 秒）または一定件数以上 `checkpoint()` が呼ばれない場合、ホスト側で警告ログを出力する。
 - **リース時刻と線形化読み出しの契約**: 制御プレーンが発行する `lease_until` / リース更新時刻は権威時刻のみを使い、ノードのローカル時刻を混ぜない。所有権・epoch・リースを変更するノード操作は、クラスタ層が取得した線形化読み出しの観測値（owner・epoch・lease_until）が確定状態と一致する場合にのみ受理する（`systemw-domain` の `observed` 引数）。古い観測値による再開・activate・takeover は拒否する。
 - **Wasmtime p3 の隔離**: p3 API は experimental のため、`systemw-runtime` の境界を薄く保ち、Wasmtime 更新を月次で行えるようにする。p3 の互換性・Sync/Async import の組み合わせは初期 spike で確認する。
@@ -730,5 +732,5 @@ Phase 1〜3 で確定した項目（Wasmtime p3 統合、`wasi:keyvalue` / `wasi
 - **Android の鍵保護先**: Linux はノードローカル `<db>.key`（0600）で確定。Android での保存先・Keystore 利用方針は未決定（Phase 4）。
 - **Harmion frontier / frontier-wait API の実装**: Harmion 側への追加が必要（[docs/harmion-frontier-api.md](docs/harmion-frontier-api.md) が要件）。`on_before_resume` のフック自体は実装済み。
 - **Android Kotlin ホストとの FFI 境界**: 接続情報・認証の受け渡し具体形（Phase 4）。現状 Surface と管理 API は `apps/systemwd` のバイナリ内にあり、`systemw-android-ffi` はプレースホルダ。
-- **リバランスのクールダウン**: §7.5 の要求は Phase 3 では未実装（[docs/phase3.md](docs/phase3.md) §4 に既知の制限として記載）。
+- **優先ノードへのリバランス**: §7.5 のクールダウンは実装済み（既定 5 分）だが、優先ノード復帰時に自動で実行権を戻す仕組み自体は未実装（[docs/phase3.md](docs/phase3.md) §4 に既知の制限として記載）。
 - **Harmion の長期認可**: 30日ごとの再認可を継続するか、sliding family expiry / 長期 credential を導入するか（[docs/harmion-oauth-token-lifecycle.md](docs/harmion-oauth-token-lifecycle.md)）。

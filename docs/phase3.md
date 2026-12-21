@@ -25,7 +25,8 @@
 | strict 複製 | checkpoint は「ローカル SQLite に durable commit → ロックを解放 → Active Membership の過半数の ACK を control ALPN で収集」。replica は `apply_replica_checkpoint` で `(epoch, kv_seq)` フェンシングのもと KV/alarm を更新 | §7.1/7.3 と §9 の「DB ロック中にネットワーク待機しない」ガードレール。単一ノードは自ノード1票で完了 |
 | HTTP プロキシ | リクエスト受信ノードが線形化読み出しで現在オーナーを解決。移管中（handoff あり）は `proxy_hold_timeout`（既定 5 秒）までポーリングして保留。owner が他ノードなら HTTP ALPN へ転送し、owner 側で再度制御状態を確認してから実行。保留超過は Surface で 503 + `Retry-After: 1` | §5.6/§7.4。移管中のホールドと新オーナーへの再転送 |
 | Active Membership | `add_member` は `add_learner(blocking)` → `change_membership`。`remove_member` はオーナーが残っていれば拒否し、除名後の Raft RPC を拒否。`join` は leader の Join RPC で learner 追加・昇格・peer 情報応答 | OpenRaft の joint consensus に委譲。正常離脱は Handoff 完了後 |
-| health 駆動移管 | daemon の 500ms tick で `Node::maintain_cluster` を実行。ローカル Extension health が Ready でない所有インスタンスについて、自動で他 Active ノードへ Prepare 付き Handoff を試みる。全候補が Unavailable なら admission gate を閉じ、resident を drain して停止。health 回復で再開。手動移管は `instance handoff [--to]` | §8.6。手動と health 自動移管を実装。リバランス用クールダウンは未実装 |
+| health 駆動移管 | daemon の 500ms tick で `Node::maintain_cluster` を実行。ローカル Extension health が Ready でない所有インスタンスについて、自動で他 Active ノードへ Prepare 付き Handoff を試みる。全候補が Unavailable なら admission gate を閉じ、resident を drain して停止。health 回復で再開。手動移管は `instance handoff [--to]` | §8.6。手動と health 自動移管を実装 |
+| 移管の最小滞在時間（クールダウン） | Handoff の Activate でインスタンスを受け取ったノードは、`Node::set_health_handoff_cooldown` の窓（既定 `DEFAULT_HEALTH_HANDOFF_COOLDOWN` = 5 分）のあいだ health 駆動の自動移管を行わない。窓の間は admission gate を閉じたままにする。手動移管は対象外 | §7.5。回線・health がフラップしたときのピンポン往復を防ぐ。優先ノードへの復帰（リバランス）自体は未実装 |
 | failure takeover | `bounded-lease` / `optimistic` は `lease_until + 2*max_skew` をローカル時計で超えたら `takeover` を Raft に提案し、複製済み KV で起動。`strict` は自動 takeover しない（停止） | §7.3。takeover には Raft quorum が必要 |
 | 単体ノード互換 | `Node::open` は従来どおり `StandaloneControlPlane`。クラスタ利用時のみ `ClusterNode::start` → `Node::open_with_control` → `attach_cluster` → `attach_host` | Phase 1/2 の挙動を変えない |
 
@@ -52,12 +53,17 @@
 - `crates/systemw-node/tests/cluster.rs`
   - `two_node_node_handoff_and_strict_replication`: 実 Wasm ゲストを A で実行、strict 複製で B の replica を更新、Handoff A→B で state 転送・B で継続実行・旧 A のフェンス、B→A の forward を確認
   - `health_driven_handoff_migrates_to_healthy_node`: 合成 Extension を unhealthy にすると healthy な B へ自動移管し、healthy な移管先がない場合は B の新規トリガーを拒否することを確認
+  - `health_driven_handoff_respects_minimum_residency`: 移管で受け取った直後のノードは、healthy な移管先があっても最小滞在時間のあいだ自動移管しないこと、窓を過ぎると自動移管が再開することを確認
 - `scripts/acceptance-phase3.sh`: 2 つの `systemwd` を cluster flag で起動し、publish/apply、secret set、strict 複製、Handoff A→B→A、旧オーナーのフェンス、Secret 非漏洩を確認
 
 ## 4. 既知の制限・未検証範囲
 
-- リバランスとクールダウン付き復帰は未実装（health 悪化時の移管のみ自動。健康な移管先がない場合は
-  2 秒間隔で再試行し、health 回復で解除する）。
+- 優先ノードへの復帰（リバランス）は未実装。health 悪化時の自動移管は、移管先の「優先度」という
+  概念が無いため、どの Active ノードも対等な候補になる。健康な移管先がない場合は 2 秒間隔で
+  再試行し、health 回復で解除する。
+- クールダウンは「インスタンスが Handoff で到着したノード」にだけ設定する最小滞在時間であり、
+  クラスタ全体で共有する期限ではない。A→B→C→A のように巡回する場合も、各ノードが直近の
+  到着から窓のあいだ移管しないため往復は止まる。
 - non-strict（`bounded-lease` / `optimistic`）は、checkpoint ごとの非同期 delta 複製と
   maintenance による定期 package / 全量 KV スナップショット複製を実装。takeover は
   prepare 済みかつ `probe_readiness` が Ready のノードで実行する。未 prepare のノードは

@@ -307,76 +307,163 @@ ingress = "none"
 [ext.toggle]
 "#;
 
+/// A two-node cluster running one `bounded-lease` instance with a
+/// health-toggleable extension on each node, as used by the health-driven
+/// migration tests.
+struct TogglePair {
+    node_a: Arc<Node>,
+    cluster_a: Arc<ClusterNode>,
+    node_b: Arc<Node>,
+    cluster_b: Arc<ClusterNode>,
+    node_a_id: NodeId,
+    node_b_id: NodeId,
+    healthy_a: Arc<std::sync::atomic::AtomicBool>,
+    healthy_b: Arc<std::sync::atomic::AtomicBool>,
+    instance: InstanceId,
+    seed: TriggerName,
+}
+
+impl TogglePair {
+    /// Boots both nodes, joins them, and installs `EXT_INSTANCE` on A with one
+    /// `seed` run. Returns `None` when the acceptance fixture wasm is missing.
+    async fn start() -> Option<Self> {
+        let Some(wasm) = fixture() else {
+            eprintln!("skipping: acceptance fixture wasm not built");
+            return None;
+        };
+        let secret_a = generate_secret_key();
+        let secret_b = generate_secret_key();
+        let endpoint_a = endpoint_id_from_secret(&secret_a);
+        let endpoint_b = endpoint_id_from_secret(&secret_b);
+        let node_a_id = NodeId::new("node-a").unwrap();
+        let node_b_id = NodeId::new("node-b").unwrap();
+        let (node_a, cluster_a) = start_node("node-a", secret_a, None).await;
+        let (node_b, cluster_b) = start_node("node-b", secret_b, None).await;
+        let healthy_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let healthy_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ext_id = systemw_domain::ExtId::parse("toggle").unwrap();
+        node_a.register_extension(Arc::new(ToggleExtension {
+            id: ext_id.clone(),
+            healthy: Arc::clone(&healthy_a),
+        }));
+        node_b.register_extension(Arc::new(ToggleExtension {
+            id: ext_id,
+            healthy: Arc::clone(&healthy_b),
+        }));
+        let a_addrs = cluster_a.direct_addrs();
+        let b_addrs = cluster_b.direct_addrs();
+        cluster_a
+            .register_peer(&node_b_id, &endpoint_b, &b_addrs)
+            .unwrap();
+        cluster_b
+            .register_peer(&node_a_id, &endpoint_a, &a_addrs)
+            .unwrap();
+        cluster_a.bootstrap().await.unwrap();
+        cluster_a
+            .wait_until_leader(Duration::from_secs(10))
+            .await
+            .unwrap();
+        cluster_b.join(&node_a_id).await.unwrap();
+        wait_until("two-node membership", || {
+            cluster_a
+                .active_membership()
+                .map(|members| members.len() == 2)
+                .unwrap_or(false)
+        })
+        .await;
+
+        let digest = digest_hex(&wasm);
+        node_a.put_blob(&digest, &wasm).unwrap();
+        let wasm_ref = artifact(&digest, &wasm);
+        let revision_id = compute_revision_id(APP, &digest, None);
+        node_a
+            .publish_app(APP, revision_id, wasm_ref, None)
+            .unwrap();
+        let plan = node_a.plan_instance(EXT_INSTANCE).unwrap();
+        let approval = CapabilityApproval {
+            fingerprint: plan.capability_fingerprint.clone(),
+            approved_by: "owner".to_owned(),
+            approved_at_micros: 1,
+        };
+        node_a
+            .apply_instance(EXT_INSTANCE, Some(approval))
+            .await
+            .unwrap();
+        node_a.secret_set("openai-personal", b"secret-a").unwrap();
+        node_b.secret_set("openai-personal", b"secret-b").unwrap();
+        let instance = InstanceId::parse("migrated").unwrap();
+        let seed = TriggerName::parse("seed").unwrap();
+        node_a.run_oneshot(&instance, &seed).await.unwrap();
+        Some(Self {
+            node_a,
+            cluster_a,
+            node_b,
+            cluster_b,
+            node_a_id,
+            node_b_id,
+            healthy_a,
+            healthy_b,
+            instance,
+            seed,
+        })
+    }
+
+    /// The committed owner as observed by A's linearizable view.
+    async fn owner(&self) -> NodeId {
+        self.cluster_a
+            .read_control_state(&self.instance)
+            .await
+            .unwrap()
+            .unwrap()
+            .committed()
+            .owner
+            .clone()
+    }
+
+    /// Waits until `expected` owns the instance and it is running normally.
+    async fn wait_for_owner(&self, expected: &NodeId, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = self
+                .cluster_a
+                .read_control_state(&self.instance)
+                .await
+                .unwrap()
+                .unwrap();
+            if state.committed().owner == *expected && state.is_running_normally() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn shutdown(self) {
+        self.cluster_a.shutdown().await;
+        self.cluster_b.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn health_driven_handoff_migrates_to_healthy_node() {
-    let Some(wasm) = fixture() else {
-        eprintln!("skipping: acceptance fixture wasm not built");
+    let Some(pair) = TogglePair::start().await else {
         return;
     };
-    let secret_a = generate_secret_key();
-    let secret_b = generate_secret_key();
-    let endpoint_a = endpoint_id_from_secret(&secret_a);
-    let endpoint_b = endpoint_id_from_secret(&secret_b);
-    let node_a_id = NodeId::new("node-a").unwrap();
-    let node_b_id = NodeId::new("node-b").unwrap();
-    let (node_a, cluster_a) = start_node("node-a", secret_a, None).await;
-    let (node_b, cluster_b) = start_node("node-b", secret_b, None).await;
-    let healthy_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let healthy_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let ext_id = systemw_domain::ExtId::parse("toggle").unwrap();
-    node_a.register_extension(Arc::new(ToggleExtension {
-        id: ext_id.clone(),
-        healthy: Arc::clone(&healthy_a),
-    }));
-    node_b.register_extension(Arc::new(ToggleExtension {
-        id: ext_id,
-        healthy: Arc::clone(&healthy_b),
-    }));
-    let a_addrs = cluster_a.direct_addrs();
-    let b_addrs = cluster_b.direct_addrs();
-    cluster_a
-        .register_peer(&node_b_id, &endpoint_b, &b_addrs)
-        .unwrap();
-    cluster_b
-        .register_peer(&node_a_id, &endpoint_a, &a_addrs)
-        .unwrap();
-    cluster_a.bootstrap().await.unwrap();
-    cluster_a
-        .wait_until_leader(Duration::from_secs(10))
-        .await
-        .unwrap();
-    cluster_b.join(&node_a_id).await.unwrap();
-    wait_until("two-node membership", || {
-        cluster_a
-            .active_membership()
-            .map(|members| members.len() == 2)
-            .unwrap_or(false)
-    })
-    .await;
-
-    let digest = digest_hex(&wasm);
-    node_a.put_blob(&digest, &wasm).unwrap();
-    let wasm_ref = artifact(&digest, &wasm);
-    let revision_id = compute_revision_id(APP, &digest, None);
-    node_a
-        .publish_app(APP, revision_id, wasm_ref, None)
-        .unwrap();
-    let plan = node_a.plan_instance(EXT_INSTANCE).unwrap();
-    let approval = CapabilityApproval {
-        fingerprint: plan.capability_fingerprint.clone(),
-        approved_by: "owner".to_owned(),
-        approved_at_micros: 1,
-    };
-    node_a
-        .apply_instance(EXT_INSTANCE, Some(approval))
-        .await
-        .unwrap();
-    node_a.secret_set("openai-personal", b"secret-a").unwrap();
-    node_b.secret_set("openai-personal", b"secret-b").unwrap();
-    let instance = InstanceId::parse("migrated").unwrap();
-    let seed = TriggerName::parse("seed").unwrap();
-    node_a.run_oneshot(&instance, &seed).await.unwrap();
-
+    let TogglePair {
+        node_a,
+        cluster_a,
+        node_b,
+        cluster_b,
+        node_b_id,
+        healthy_a,
+        healthy_b,
+        instance,
+        seed,
+        ..
+    } = pair;
     // Degrade A: maintenance drains A and hands the instance to healthy B.
     healthy_a.store(false, std::sync::atomic::Ordering::SeqCst);
     node_a.maintain_cluster().await;
@@ -421,6 +508,80 @@ async fn health_driven_handoff_migrates_to_healthy_node() {
 
     cluster_a.shutdown().await;
     cluster_b.shutdown().await;
+}
+
+/// An instance that arrived by handoff is not moved again by an automatic,
+/// health-driven handoff inside its minimum residency window (systemw.md §7.5),
+/// even when a healthy target is available; once the window passes, the
+/// automatic migration resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_driven_handoff_respects_minimum_residency() {
+    let Some(pair) = TogglePair::start().await else {
+        return;
+    };
+    // Short enough to reach the other side of it, long enough that a slow
+    // linearizable read on a loaded host cannot make the suppression loop
+    // observe a legitimate post-window migration.
+    let cooldown = Duration::from_secs(5);
+    pair.node_a.set_health_handoff_cooldown(cooldown);
+    pair.node_b.set_health_handoff_cooldown(cooldown);
+    let (node_a_id, node_b_id) = (pair.node_a_id.clone(), pair.node_b_id.clone());
+
+    // A never received the instance by handoff, so it has no residency window
+    // and migrates on the first degraded tick.
+    pair.healthy_a
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    pair.node_a.maintain_cluster().await;
+    pair.wait_for_owner(&node_b_id, "health-driven handoff A -> B")
+        .await;
+    let arrived = std::time::Instant::now();
+
+    // A is healthy again while B is degraded, so B has an eligible target: only
+    // the minimum residency can keep the instance in place. Hold the loop inside
+    // the first second of the 5 s window.
+    pair.healthy_a
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    pair.healthy_b
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    while arrived.elapsed() < Duration::from_millis(1000) {
+        pair.node_b.maintain_cluster().await;
+        assert_eq!(
+            pair.owner().await,
+            node_b_id,
+            "instance migrated back inside its minimum residency window"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The instance is held in place, so it stays gated on the degraded node.
+    assert!(
+        pair.node_b
+            .run_oneshot(&pair.instance, &pair.seed)
+            .await
+            .is_err()
+    );
+
+    // Once the window has passed the automatic migration resumes, and the
+    // instance runs again on the recovered A.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        pair.node_b.maintain_cluster().await;
+        if pair.owner().await == node_a_id {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "automatic migration did not resume after the minimum residency window"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    pair.wait_for_owner(&node_a_id, "activation on the recovered A")
+        .await;
+    pair.node_a
+        .run_oneshot(&pair.instance, &pair.seed)
+        .await
+        .unwrap();
+
+    pair.shutdown().await;
 }
 
 const OPTIMISTIC_INSTANCE: &str = r#"

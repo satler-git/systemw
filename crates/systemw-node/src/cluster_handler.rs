@@ -655,6 +655,17 @@ impl Node {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(instance);
+        // Minimum residency (systemw.md §7.5): an instance that just arrived
+        // here must not be moved again by an automatic, health-driven handoff
+        // for the cooldown window, so a flapping extension cannot ping-pong it
+        // between nodes. Read the configured window before taking the gate lock
+        // so the two mutexes are never nested.
+        let handoff_cooldown = from_handoff.then(|| {
+            *self
+                .health_handoff_cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         {
             let mut gate = self
                 .cluster_gate
@@ -663,6 +674,14 @@ impl Node {
             gate.draining.remove(instance);
             gate.frozen.remove(instance);
             gate.unhealthy.remove(instance);
+            if let Some(cooldown) = handoff_cooldown {
+                if cooldown.is_zero() {
+                    gate.health_handoff_cooldown_until.remove(instance);
+                } else {
+                    gate.health_handoff_cooldown_until
+                        .insert(instance.clone(), std::time::Instant::now() + cooldown);
+                }
+            }
         }
         if from_handoff {
             let _ = std::fs::remove_file(staged_path(self, instance));
@@ -1464,31 +1483,48 @@ impl Node {
                             }
                         };
                         if should_try {
-                            tracing::warn!(
-                                instance = %instance,
-                                reason = %reason,
-                                "local extension health degraded; attempting health-driven handoff"
-                            );
-                            match cluster.handoff(&instance, None).await {
-                                Ok(committed) => {
-                                    tracing::info!(
-                                        instance = %instance,
-                                        owner = %committed.owner,
-                                        "health-driven handoff committed"
-                                    );
-                                    self.cluster_gate
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .unhealthy_retry_at
-                                        .remove(&instance);
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        instance = %instance,
-                                        error = %error,
-                                        "no healthy handoff target; stopping new triggers"
-                                    );
-                                    self.block_unhealthy(&instance).await;
+                            if let Some(remaining) =
+                                self.health_handoff_cooldown_remaining(&instance)
+                            {
+                                // The instance arrived here recently: hold it in
+                                // place instead of migrating it again. Triggers
+                                // stay gated while the local extension is
+                                // unhealthy, exactly as when no healthy target
+                                // exists; only the migration is deferred.
+                                tracing::debug!(
+                                    instance = %instance,
+                                    reason = %reason,
+                                    remaining_secs = remaining.as_secs(),
+                                    "health-driven handoff suppressed by minimum residency"
+                                );
+                                self.block_unhealthy(&instance).await;
+                            } else {
+                                tracing::warn!(
+                                    instance = %instance,
+                                    reason = %reason,
+                                    "local extension health degraded; attempting health-driven handoff"
+                                );
+                                match cluster.handoff(&instance, None).await {
+                                    Ok(committed) => {
+                                        tracing::info!(
+                                            instance = %instance,
+                                            owner = %committed.owner,
+                                            "health-driven handoff committed"
+                                        );
+                                        self.cluster_gate
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .unhealthy_retry_at
+                                            .remove(&instance);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            instance = %instance,
+                                            error = %error,
+                                            "no healthy handoff target; stopping new triggers"
+                                        );
+                                        self.block_unhealthy(&instance).await;
+                                    }
                                 }
                             }
                         }
@@ -1521,6 +1557,28 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Remaining minimum-residency window for `instance` when an automatic,
+    /// health-driven handoff is currently suppressed (systemw.md §7.5).
+    ///
+    /// Returns `None` once the window has passed, dropping the expired entry so
+    /// the map stays bounded by the instances this node owns.
+    fn health_handoff_cooldown_remaining(
+        &self,
+        instance: &InstanceId,
+    ) -> Option<std::time::Duration> {
+        let mut gate = self
+            .cluster_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = *gate.health_handoff_cooldown_until.get(instance)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            gate.health_handoff_cooldown_until.remove(instance);
+            return None;
+        }
+        Some(remaining)
     }
 
     async fn block_unhealthy(&self, instance: &InstanceId) {

@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::Duration;
 
 use systemw_cluster::{ClusterError, ClusterNode, ControlPlane, StandaloneControlPlane};
 use systemw_domain::{CommittedControl, ExtId, InstanceId, NodeId, NodeType, UnixMicros};
@@ -23,6 +24,15 @@ pub const SQLITE_FILE_NAME: &str = "systemw.sqlite3";
 pub use systemw_store::NODE_ID_SETTING_KEY as NODE_ID_SETTING;
 /// Persistent setting key holding the node type (`node.type`).
 pub use systemw_store::NODE_TYPE_SETTING_KEY as NODE_TYPE_SETTING;
+
+/// Default minimum residency ("cooldown") of an instance on a node before an
+/// automatic, health-driven handoff may move it again (systemw.md §7.5).
+///
+/// The window starts when the instance is activated here after a handoff, so a
+/// flapping extension cannot ping-pong the instance between nodes. Five minutes
+/// is the example the specification gives; it is overridable per node through
+/// [`Node::set_health_handoff_cooldown`].
+pub const DEFAULT_HEALTH_HANDOFF_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Errors from opening or operating a node.
 #[derive(Debug, thiserror::Error)]
@@ -148,6 +158,9 @@ pub struct Node {
     pub(crate) optimistic_owners: RwLock<HashMap<InstanceId, CommittedControl>>,
     /// Ownership lease TTL for optimistic local leases.
     pub(crate) lease_ttl_micros: u64,
+    /// Minimum residency applied to automatic health-driven handoffs
+    /// (systemw.md §7.5); defaults to [`DEFAULT_HEALTH_HANDOFF_COOLDOWN`].
+    pub(crate) health_handoff_cooldown: Mutex<Duration>,
 }
 
 /// Per-instance admission gate used by Phase 3 handoff and health migration.
@@ -170,6 +183,10 @@ pub(crate) struct ClusterGate {
     pub(crate) package_sync_at: HashMap<InstanceId, std::time::Instant>,
     /// Last strict-resync attempt while blocked.
     pub(crate) strict_resync_at: HashMap<InstanceId, std::time::Instant>,
+    /// Per-instance minimum-residency deadline: an instance activated here
+    /// after a handoff is not moved again by an automatic handoff before this
+    /// instant (systemw.md §7.5).
+    pub(crate) health_handoff_cooldown_until: HashMap<InstanceId, std::time::Instant>,
 }
 
 /// Retry state for a failed alarm handler invocation.
@@ -268,6 +285,7 @@ impl Node {
             activation_locks: Mutex::new(HashMap::new()),
             optimistic_owners: RwLock::new(HashMap::new()),
             lease_ttl_micros,
+            health_handoff_cooldown: Mutex::new(DEFAULT_HEALTH_HANDOFF_COOLDOWN),
         })
     }
 
@@ -296,15 +314,56 @@ impl Node {
 
     /// Runs a short, synchronous store operation under the local store lock.
     ///
-    /// Async callers must wrap this in a blocking worker
-    /// (`tokio::task::spawn_blocking`) and must never hold the lock across an
-    /// await or network wait (systemw.md §9).
+    /// This is deliberately a plain synchronous call: the store is a local
+    /// SQLite database, and the contract (systemw.md §9) is about the *lock*,
+    /// not about which thread runs the query.
+    ///
+    /// Requirements on the closure:
+    ///
+    /// - **Never await, sleep, or do network I/O inside it.** The lock is a
+    ///   `std::sync::Mutex` held for the whole closure, and the same lock is
+    ///   shared with every other store caller in the process, so a network
+    ///   wait here would stall all persistence (systemw.md §9).
+    /// - **Keep it short.** Point reads (a setting, one instance row, one
+    ///   control row) and single-row writes are the intended shape. Do not
+    ///   scan unbounded tables or build large values under the lock.
+    ///
+    /// Known cost, and why callers do not use `spawn_blocking`: measured on
+    /// this tree, point reads are ~11-16 µs and `list_instances` is ~0.4 ms for
+    /// 200 instances, so they cannot stall a runtime worker; the writes that
+    /// dominate (a single-row `commit_control` / `append_logs` commit with
+    /// `synchronous = FULL`) cost ~2 ms, but those are already short and
+    /// scattered across the trigger path rather than concentrated in a hot
+    /// loop. Wrapping every call in `spawn_blocking` would also need an
+    /// `Arc<Node> + 'static` at each of the 75 production call sites (this
+    /// method takes `&self`), add a blocking-pool hop per query, and still
+    /// serialize on the same mutex, so it would buy no throughput. If the
+    /// fsync-bound writes ever need to leave the async workers, the fix is a
+    /// dedicated store thread (or batched commits), not a per-call
+    /// `spawn_blocking`.
     pub fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
         let mut guard = self
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut guard)
+    }
+
+    /// Sets the minimum residency of an instance that arrives here through a
+    /// handoff before an automatic, health-driven handoff may move it again
+    /// (systemw.md §7.5).
+    ///
+    /// The default is [`DEFAULT_HEALTH_HANDOFF_COOLDOWN`] (5 minutes). A zero
+    /// duration disables the cooldown. Manual handoffs
+    /// (`systemw instance handoff`) are never suppressed. This lives on the
+    /// `Node` rather than in `NodeConfig` so it can be adjusted without a
+    /// restart; `NodeConfig` is the natural home once it needs to be set from
+    /// the command line.
+    pub fn set_health_handoff_cooldown(&self, cooldown: Duration) {
+        *self
+            .health_handoff_cooldown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cooldown;
     }
 
     /// Shared Wasmtime runtime boundary.
