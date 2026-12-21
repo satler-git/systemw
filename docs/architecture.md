@@ -217,6 +217,26 @@ Phase 1〜4 の大枠は [systemw.md §10](../systemw.md) のとおり。本番�
 
 ## 4. 検証と次の着手点
 
+### テストの実行方法（重要）
+
+**`cargo test --workspace -- --test-threads=1` で実行すること。** 既定の並列実行では
+`systemw-cluster` の 2 ノード Iroh クラスタテストと `systemw-node` の実 Wasm 移管テストが
+ソケット・CPU・Iroh エンドポイントを奪い合い、**コードの不具合ではない失敗**を起こす。
+CI を追加する場合も `--test-threads=1` を必須とすること。
+
+マシンの load average が 20 を超えると、負荷起因で次が落ちることがある（変更を stash した
+ベースラインでも再現することを確認済み）:
+`non_strict_replication_and_optimistic_isolated_start`、
+`health_driven_handoff_respects_minimum_residency`。非同期複製の「最終的に収束する」待ち時間は
+`SYSTEMW_TEST_CONVERGENCE_SECS` で延長できる。
+
+`cargo test -p systemw-node` を単独で実行する場合、既定 feature では `ext-harmion` が無効なため
+`tests/harmion_extension.rs` は skip される（`#![cfg(feature = "ext-harmion")]`）。
+実行するには `cargo test -p systemw-node --features ext-harmion`。
+`cargo test --workspace` は feature が統一されるため `systemwd` の既定 `ext-harmion` 経由で有効になる。
+
+`cargo fmt --all -- --check` は差分 0 を保つこと。
+
 Phase 1 の検証:
 - `cargo test --workspace`（runtime/store/node/protocol/client/CLI/daemon のユニット・統合テスト）
 - `scripts/acceptance-phase1.sh`: daemon 起動 → `app build/publish` → `secret set` → `instance apply --yes` → oneshot/HTTP Surface → scheduled cron → 再起動復元 → 実 HTTPS（httpbin `/bearer` の応答本文で認証とゲスト指定ヘッダ上書きを確認）への Secret 注入 → `systemw dev` までを確認
