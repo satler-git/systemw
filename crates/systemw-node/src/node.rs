@@ -285,6 +285,11 @@ impl Node {
     }
 
     /// Coarse node type (host-derived unless overridden).
+    /// Node-local data directory (store, CAS, staged handoff bundles).
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
     pub fn node_type(&self) -> NodeType {
         self.node_type
     }

@@ -730,3 +730,43 @@ async fn force_release_requires_cluster_mode() {
         systemw_node::NodeError::ServiceUnavailable(_)
     ));
 }
+
+/// Staging a handoff bundle is not cancel-safe on its own: the leader wraps the
+/// state transfer in a hold budget, and when that expires while the target is
+/// still writing, the leader's `Discard` can arrive *before* the write finishes
+/// — the discard is then a no-op and an orphan file stays behind. Maintenance
+/// must reclaim it, because a staged bundle is only useful while a handoff
+/// still points at this node.
+///
+/// The other half of the rule — keeping a bundle a pending handoff needs — is
+/// covered by the handoff tests in this file: if reconciliation deleted a
+/// bundle the committed handoff still needed, activation would fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_reclaims_an_orphaned_staged_handoff_bundle() {
+    let secret_a = generate_secret_key();
+    let (a, cluster_a) = start_node("node-a", secret_a, None).await;
+    cluster_a.bootstrap().await.unwrap();
+    cluster_a
+        .wait_until_leader(Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    let handoff_dir = a.data_dir().join("handoff");
+    let orphan = handoff_dir.join("orphan-inst.bundle");
+    std::fs::create_dir_all(&handoff_dir).unwrap();
+    std::fs::write(&orphan, b"a bundle no handoff asked for").unwrap();
+    // A file that is not a staged bundle must be left alone.
+    let unrelated = handoff_dir.join("notes.txt");
+    std::fs::write(&unrelated, b"keep me").unwrap();
+    assert!(orphan.exists());
+
+    a.maintain_cluster().await;
+
+    assert!(
+        !orphan.exists(),
+        "a staged bundle with no pending handoff must be reclaimed"
+    );
+    assert!(unrelated.exists(), "unrelated files must not be touched");
+
+    cluster_a.shutdown().await;
+}

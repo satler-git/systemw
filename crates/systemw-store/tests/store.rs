@@ -665,6 +665,96 @@ fn a_capability_baseline_cannot_be_saved_without_a_matching_approval() {
 }
 
 #[test]
+fn delete_instance_removes_every_piece_of_node_local_state() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.upsert_app_revision(&revision("sha256:1")).unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let fp = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+
+    store
+        .upsert_instance(&InstanceRecord {
+            instance_id: instance.clone(),
+            app_id: app_id(),
+            app_revision_id: Some("sha256:1".to_owned()),
+            manifest_toml: "[instance]\nid = \"mote-to-anki\"\n".to_owned(),
+            consistency: ConsistencyPolicy::Optimistic,
+            applied_at_micros: 1,
+        })
+        .unwrap();
+    store
+        .commit_control(
+            &instance,
+            &CommittedControl {
+                owner: node("node-a"),
+                epoch: ep(2),
+                lease_until: at(300),
+            },
+        )
+        .unwrap();
+    store
+        .apply_checkpoint(
+            &instance,
+            ep(2),
+            1,
+            &KvDelta::new(vec![put("k", b"v")]),
+            Some(AlarmUpdate::Set(at(5))),
+        )
+        .unwrap();
+    store
+        .append_logs(
+            &instance,
+            &[systemw_store::StoredLog {
+                timestamp_micros: 1,
+                level: "info".to_owned(),
+                message: "hello".to_owned(),
+            }],
+        )
+        .unwrap();
+    store
+        .record_capability_approval(&CapabilityApprovalRecord {
+            instance_id: instance.clone(),
+            app_id: app_id(),
+            app_revision_id: None,
+            capability_fingerprint: fp.to_owned(),
+            approved_by: "owner".to_owned(),
+            approved_at_micros: 1,
+        })
+        .unwrap();
+    store
+        .save_instance_capabilities_checked(&systemw_store::InstanceCapabilitiesRecord {
+            instance_id: instance.clone(),
+            fingerprint: fp.to_owned(),
+            capabilities_json: "{}".to_owned(),
+            updated_at_micros: 1,
+        })
+        .unwrap();
+    store
+        .set_setting("instance.stopped.mote-to-anki", "0")
+        .unwrap();
+
+    assert!(store.delete_instance(&instance).unwrap());
+
+    // Everything node-local goes, so re-applying the same id cannot resurrect
+    // the previous run's KV, alarm, logs, approvals or baseline.
+    assert!(store.load_instance(&instance).unwrap().is_none());
+    assert!(store.load_kv(&instance).unwrap().is_empty());
+    assert!(store.load_kv_meta(&instance).unwrap().is_none());
+    assert!(store.load_alarm(&instance).unwrap().is_none());
+    assert!(store.load_logs(&instance, 10).unwrap().is_empty());
+    assert!(store.load_capability_approvals(&instance).unwrap().is_empty());
+    assert!(store.load_instance_capabilities(&instance).unwrap().is_none());
+    assert_eq!(
+        store.get_setting("instance.stopped.mote-to-anki").unwrap(),
+        None
+    );
+    // Committed ownership belongs to the Raft state machine: a node that forgot
+    // it locally could accept a stale epoch.
+    assert!(store.load_control(&instance).unwrap().is_some());
+
+    assert!(!store.delete_instance(&instance).unwrap());
+}
+
+#[test]
 fn apply_instance_atomic_rolls_back_every_write_when_the_baseline_is_unapproved() {
     let mut store = Store::open_in_memory().unwrap();
     // `instances.app_id` has a foreign key onto `apps`.

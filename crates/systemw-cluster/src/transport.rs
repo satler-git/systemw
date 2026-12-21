@@ -23,7 +23,17 @@ pub const ALPN_STATE: &[u8] = b"systemw/state/1";
 /// HTTP proxy channel: instance HTTP requests forwarded to the owner node.
 pub const ALPN_HTTP: &[u8] = b"systemw/http/1";
 
-const MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound for one length-prefixed control frame.
+///
+/// A `ReplicateSnapshot` carries a whole KV map, which is why this is large.
+/// The reader grows its buffer with the bytes it actually receives rather than
+/// reserving this size from the length header alone, so a peer that declares a
+/// huge frame and then sends nothing cannot make us allocate it.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 512 * 1024 * 1024;
+
+/// Chunk size used while reading a frame. The receive buffer grows in these
+/// steps, so memory tracks the bytes received, not the declared length.
+const FRAME_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Default budget for one control-plane RPC round trip.
 ///
@@ -520,7 +530,7 @@ pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
 ) -> Result<(), std::io::Error> {
-    if payload.len() > MAX_FRAME_BYTES {
+    if payload.len() > DEFAULT_MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "frame exceeds maximum size",
@@ -541,20 +551,56 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > DEFAULT_MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "frame exceeds maximum size",
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    // Grow with the data actually received. `vec![0u8; len]` would reserve the
+    // whole declared frame before a single byte arrived, so a peer could make a
+    // node allocate up to the cap just by sending a length header.
+    let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK_BYTES));
+    let mut chunk = vec![0u8; len.min(FRAME_READ_CHUNK_BYTES)];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..take]).await?;
+        payload.extend_from_slice(&chunk[..take]);
+        remaining -= take;
+    }
     Ok(payload)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_frame_spanning_several_read_chunks_round_trips() {
+        // The reader grows its buffer in FRAME_READ_CHUNK_BYTES steps instead of
+        // reserving the declared length up front, so a frame that spans several
+        // chunks must still reassemble byte for byte.
+        let payload: Vec<u8> = (0..(FRAME_READ_CHUNK_BYTES * 3 + 7))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut framed = Vec::new();
+        write_frame(&mut framed, &payload).await.unwrap();
+        let mut cursor = std::io::Cursor::new(framed);
+        assert_eq!(read_frame(&mut cursor).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_frame_is_rejected() {
+        // A length header far larger than the bytes that follow must fail on
+        // EOF. The buffer only ever held what arrived (one read chunk), rather
+        // than the 200 MiB the header claimed.
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(200u32 * 1024 * 1024).to_be_bytes());
+        framed.extend_from_slice(&[1, 2, 3]);
+        let mut cursor = std::io::Cursor::new(framed);
+        assert!(read_frame(&mut cursor).await.is_err());
+    }
     use iroh::SecretKey;
 
     /// A node id whose string form is a valid Iroh endpoint id.

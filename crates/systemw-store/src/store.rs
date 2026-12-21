@@ -1244,11 +1244,41 @@ impl Store {
 
     /// Deletes an instance definition (KV/logs/approvals are retained unless
     /// explicitly removed by their own APIs).
-    pub fn delete_instance(&self, instance_id: &InstanceId) -> Result<bool, StoreError> {
-        Ok(self.conn.execute(
-            "DELETE FROM instances WHERE instance_id = ?1",
-            params![instance_id.as_str()],
-        )? > 0)
+    /// Removes an instance and all of its node-local data in one transaction.
+    ///
+    /// Deleting only the `instances` row left the KV, alarms, logs, capability
+    /// approvals and baseline behind, so re-applying the same id resurrected
+    /// the previous run's state and approvals.
+    ///
+    /// `raft_control` is deliberately kept: committed ownership is owned by the
+    /// Raft state machine, and a node that forgot it locally could accept a
+    /// stale epoch. A clustered node must remove the instance from the control
+    /// plane through the cluster API, not by deleting local rows.
+    ///
+    /// Returns whether an instance row was present.
+    pub fn delete_instance(&mut self, instance_id: &InstanceId) -> Result<bool, StoreError> {
+        let id = instance_id.as_str();
+        let tx = self.conn.transaction()?;
+        for table in [
+            "kv",
+            "kv_meta",
+            "alarms",
+            "logs",
+            "capability_approvals",
+            "instance_capabilities",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE instance_id = ?1"),
+                params![id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("instance.stopped.{id}")],
+        )?;
+        let removed = tx.execute("DELETE FROM instances WHERE instance_id = ?1", params![id])? > 0;
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Stores the baseline effective capability set **without** checking that an

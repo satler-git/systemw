@@ -1123,11 +1123,67 @@ impl Node {
     /// The 500 ms quick-read timeout and the 1 s / 2 s resync backoffs below are
     /// poll/backoff details of this maintenance loop rather than deployment
     /// thresholds, so they stay literals (the daemon's tick interval that drives
+    /// Removes staged handoff bundles that no longer belong to a pending
+    /// handoff.
+    ///
+    /// Staging is not cancel-safe on its own: the leader wraps the state
+    /// transfer in a hold budget, and when that expires while the target is
+    /// still writing the bundle, the leader's `Discard` can arrive *before* the
+    /// write finishes — so the discard is a no-op and an orphan file stays
+    /// behind. Re-checking here closes that window, because a staged bundle is
+    /// only useful while a handoff still points at this node.
+    ///
+    /// An unreadable control state keeps the file: we cannot tell whether a
+    /// committed handoff still needs it, and deleting it would break
+    /// activation.
+    async fn reconcile_staged_bundles(&self, cluster: &Arc<systemw_cluster::ClusterNode>) {
+        let Ok(entries) = std::fs::read_dir(self.data_dir.join("handoff")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(instance) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".bundle"))
+                .and_then(|id| InstanceId::parse(id).ok())
+            else {
+                continue;
+            };
+            let keep = match tokio::time::timeout(
+                Duration::from_millis(500),
+                cluster.read_control_state(&instance),
+            )
+            .await
+            {
+                // No control state at all also means no pending handoff, so the
+                // bundle is an orphan too.
+                Ok(Ok(state)) => state
+                    .as_ref()
+                    .and_then(|state| state.handoff())
+                    .is_some_and(|handoff| handoff.to == self.node_id),
+                // Could not read the control plane: keep the file, because a
+                // committed handoff may still need it for activation.
+                _ => true,
+            };
+            if keep {
+                continue;
+            }
+            tracing::info!(
+                instance = %instance,
+                path = %path.display(),
+                "removing an orphaned staged handoff bundle"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     /// the loop *is* configurable, via `--tick-interval-ms`).
     pub async fn maintain_cluster(self: &Arc<Self>) {
         let Some(cluster) = self.cluster() else {
             return;
         };
+        self.reconcile_staged_bundles(&cluster).await;
         let records = match self.with_store(|store| store.list_instances()) {
             Ok(records) => records,
             Err(_) => return,
