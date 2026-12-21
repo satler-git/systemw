@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use systemw_cluster::ControlPlane;
 
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -137,6 +138,61 @@ impl Node {
     /// Stops a resident instance: blocks new triggers, requests drain, waits
     /// up to the configured drain timeout for the final checkpoint, then
     /// aborts remaining work. The instance stays stopped until re-applied.
+    /// Removes an instance and all of its node-local state.
+    ///
+    /// The store rows (KV, alarms, logs, approvals, baseline) are purged, so
+    /// re-applying the same id starts from a clean slate, and the in-memory
+    /// per-instance state is dropped. `raft_control` is deliberately kept: the
+    /// committed ownership belongs to the Raft state machine, and a node that
+    /// forgot it locally could accept a stale epoch.
+    ///
+    /// Refuses while the instance is running, because deleting the rows under a
+    /// live guest would break the single-execution guarantee; `instance stop`
+    /// first. Refuses while a handoff is in progress, since the cluster is
+    /// mid-migration.
+    pub async fn remove_instance(&self, instance_id: &InstanceId) -> Result<(), NodeError> {
+        if self
+            .with_store(|store| store.load_instance(instance_id))?
+            .is_none()
+        {
+            return Err(NodeError::NotFound(format!("instance `{instance_id}`")));
+        }
+        if !self.is_stopped(instance_id) {
+            return Err(NodeError::Conflict(format!(
+                "instance `{instance_id}` is running; stop it before removing it"
+            )));
+        }
+        if let Some(cluster) = self.cluster() {
+            if let Ok(Some(state)) = cluster.read_control_state(instance_id).await {
+                if state.handoff().is_some() {
+                    return Err(NodeError::Conflict(format!(
+                        "instance `{instance_id}` has a handoff in progress; finish or force-release it before removing it"
+                    )));
+                }
+            }
+        }
+        self.stop_extension_triggers(instance_id);
+        self.with_store(|store| store.delete_instance(instance_id))?;
+        self.stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance_id);
+        self.optimistic_owners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance_id);
+        self.cluster_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget(instance_id);
+        self.alarm_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance_id);
+        self.drop_checkpoint_health(instance_id);
+        Ok(())
+    }
+
     pub async fn stop_instance(&self, instance_id: &InstanceId) -> Result<(), NodeError> {
         if self
             .with_store(|store| store.load_instance(instance_id))?

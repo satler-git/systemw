@@ -191,6 +191,12 @@ enum InstanceCommand {
         /// Instance identifier.
         instance: String,
     },
+    /// Remove a stopped instance and its node-local state (KV, alarms, logs,
+    /// approvals, baseline). Committed ownership is left to the cluster.
+    Rm {
+        /// Instance identifier.
+        instance: String,
+    },
     /// Committed のまま停止した handoff を、ターゲット喪失時に強制的に解放して所有権を戻す。ターゲットは epoch でフェンスされる。
     ForceRelease {
         /// Instance identifier.
@@ -812,6 +818,17 @@ async fn instance_command(socket: Option<PathBuf>, command: InstanceCommand) -> 
             let mut client = connect_client(socket).await?;
             let response = client
                 .request_ok(&AdminRequest::StopInstance {
+                    instance: instance_id,
+                })
+                .await?;
+            print_response(response)
+        }
+
+        InstanceCommand::Rm { instance } => {
+            let instance_id = InstanceId::parse(instance.as_str())?;
+            let mut client = connect_client(socket).await?;
+            let response = client
+                .request_ok(&AdminRequest::RemoveInstance {
                     instance: instance_id,
                 })
                 .await?;

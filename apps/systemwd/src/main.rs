@@ -880,6 +880,12 @@ async fn handle_request(
                 Err(err) => error_response(err),
             }
         }
+        AdminRequest::RemoveInstance { instance } => match node.remove_instance(&instance).await {
+            Ok(()) => AdminResponse::Ack {
+                message: format!("instance `{instance}` removed"),
+            },
+            Err(err) => error_response(err),
+        },
         AdminRequest::ForceReleaseInstance { instance, target } => {
             match node.force_release_instance(&instance, target).await {
                 Ok(committed) => AdminResponse::InstanceReleased {

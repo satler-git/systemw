@@ -319,3 +319,75 @@ async fn approval_and_secret_store_are_enforced() {
     assert!(node.put_blob(&digest, other).is_err());
     assert!(node.load_blob(&other_digest.to_string()).is_err());
 }
+
+/// Removing an instance has to leave nothing node-local behind, and has to
+/// refuse while the instance is running: deleting the rows under a live guest
+/// would break the single-execution guarantee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_an_instance_purges_its_node_local_state() {
+    let Some(wasm) = fixture() else {
+        eprintln!("skipping: acceptance fixture wasm not built");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap().keep();
+    let node = Node::open(NodeConfig::new(NodeId::new("node-a").unwrap(), &dir)).unwrap();
+    publish_and_apply(&node, &wasm).await;
+    let instance = InstanceId::parse("demo").unwrap();
+    let seed = TriggerName::parse("seed").unwrap();
+    node.run_oneshot(&instance, &seed).await.unwrap();
+
+    // Running: refuse, and leave everything in place.
+    let error = node.remove_instance(&instance).await.unwrap_err();
+    assert!(matches!(error, NodeError::Conflict(_)), "{error:?}");
+    assert!(
+        node.with_store(|store| store.load_instance(&instance))
+            .unwrap()
+            .is_some()
+    );
+
+    node.stop_instance(&instance).await.unwrap();
+    node.remove_instance(&instance).await.unwrap();
+
+    // Every node-local trace is gone, so a re-apply of the same id cannot
+    // resurrect the previous run's state.
+    assert!(
+        node.with_store(|store| store.load_instance(&instance))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        node.with_store(|store| store.load_kv(&instance))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        node.with_store(|store| store.load_kv_meta(&instance))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        node.with_store(|store| store.load_capability_approvals(&instance))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        node.with_store(|store| store.load_instance_capabilities(&instance))
+            .unwrap()
+            .is_none()
+    );
+    assert!(node.instance_logs(&instance, Some(10)).unwrap().is_empty());
+    // The stopped flag goes too: leaving it would make the next apply of this
+    // id start out stopped.
+    assert_eq!(
+        node.with_store(|store| store.get_setting("instance.stopped.demo"))
+            .unwrap(),
+        None
+    );
+
+    // Committed ownership is not the node's to delete, and a second remove
+    // reports that there is nothing left.
+    assert!(matches!(
+        node.remove_instance(&instance).await.unwrap_err(),
+        NodeError::NotFound(_)
+    ));
+}

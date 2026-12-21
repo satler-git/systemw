@@ -189,6 +189,25 @@ pub(crate) struct ClusterGate {
     pub(crate) health_handoff_cooldown_until: HashMap<InstanceId, std::time::Instant>,
 }
 
+impl ClusterGate {
+    /// Drops every per-instance entry.
+    ///
+    /// Removing an instance has to call this: the maps are only otherwise
+    /// pruned when a condition clears or a deadline passes, so an instance that
+    /// is gone would keep its id in memory forever.
+    pub(crate) fn forget(&mut self, instance: &InstanceId) {
+        self.draining.remove(instance);
+        self.frozen.remove(instance);
+        self.unhealthy.remove(instance);
+        self.strict_blocked.remove(instance);
+        self.unhealthy_retry_at.remove(instance);
+        self.replica_sync_at.remove(instance);
+        self.package_sync_at.remove(instance);
+        self.strict_resync_at.remove(instance);
+        self.health_handoff_cooldown_until.remove(instance);
+    }
+}
+
 /// Retry state for a failed alarm handler invocation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AlarmBackoffState {

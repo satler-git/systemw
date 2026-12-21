@@ -291,6 +291,16 @@ pub enum AdminRequest {
         /// Target instance.
         instance: InstanceId,
     },
+    /// Remove an instance and its node-local state (KV, alarms, logs,
+    /// approvals, baseline).
+    ///
+    /// The instance must be stopped first, so a live guest is never deleted
+    /// out from under its own rows. Committed ownership is left alone: that
+    /// belongs to the Raft state machine, not to the node's store.
+    RemoveInstance {
+        /// Target instance.
+        instance: InstanceId,
+    },
     /// Force-release a `Committed` handoff whose target is lost.
     ///
     /// Unlike `StopInstance` this changes ownership: it clears a handoff that
