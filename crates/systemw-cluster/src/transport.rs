@@ -1,10 +1,11 @@
 //! Iroh transport: four ALPN-separated channels and length-prefixed RPC
 //! framing (systemw.md §5.6).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
+use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use iroh_blobs::Hash;
 use iroh_blobs::store::fs::FsStore;
@@ -47,6 +48,45 @@ pub const BLOB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 /// Default budget for a whole blob transfer.
 pub const BLOB_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Default cap on the number of peer connections kept for reuse.
+///
+/// A three-node cluster uses four channels per peer, so this leaves room for
+/// several peers and for a connection kept across a peer restart while still
+/// bounding the file descriptors and memory a node holds open.
+pub const DEFAULT_MAX_CACHED_CONNECTIONS: usize = 64;
+
+/// Default time an unused cached peer connection is kept before it is dropped.
+///
+/// A control channel is kept permanently busy by the 100 ms Raft heartbeats, so
+/// this only reclaims channels that genuinely go idle, such as the blob channel
+/// after a handoff. Expiry costs nothing in availability: dialling per RPC is
+/// exactly what the transport did before the cache existed.
+pub const DEFAULT_CONNECTION_IDLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(300);
+
+/// Budget for establishing one channel.
+///
+/// This is an implementation detail of the transport, not a deployment
+/// threshold, so it is not separately configurable: it only bounds the slice of
+/// an RPC (or of a blob fetch) spent on the QUIC handshake, which the whole-call
+/// budget already covers.
+const CHANNEL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Identifies one reusable channel: the peer and the ALPN it was opened on.
+type ConnectionKey = (String, Vec<u8>);
+
+/// A peer connection kept for reuse.
+struct CachedConnection {
+    /// The established connection. QUIC multiplexes streams over it, so one
+    /// handle serves many concurrent RPCs.
+    connection: Arc<Connection>,
+    /// When a stream was last opened on it, for idle expiry and LRU eviction.
+    last_used: std::time::Instant,
+    /// The address it was dialled at, so a peer whose endpoint id changed is
+    /// never served a connection to the old endpoint.
+    addr: EndpointAddr,
+}
 
 /// Wire reply for every RPC. Successful payloads are bincode-encoded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +295,16 @@ pub struct Transport {
     blob_connect_timeout: std::time::Duration,
     /// Budget for a whole blob transfer.
     blob_transfer_timeout: std::time::Duration,
+    /// Established connections kept for reuse, keyed by `(node id, alpn)`.
+    ///
+    /// The lock is only ever held for a map access: a connection is cloned out
+    /// of it as an `Arc` and used after the guard is dropped, so it is never
+    /// held across an `.await`.
+    connection_cache: Mutex<HashMap<ConnectionKey, CachedConnection>>,
+    /// Maximum number of cached connections; `0` disables reuse.
+    max_cached_connections: usize,
+    /// How long an unused cached connection is kept.
+    connection_idle_timeout: std::time::Duration,
 }
 
 impl Transport {
@@ -267,6 +317,9 @@ impl Transport {
             rpc_timeout: RPC_TIMEOUT,
             blob_connect_timeout: BLOB_CONNECT_TIMEOUT,
             blob_transfer_timeout: BLOB_TRANSFER_TIMEOUT,
+            connection_cache: Mutex::new(HashMap::new()),
+            max_cached_connections: DEFAULT_MAX_CACHED_CONNECTIONS,
+            connection_idle_timeout: DEFAULT_CONNECTION_IDLE_TIMEOUT,
         }
     }
 
@@ -284,6 +337,22 @@ impl Transport {
     ) -> Self {
         self.blob_connect_timeout = connect;
         self.blob_transfer_timeout = transfer;
+        self
+    }
+
+    /// Overrides the connection-cache cap and idle timeout.
+    ///
+    /// `max_connections` bounds how many peer connections are held for reuse;
+    /// `0` disables reuse entirely, which is exactly the pre-cache behaviour
+    /// (one connection per RPC). `idle_timeout` is how long a connection that
+    /// has not carried a stream is kept before it is dropped.
+    pub fn with_connection_cache(
+        mut self,
+        max_connections: usize,
+        idle_timeout: std::time::Duration,
+    ) -> Self {
+        self.max_cached_connections = max_connections;
+        self.connection_idle_timeout = idle_timeout;
         self
     }
 
@@ -332,14 +401,22 @@ impl Transport {
             message: format!("serialize request: {error}"),
             not_leader: None,
         })?;
+        let key = Self::connection_key(target, alpn);
         let reply = tokio::time::timeout(
             timeout,
-            send_request(&self.endpoint, addr, alpn, &payload),
+            self.send_request_cached(target, addr, alpn, &payload),
         )
         .await
-        .map_err(|_| RpcCallError {
-            message: "rpc timed out".to_owned(),
-            not_leader: None,
+        .map_err(|_| {
+            // The attempt was cancelled before it could report a failure, so a
+            // cached connection it was using (if any) may be the stale one.
+            // Drop it so the next call starts from a fresh dial instead of
+            // timing out on the same connection again.
+            self.invalidate_connection(&key);
+            RpcCallError {
+                message: "rpc timed out".to_owned(),
+                not_leader: None,
+            }
         })??;
         decode_reply(reply)
     }
@@ -352,14 +429,18 @@ impl Transport {
         payload: &[u8],
     ) -> Result<WireReply, RpcCallError> {
         let addr = self.resolve_target(target, None)?;
+        let key = Self::connection_key(target, alpn);
         tokio::time::timeout(
             self.rpc_timeout,
-            send_request(&self.endpoint, addr, alpn, payload),
+            self.send_request_cached(target, addr, alpn, payload),
         )
         .await
-        .map_err(|_| RpcCallError {
-            message: "rpc timed out".to_owned(),
-            not_leader: None,
+        .map_err(|_| {
+            self.invalidate_connection(&key);
+            RpcCallError {
+                message: "rpc timed out".to_owned(),
+                not_leader: None,
+            }
         })?
     }
 
@@ -395,6 +476,178 @@ impl Transport {
         })
     }
 
+    /// Cache key for the `(target, alpn)` channel.
+    fn connection_key(target: &NodeId, alpn: &[u8]) -> ConnectionKey {
+        (target.as_str().to_owned(), alpn.to_vec())
+    }
+
+    /// Returns a reusable connection for `(target, alpn)`, if one is cached and
+    /// still usable.
+    ///
+    /// An entry is dropped rather than returned when the peer's endpoint id
+    /// changed (a different node now answers for this node id) or the
+    /// connection is already closed. Everything else — a peer that restarted,
+    /// moved, or silently stopped answering — is caught by the caller when the
+    /// RPC on the returned connection fails, which drops the entry too.
+    ///
+    /// The cache lock is held only for the map access; the connection is handed
+    /// out as an `Arc` and used after the guard is released.
+    fn cached_connection(
+        &self,
+        key: &ConnectionKey,
+        addr: &EndpointAddr,
+    ) -> Option<Arc<Connection>> {
+        if self.max_cached_connections == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut cache = self
+            .connection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prune_cache(&mut cache, now);
+        let mut stale = false;
+        let found = match cache.get_mut(key) {
+            Some(entry) => {
+                if entry.addr.id != addr.id || entry.connection.close_reason().is_some() {
+                    stale = true;
+                    None
+                } else {
+                    entry.last_used = now;
+                    Some(Arc::clone(&entry.connection))
+                }
+            }
+            None => None,
+        };
+        if stale {
+            cache.remove(key);
+        }
+        found
+    }
+
+    /// Caches `connection` for `(target, alpn)`.
+    fn store_connection(
+        &self,
+        key: ConnectionKey,
+        addr: EndpointAddr,
+        connection: Arc<Connection>,
+    ) {
+        if self.max_cached_connections == 0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut cache = self
+            .connection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prune_cache(&mut cache, now);
+        cache.insert(
+            key,
+            CachedConnection {
+                connection,
+                last_used: now,
+                addr,
+            },
+        );
+    }
+
+    /// Forgets the cached connection for `(target, alpn)`.
+    ///
+    /// Every path that fails to carry an RPC on a connection calls this, so a
+    /// dead connection is never reused for the next call.
+    fn invalidate_connection(&self, key: &ConnectionKey) {
+        self.connection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// Drops expired entries and evicts the least recently used ones over the
+    /// cap. Called with the cache lock held; it never awaits and touches at most
+    /// `max_cached_connections` entries.
+    fn prune_cache(
+        &self,
+        cache: &mut HashMap<ConnectionKey, CachedConnection>,
+        now: std::time::Instant,
+    ) {
+        let idle = self.connection_idle_timeout;
+        cache.retain(|_, entry| now.saturating_duration_since(entry.last_used) < idle);
+        let excess = cache.len().saturating_sub(self.max_cached_connections);
+        if excess == 0 {
+            return;
+        }
+        let mut by_age: Vec<(std::time::Instant, ConnectionKey)> = cache
+            .iter()
+            .map(|(key, entry)| (entry.last_used, key.clone()))
+            .collect();
+        by_age.sort_by_key(|(last_used, _)| *last_used);
+        for (_, key) in by_age.into_iter().take(excess) {
+            cache.remove(&key);
+        }
+    }
+
+    /// Number of peer connections currently held for reuse.
+    ///
+    /// Exposed for tests and diagnostics; it does not affect the RPC path.
+    pub fn cached_connection_count(&self) -> usize {
+        self.connection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Sends one framed request over a cached connection, opening (and caching)
+    /// a connection when there is none to reuse.
+    ///
+    /// A *cached* connection that fails **before the request was fully written**
+    /// is dropped and the request is retried exactly once on a freshly
+    /// established connection: the peer may have restarted, changed address, or
+    /// closed an idle connection. A failure after that point is reported without
+    /// a retry, because the peer may already have executed the request and
+    /// retrying could apply it twice. A connection established by this call is
+    /// never retried, so a peer that is down cannot make one RPC reconnect more
+    /// than once.
+    async fn send_request_cached(
+        &self,
+        target: &NodeId,
+        addr: EndpointAddr,
+        alpn: &[u8],
+        payload: &[u8],
+    ) -> Result<WireReply, RpcCallError> {
+        let key = Self::connection_key(target, alpn);
+        if let Some(connection) = self.cached_connection(&key, &addr) {
+            match send_on_connection(&connection, payload).await {
+                Ok(reply_bytes) => return decode_wire_reply(&reply_bytes),
+                Err(failure) => {
+                    self.invalidate_connection(&key);
+                    if failure.delivered {
+                        // The request reached the peer, which may already have
+                        // acted on it. Retrying here could execute the operation
+                        // twice, so report the failure and let the caller decide
+                        // whether to try again.
+                        return Err(failure.error);
+                    }
+                    tracing::debug!(
+                        target = %target,
+                        error = %failure.error.message,
+                        "cached connection failed before delivery; reconnecting once"
+                    );
+                }
+            }
+        }
+        let connection = Arc::new(
+            connect_channel(&self.endpoint, addr.clone(), alpn, CHANNEL_CONNECT_TIMEOUT)
+                .await
+                .map_err(rpc_connect_error)?,
+        );
+        let reply_bytes = send_on_connection(&connection, payload)
+            .await
+            .map_err(|failure| failure.error)?;
+        let reply = decode_wire_reply(&reply_bytes)?;
+        self.store_connection(key, addr, connection);
+        Ok(reply)
+    }
+
     /// Imports an artifact into the local `iroh-blobs` store and returns its
     /// BLAKE3 hash.
     pub async fn add_blob(&self, name: &str, bytes: Vec<u8>) -> Result<Hash, ClusterError> {
@@ -420,22 +673,51 @@ impl Transport {
             .get(source.as_str())
             .map(Ok)
             .unwrap_or_else(|| endpoint_addr_from_id(source.as_str()))?;
-        let connection = tokio::time::timeout(
-            self.blob_connect_timeout,
-            self.endpoint.connect(addr, iroh_blobs::ALPN),
-        )
-        .await
-        .map_err(|_| ClusterError::Unavailable("blob connection timed out".to_owned()))?
-        .map_err(|error| ClusterError::Unavailable(format!("blob connection failed: {error}")))?;
-        let progress = iroh_blobs::get::request::get_blob(connection, hash);
-        let (bytes, _stats) = tokio::time::timeout(
-            self.blob_transfer_timeout,
-            progress.bytes_and_stats(),
-        )
-        .await
-        .map_err(|_| ClusterError::Unavailable("blob transfer timed out".to_owned()))?
-        .map_err(|error| ClusterError::Unavailable(format!("blob transfer failed: {error}")))?;
-        let bytes = bytes.to_vec();
+        // The blob channel is keyed separately from the control channel, so a
+        // long transfer never shares a connection with Raft RPCs. The transfer
+        // itself runs on its own QUIC stream and never holds the cache lock, so
+        // caching the connection does not let one transfer occupy the transport.
+        let key = Self::connection_key(source, iroh_blobs::ALPN);
+        let cached = match self.cached_connection(&key, &addr) {
+            Some(connection) => match self.fetch_blob_on(&connection, hash).await {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    self.invalidate_connection(&key);
+                    // Retry once only when the connection is what failed. A
+                    // transfer that timed out on a still-open connection means
+                    // the peer is slow or does not serve the blob, and dialling
+                    // again would just spend the transfer budget a second time.
+                    if connection.close_reason().is_none() {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        source = %source,
+                        error = %error,
+                        "cached blob connection was lost; reconnecting once"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let connection = Arc::new(
+                    connect_channel(
+                        &self.endpoint,
+                        addr.clone(),
+                        iroh_blobs::ALPN,
+                        self.blob_connect_timeout,
+                    )
+                    .await
+                    .map_err(blob_connect_error)?,
+                );
+                let bytes = self.fetch_blob_on(&connection, hash).await?;
+                self.store_connection(key, addr, connection);
+                bytes
+            }
+        };
         let tag = self
             .blobs
             .blobs()
@@ -449,6 +731,26 @@ impl Transport {
             ));
         }
         Ok(bytes)
+    }
+
+    /// Fetches one blob over an established connection.
+    ///
+    /// The whole-transfer budget still covers the transfer, exactly as it did
+    /// when each fetch dialled its own connection.
+    async fn fetch_blob_on(
+        &self,
+        connection: &Connection,
+        hash: Hash,
+    ) -> Result<Vec<u8>, ClusterError> {
+        let progress = iroh_blobs::get::request::get_blob(connection.clone(), hash);
+        let (bytes, _stats) =
+            tokio::time::timeout(self.blob_transfer_timeout, progress.bytes_and_stats())
+                .await
+                .map_err(|_| ClusterError::Unavailable("blob transfer timed out".to_owned()))?
+                .map_err(|error| {
+                    ClusterError::Unavailable(format!("blob transfer failed: {error}"))
+                })?;
+        Ok(bytes.to_vec())
     }
 }
 
@@ -478,48 +780,112 @@ pub fn ok_reply<T: Serialize>(value: &T) -> WireReply {
     }
 }
 
-/// Opens a stream, sends one framed request, and receives one framed reply.
-pub async fn send_request(
+/// Why a channel could not be established.
+enum ConnectChannelError {
+    /// The dial did not complete within its budget.
+    TimedOut,
+    /// The dial failed.
+    Failed(String),
+}
+
+/// Opens a connection on `alpn` within `connect_timeout`.
+///
+/// Returns a transport-neutral error so each caller can map it onto its own
+/// error type without changing the message it used before.
+async fn connect_channel(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     alpn: &[u8],
-    payload: &[u8],
-) -> Result<WireReply, RpcCallError> {
-    // The connection-establishment slice of an RPC is kept below the whole-call
-    // budget on purpose: it is an implementation detail of `send_request`, not
-    // a deployment threshold, so it is not separately configurable.
-    let connection = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        endpoint.connect(addr, alpn),
-    )
-    .await
-    .map_err(|_| RpcCallError {
-        message: "connection timed out".to_owned(),
-        not_leader: None,
-    })?
-    .map_err(|error| RpcCallError {
-        message: format!("connect failed: {error}"),
-        not_leader: None,
-    })?;
-    let (mut send, mut recv) = connection.open_bi().await.map_err(|error| RpcCallError {
-        message: format!("open stream failed: {error}"),
-        not_leader: None,
-    })?;
-    write_frame(&mut send, payload)
+    connect_timeout: std::time::Duration,
+) -> Result<Connection, ConnectChannelError> {
+    tokio::time::timeout(connect_timeout, endpoint.connect(addr, alpn))
         .await
-        .map_err(|error| RpcCallError {
+        .map_err(|_| ConnectChannelError::TimedOut)?
+        .map_err(|error| ConnectChannelError::Failed(error.to_string()))
+}
+
+/// Maps a channel-connect failure onto the RPC error type.
+fn rpc_connect_error(error: ConnectChannelError) -> RpcCallError {
+    RpcCallError {
+        message: match error {
+            ConnectChannelError::TimedOut => "connection timed out".to_owned(),
+            ConnectChannelError::Failed(message) => format!("connect failed: {message}"),
+        },
+        not_leader: None,
+    }
+}
+
+/// Maps a channel-connect failure onto the cluster error type for blobs.
+fn blob_connect_error(error: ConnectChannelError) -> ClusterError {
+    match error {
+        ConnectChannelError::TimedOut => {
+            ClusterError::Unavailable("blob connection timed out".to_owned())
+        }
+        ConnectChannelError::Failed(message) => {
+            ClusterError::Unavailable(format!("blob connection failed: {message}"))
+        }
+    }
+}
+
+/// A failure of one attempt to run a request on a connection.
+struct AttemptFailure {
+    /// The RPC-level error to report when the attempt is not retried.
+    error: RpcCallError,
+    /// Whether the request was fully written before the failure.
+    ///
+    /// A delivered request may already have been acted on by the peer, so
+    /// retrying it could execute the operation twice. Only failures that
+    /// happened before the request was fully written are safe to retry.
+    delivered: bool,
+}
+
+impl AttemptFailure {
+    /// A failure that happened before the request was fully written.
+    fn undelivered(error: RpcCallError) -> Self {
+        Self {
+            error,
+            delivered: false,
+        }
+    }
+}
+
+/// Opens a stream on an established connection, sends one framed request, and
+/// receives one framed reply's raw bytes.
+async fn send_on_connection(
+    connection: &Connection,
+    payload: &[u8],
+) -> Result<Vec<u8>, AttemptFailure> {
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|error| {
+        AttemptFailure::undelivered(RpcCallError {
+            message: format!("open stream failed: {error}"),
+            not_leader: None,
+        })
+    })?;
+    write_frame(&mut send, payload).await.map_err(|error| {
+        AttemptFailure::undelivered(RpcCallError {
             message: format!("write request failed: {error}"),
             not_leader: None,
-        })?;
-    send.finish().map_err(|error| RpcCallError {
-        message: format!("finish request failed: {error}"),
-        not_leader: None,
+        })
     })?;
-    let reply_bytes = read_frame(&mut recv).await.map_err(|error| RpcCallError {
-        message: format!("read reply failed: {error}"),
-        not_leader: None,
+    send.finish().map_err(|error| {
+        AttemptFailure::undelivered(RpcCallError {
+            message: format!("finish request failed: {error}"),
+            not_leader: None,
+        })
     })?;
-    bincode::deserialize(&reply_bytes).map_err(|error| RpcCallError {
+    read_frame(&mut recv).await.map_err(|error| AttemptFailure {
+        error: RpcCallError {
+            message: format!("read reply failed: {error}"),
+            not_leader: None,
+        },
+        // The request was fully written, so the peer may have acted on it.
+        delivered: true,
+    })
+}
+
+/// Decodes the raw bytes of a reply frame into a [`WireReply`].
+fn decode_wire_reply(reply_bytes: &[u8]) -> Result<WireReply, RpcCallError> {
+    bincode::deserialize(reply_bytes).map_err(|error| RpcCallError {
         message: format!("decode wire reply: {error}"),
         not_leader: None,
     })
@@ -715,5 +1081,287 @@ mod tests {
         // targeting a wrong peer.
         let bogus = NodeId::new("NotAnEndpointId").unwrap();
         assert!(endpoint_addr_from_id(bogus.as_str()).is_err());
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// An endpoint bound to loopback so it can actually be dialled by IP.
+    async fn loopback_endpoint(alpns: Vec<Vec<u8>>) -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(alpns)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// The direct address of a loopback endpoint.
+    fn direct_addr(endpoint: &Endpoint) -> EndpointAddr {
+        let socket = endpoint
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("a bound socket");
+        EndpointAddr::new(endpoint.id()).with_ip_addr(socket)
+    }
+
+    /// A peer that answers every control request with an empty `WireReply::Ok`
+    /// and counts how many connections it accepted.
+    async fn counting_peer() -> (Endpoint, Arc<AtomicUsize>) {
+        let endpoint = loopback_endpoint(vec![ALPN_CONTROL.to_vec()]).await;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let server = endpoint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        if read_frame(&mut recv).await.is_err() {
+                            break;
+                        }
+                        let Ok(reply) = bincode::serialize(&WireReply::Ok(Vec::new())) else {
+                            break;
+                        };
+                        let _ = write_frame(&mut send, &reply).await;
+                        let _ = send.finish();
+                    }
+                });
+            }
+        });
+        (endpoint, accepted)
+    }
+
+    /// Reuse: three consecutive RPCs to one peer must share a single connection
+    /// instead of dialling one per RPC.
+    #[tokio::test]
+    async fn consecutive_rpcs_to_one_peer_reuse_one_connection() {
+        let (server, accepted) = counting_peer().await;
+        let client = loopback_endpoint(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = node_id_for(&server);
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            direct_addr(&server),
+        )]));
+        let transport = Transport::new(client, peers, blobs);
+
+        for _ in 0..3 {
+            let reply: () = transport
+                .call(&target, ALPN_CONTROL, &())
+                .await
+                .expect("rpc succeeds");
+            assert_eq!(reply, ());
+        }
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "three RPCs to one peer must reuse a single connection"
+        );
+        assert_eq!(transport.cached_connection_count(), 1);
+    }
+
+    /// A peer that closes the connection after one RPC must be reconnected for
+    /// the next one: the stale handle must not keep failing every call.
+    #[tokio::test]
+    async fn a_peer_that_closed_the_connection_is_reconnected() {
+        let server = loopback_endpoint(vec![ALPN_CONTROL.to_vec()]).await;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let accept_endpoint = server.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_endpoint.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Ok((mut send, mut recv)) = connection.accept_bi().await
+                        && read_frame(&mut recv).await.is_ok()
+                        && let Ok(reply) = bincode::serialize(&WireReply::Ok(Vec::new()))
+                    {
+                        let _ = write_frame(&mut send, &reply).await;
+                        let _ = send.finish();
+                    }
+                    // Let the reply be read, then drop the connection so the
+                    // client's cached handle goes stale.
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    connection.close(1u32.into(), b"stale");
+                });
+            }
+        });
+
+        let client = loopback_endpoint(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = node_id_for(&server);
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            direct_addr(&server),
+        )]));
+        let transport = Transport::new(client, peers, blobs);
+
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("first rpc");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("second rpc after the peer closed the cached connection");
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "the stale connection must be replaced, not reused"
+        );
+    }
+
+    /// The reuse assertion above is only meaningful because a disabled cache
+    /// dials once per RPC, which is the pre-cache behaviour the default must
+    /// remain able to fall back to.
+    #[tokio::test]
+    async fn a_disabled_cache_dials_once_per_rpc() {
+        let (server, accepted) = counting_peer().await;
+        let client = loopback_endpoint(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = node_id_for(&server);
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            direct_addr(&server),
+        )]));
+        let transport = Transport::new(client, peers, blobs)
+            .with_connection_cache(0, std::time::Duration::from_secs(300));
+
+        for _ in 0..3 {
+            let _: () = transport
+                .call(&target, ALPN_CONTROL, &())
+                .await
+                .expect("rpc succeeds");
+        }
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.cached_connection_count(), 0);
+    }
+
+    /// A failure after the request was fully written must not be retried: the
+    /// peer may already have executed it, and retrying could apply it twice.
+    /// The dead connection must still be dropped so the next call reconnects.
+    #[tokio::test]
+    async fn a_delivered_request_is_not_retried() {
+        let server = loopback_endpoint(vec![ALPN_CONTROL.to_vec()]).await;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let accept_endpoint = server.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_endpoint.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut served = 0usize;
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        if read_frame(&mut recv).await.is_err() {
+                            break;
+                        }
+                        served += 1;
+                        if served == 1 {
+                            let Ok(reply) = bincode::serialize(&WireReply::Ok(Vec::new())) else {
+                                break;
+                            };
+                            let _ = write_frame(&mut send, &reply).await;
+                            let _ = send.finish();
+                        } else {
+                            // Read the request, then drop the connection without
+                            // replying: the client sees a failure after the
+                            // request was fully delivered.
+                            connection.close(1u32.into(), b"dropped");
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = loopback_endpoint(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = node_id_for(&server);
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            direct_addr(&server),
+        )]));
+        let transport = Transport::new(client, peers, blobs);
+
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("first rpc");
+        let second: Result<(), _> = transport.call(&target, ALPN_CONTROL, &()).await;
+        assert!(
+            second.is_err(),
+            "a failure after delivery must be reported, not retried"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "a delivered failure must not reconnect"
+        );
+        assert_eq!(transport.cached_connection_count(), 0);
+
+        // The dead connection was dropped, so the next call reconnects.
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("third rpc reconnects");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    /// A peer whose endpoint id changed under the same node id must not be
+    /// served the previous peer's connection.
+    #[tokio::test]
+    async fn a_changed_peer_endpoint_id_drops_the_cached_connection() {
+        let (server_a, accepted_a) = counting_peer().await;
+        let (server_b, accepted_b) = counting_peer().await;
+        let client = loopback_endpoint(Vec::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = FsStore::load(dir.path().join("blobs")).await.unwrap();
+        let target = NodeId::new("node-a").unwrap();
+        let peers = Arc::new(PeerDirectory::new(vec![(
+            target.clone(),
+            direct_addr(&server_a),
+        )]));
+        let transport = Transport::new(client, peers, blobs);
+
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("rpc to the first endpoint");
+        assert_eq!(accepted_a.load(Ordering::SeqCst), 1);
+
+        // The node id now resolves to a different endpoint (the peer restarted
+        // with a new key, or the address was reassigned).
+        transport.peers.insert(&target, direct_addr(&server_b));
+        let _: () = transport
+            .call(&target, ALPN_CONTROL, &())
+            .await
+            .expect("rpc to the second endpoint");
+
+        assert_eq!(
+            accepted_a.load(Ordering::SeqCst),
+            1,
+            "the old endpoint must not serve the new peer's RPCs"
+        );
+        assert_eq!(accepted_b.load(Ordering::SeqCst), 1);
     }
 }
