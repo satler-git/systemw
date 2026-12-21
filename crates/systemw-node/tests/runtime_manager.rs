@@ -403,7 +403,7 @@ async fn a_baseline_without_a_matching_approval_row_blocks_execution() {
         .unwrap()
         .expect("baseline");
     node.with_store(|store| {
-        store.save_instance_capabilities(&InstanceCapabilitiesRecord {
+        store.save_instance_capabilities_unchecked(&InstanceCapabilitiesRecord {
             instance_id: id.clone(),
             fingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
                 .to_owned(),

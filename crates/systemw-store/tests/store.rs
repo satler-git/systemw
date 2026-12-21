@@ -499,7 +499,7 @@ fn logs_are_bounded_and_instance_capability_baselines_roundtrip() {
         capabilities_json: "{\"http_outgoing\":[]}".to_owned(),
         updated_at_micros: 5,
     };
-    store.save_instance_capabilities(&baseline).unwrap();
+    store.save_instance_capabilities_unchecked(&baseline).unwrap();
     assert_eq!(
         store
             .load_instance_capabilities(&instance)
@@ -661,6 +661,172 @@ fn a_capability_baseline_cannot_be_saved_without_a_matching_approval() {
             .unwrap()
             .fingerprint,
         fp_1
+    );
+}
+
+#[test]
+fn apply_instance_atomic_rolls_back_every_write_when_the_baseline_is_unapproved() {
+    let mut store = Store::open_in_memory().unwrap();
+    // `instances.app_id` has a foreign key onto `apps`.
+    store.upsert_app_revision(&revision("sha256:1")).unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let fp_1 = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let fp_2 = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    let record = InstanceRecord {
+        instance_id: instance.clone(),
+        app_id: app_id(),
+        app_revision_id: None,
+        manifest_toml: "[instance]\nid = \"mote-to-anki\"\n".to_owned(),
+        consistency: ConsistencyPolicy::Optimistic,
+        applied_at_micros: 123,
+    };
+    let control = CommittedControl {
+        owner: node("node-a"),
+        epoch: ep(2),
+        lease_until: at(300),
+    };
+    let baseline = |fingerprint: &str| systemw_store::InstanceCapabilitiesRecord {
+        instance_id: instance.clone(),
+        fingerprint: fingerprint.to_owned(),
+        capabilities_json: "{\"http_outgoing\":[]}".to_owned(),
+        updated_at_micros: 123,
+    };
+
+    // The approval row carries fp_2 while the baseline claims fp_1, so the
+    // in-transaction check rejects the whole apply.
+    let err = store
+        .apply_instance_atomic(
+            &record,
+            &control,
+            &CapabilityApprovalRecord {
+                instance_id: instance.clone(),
+                app_id: app_id(),
+                app_revision_id: None,
+                capability_fingerprint: fp_2.to_owned(),
+                approved_by: "owner".to_owned(),
+                approved_at_micros: 123,
+            },
+            false,
+            &baseline(fp_1),
+            "instance:mote-to-anki:stopped",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::MissingCapabilityApproval { ref fingerprint, .. } if fingerprint == fp_1
+        ),
+        "{err:?}"
+    );
+
+    // Nothing from the rejected apply may survive: not the instance row, not
+    // the control state, not the approval, not the baseline, not the flag.
+    assert!(store.load_instance(&instance).unwrap().is_none());
+    assert!(store.load_control(&instance).unwrap().is_none());
+    assert!(store.load_instance_capabilities(&instance).unwrap().is_none());
+    assert!(store.load_capability_approvals(&instance).unwrap().is_empty());
+    assert_eq!(
+        store
+            .get_setting("instance:mote-to-anki:stopped")
+            .unwrap(),
+        None
+    );
+
+    // With the fingerprints aligned every write lands.
+    store
+        .apply_instance_atomic(
+            &record,
+            &control,
+            &CapabilityApprovalRecord {
+                instance_id: instance.clone(),
+                app_id: app_id(),
+                app_revision_id: None,
+                capability_fingerprint: fp_1.to_owned(),
+                approved_by: "owner".to_owned(),
+                approved_at_micros: 123,
+            },
+            false,
+            &baseline(fp_1),
+            "instance:mote-to-anki:stopped",
+        )
+        .unwrap();
+    assert_eq!(store.load_instance(&instance).unwrap(), Some(record));
+    assert_eq!(store.load_control(&instance).unwrap(), Some(control));
+    assert_eq!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        fp_1
+    );
+    assert_eq!(store.load_capability_approvals(&instance).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .get_setting("instance:mote-to-anki:stopped")
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn prepare_instance_atomic_lands_the_baseline_and_its_approvals_together() {
+    let mut store = Store::open_in_memory().unwrap();
+    // `instances.app_id` has a foreign key onto `apps`.
+    store.upsert_app_revision(&revision("sha256:1")).unwrap();
+    let instance = InstanceId::parse("mote-to-anki").unwrap();
+    let fp = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+    let record = InstanceRecord {
+        instance_id: instance.clone(),
+        app_id: app_id(),
+        app_revision_id: None,
+        manifest_toml: "[instance]\nid = \"mote-to-anki\"\n".to_owned(),
+        consistency: ConsistencyPolicy::Optimistic,
+        applied_at_micros: 7,
+    };
+    let baseline = systemw_store::InstanceCapabilitiesRecord {
+        instance_id: instance.clone(),
+        fingerprint: fp.to_owned(),
+        capabilities_json: "{}".to_owned(),
+        updated_at_micros: 7,
+    };
+    let approvals = vec![CapabilityApprovalRecord {
+        instance_id: instance.clone(),
+        app_id: app_id(),
+        app_revision_id: None,
+        capability_fingerprint: fp.to_owned(),
+        approved_by: "owner".to_owned(),
+        approved_at_micros: 7,
+    }];
+
+    store
+        .prepare_instance_atomic(
+            &record,
+            &baseline,
+            &approvals,
+            "instance:mote-to-anki:stopped",
+        )
+        .unwrap();
+
+    assert_eq!(store.load_instance(&instance).unwrap(), Some(record));
+    assert_eq!(
+        store
+            .load_instance_capabilities(&instance)
+            .unwrap()
+            .unwrap()
+            .fingerprint,
+        fp
+    );
+    assert_eq!(store.load_capability_approvals(&instance).unwrap(), approvals);
+    // A prepared target is staged stopped until activation.
+    assert_eq!(
+        store
+            .get_setting("instance:mote-to-anki:stopped")
+            .unwrap()
+            .as_deref(),
+        Some("1")
     );
 }
 

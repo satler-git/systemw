@@ -1029,18 +1029,21 @@ impl Node {
                 true,
             ),
         };
+        // One transaction: the instance row, committed control state, the
+        // approval row backing the baseline, the baseline and the stopped flag
+        // must land together. Writing them separately leaves a crash window
+        // where the baseline has no approval row to check, or still belongs to
+        // the previous revision.
+        let stopped_key = stopped_setting_key(&instance_id);
         let stored = self.with_store(|store| {
-            store.upsert_instance(&record)?;
-            store.commit_control(&instance_id, &committed_control)?;
-            if implicit_approval {
-                store.ensure_capability_approval(&approval_record)?;
-            } else {
-                store.record_capability_approval(&approval_record)?;
-            }
-            // Enforce that the baseline's fingerprint has an approval row.
-            store.save_instance_capabilities_checked(&baseline)?;
-            store.set_setting(&stopped_setting_key(&instance_id), "0")?;
-            Ok::<_, systemw_store::StoreError>(())
+            store.apply_instance_atomic(
+                &record,
+                &committed_control,
+                &approval_record,
+                implicit_approval,
+                &baseline,
+                &stopped_key,
+            )
         });
         if let Err(err) = stored {
             return Err(map_store_error(err));

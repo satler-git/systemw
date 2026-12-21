@@ -1251,9 +1251,16 @@ impl Store {
         )? > 0)
     }
 
-    /// Stores the baseline effective capability set used for future approval
-    /// diffs.
-    pub fn save_instance_capabilities(
+    /// Stores the baseline effective capability set **without** checking that an
+    /// approval row backs it.
+    ///
+    /// Production paths must not use this: the invariant "a baseline has an
+    /// approval row" is what stops an unapproved capability set from being
+    /// executed. Write baselines through [`Self::apply_instance_atomic`],
+    /// [`Self::prepare_instance_atomic`], or
+    /// [`Self::save_instance_capabilities_checked`] instead. This exists for
+    /// test setup that needs a bare baseline.
+    pub fn save_instance_capabilities_unchecked(
         &self,
         record: &InstanceCapabilitiesRecord,
     ) -> Result<(), StoreError> {
@@ -1317,6 +1324,255 @@ impl Store {
                 record.capabilities_json,
                 record.updated_at_micros
             ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Applies one `instance.toml` in a single transaction.
+    ///
+    /// The instance row, its committed control state, the approval row backing
+    /// the capability baseline, the baseline itself, and the stopped flag must
+    /// land together. Writing them through separate transactions leaves a
+    /// window where a crash produces an instance whose baseline has no approval
+    /// row to check at execution time, or a baseline that still belongs to the
+    /// previous revision.
+    ///
+    /// `keep_existing_approval` selects the implicit-approval rule: a re-apply
+    /// that adds no capability must not erase the original human approver for
+    /// an already-approved fingerprint.
+    ///
+    /// The baseline is still checked against the approval row inside this
+    /// transaction. The insert above makes that check pass for the row this
+    /// call writes, but it still catches a caller whose `baseline.fingerprint`
+    /// and `approval.capability_fingerprint` disagree.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_instance_atomic(
+        &mut self,
+        record: &InstanceRecord,
+        control: &CommittedControl,
+        approval: &CapabilityApprovalRecord,
+        keep_existing_approval: bool,
+        baseline: &InstanceCapabilitiesRecord,
+        stopped_setting_key: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO instances (
+                 instance_id, app_id, app_revision_id, manifest_toml,
+                 consistency, applied_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 app_id = excluded.app_id,
+                 app_revision_id = excluded.app_revision_id,
+                 manifest_toml = excluded.manifest_toml,
+                 consistency = excluded.consistency,
+                 applied_at = excluded.applied_at",
+            params![
+                record.instance_id.as_str(),
+                record.app_id.as_str(),
+                record.app_revision_id,
+                record.manifest_toml,
+                record.consistency.as_str(),
+                record.applied_at_micros
+            ],
+        )?;
+        // Same monotonicity guards as `commit_control`: a re-apply must not
+        // roll the committed owner or epoch back.
+        let existing = tx
+            .query_row(
+                "SELECT owner, epoch FROM raft_control WHERE instance_id = ?1",
+                params![record.instance_id.as_str()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        if let Some((current_owner, current_epoch)) = existing {
+            let current_epoch = parse_epoch(current_epoch)?;
+            if control.epoch.get() < current_epoch.get() {
+                return Err(StoreError::StaleEpoch {
+                    instance_id: record.instance_id.to_string(),
+                    current: current_epoch.get(),
+                    given: control.epoch.get(),
+                });
+            }
+            if control.epoch == current_epoch && control.owner.as_str() != current_owner {
+                return Err(StoreError::OwnerChangedWithoutEpoch {
+                    instance_id: record.instance_id.to_string(),
+                    current: current_owner,
+                    given: control.owner.to_string(),
+                });
+            }
+        }
+        tx.execute(
+            "INSERT INTO raft_control (instance_id, owner, epoch, lease_until)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 owner = excluded.owner,
+                 epoch = excluded.epoch,
+                 lease_until = excluded.lease_until",
+            params![
+                record.instance_id.as_str(),
+                control.owner.as_str(),
+                u64_to_i64(control.epoch.get(), "epoch")?,
+                u64_to_i64(control.lease_until.get(), "lease_until")?
+            ],
+        )?;
+        if keep_existing_approval {
+            tx.execute(
+                "INSERT INTO capability_approvals (
+                     instance_id, app_id, app_revision_id, capability_fingerprint,
+                     approved_by, approved_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(instance_id, capability_fingerprint) DO NOTHING",
+                params![
+                    approval.instance_id.as_str(),
+                    approval.app_id.as_str(),
+                    approval.app_revision_id,
+                    approval.capability_fingerprint,
+                    approval.approved_by,
+                    approval.approved_at_micros
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO capability_approvals (
+                     instance_id, app_id, app_revision_id, capability_fingerprint,
+                     approved_by, approved_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(instance_id, capability_fingerprint) DO UPDATE SET
+                     app_id = excluded.app_id,
+                     app_revision_id = excluded.app_revision_id,
+                     approved_by = excluded.approved_by,
+                     approved_at = excluded.approved_at",
+                params![
+                    approval.instance_id.as_str(),
+                    approval.app_id.as_str(),
+                    approval.app_revision_id,
+                    approval.capability_fingerprint,
+                    approval.approved_by,
+                    approval.approved_at_micros
+                ],
+            )?;
+        }
+        let approved = tx
+            .query_row(
+                "SELECT 1 FROM capability_approvals
+                 WHERE instance_id = ?1 AND capability_fingerprint = ?2",
+                params![baseline.instance_id.as_str(), baseline.fingerprint],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !approved {
+            return Err(StoreError::MissingCapabilityApproval {
+                instance_id: baseline.instance_id.to_string(),
+                fingerprint: baseline.fingerprint.clone(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO instance_capabilities (
+                 instance_id, fingerprint, capabilities_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 capabilities_json = excluded.capabilities_json,
+                 updated_at = excluded.updated_at",
+            params![
+                baseline.instance_id.as_str(),
+                baseline.fingerprint,
+                baseline.capabilities_json,
+                baseline.updated_at_micros
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![stopped_setting_key, "0"],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Stages an instance on a handoff target in a single transaction.
+    ///
+    /// Same reasoning as [`Self::apply_instance_atomic`]: the instance row, the
+    /// capability baseline, the approvals carried by the handoff package, and
+    /// the stopped flag must land together. A crash between them would leave a
+    /// target holding a baseline whose approvals never arrived, which the
+    /// activation path would then have to reject.
+    ///
+    /// The baseline is written unchecked here, matching the previous behaviour:
+    /// the approvals travel with the package and are recorded in the same
+    /// transaction, so the invariant "baseline has an approval row" holds by
+    /// construction.
+    pub fn prepare_instance_atomic(
+        &mut self,
+        record: &InstanceRecord,
+        baseline: &InstanceCapabilitiesRecord,
+        approvals: &[CapabilityApprovalRecord],
+        stopped_setting_key: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO instances (
+                 instance_id, app_id, app_revision_id, manifest_toml,
+                 consistency, applied_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 app_id = excluded.app_id,
+                 app_revision_id = excluded.app_revision_id,
+                 manifest_toml = excluded.manifest_toml,
+                 consistency = excluded.consistency,
+                 applied_at = excluded.applied_at",
+            params![
+                record.instance_id.as_str(),
+                record.app_id.as_str(),
+                record.app_revision_id,
+                record.manifest_toml,
+                record.consistency.as_str(),
+                record.applied_at_micros
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO instance_capabilities (
+                 instance_id, fingerprint, capabilities_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(instance_id) DO UPDATE SET
+                 fingerprint = excluded.fingerprint,
+                 capabilities_json = excluded.capabilities_json,
+                 updated_at = excluded.updated_at",
+            params![
+                baseline.instance_id.as_str(),
+                baseline.fingerprint,
+                baseline.capabilities_json,
+                baseline.updated_at_micros
+            ],
+        )?;
+        for approval in approvals {
+            tx.execute(
+                "INSERT INTO capability_approvals (
+                     instance_id, app_id, app_revision_id, capability_fingerprint,
+                     approved_by, approved_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(instance_id, capability_fingerprint) DO UPDATE SET
+                     app_id = excluded.app_id,
+                     app_revision_id = excluded.app_revision_id,
+                     approved_by = excluded.approved_by,
+                     approved_at = excluded.approved_at",
+                params![
+                    approval.instance_id.as_str(),
+                    approval.app_id.as_str(),
+                    approval.app_revision_id,
+                    approval.capability_fingerprint,
+                    approval.approved_by,
+                    approval.approved_at_micros
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![stopped_setting_key, "1"],
         )?;
         tx.commit()?;
         Ok(())

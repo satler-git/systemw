@@ -406,14 +406,15 @@ impl Node {
                 })
             })
             .collect::<Result<_, String>>()?;
+        // One transaction: a crash between these writes would leave the target
+        // holding a baseline whose approvals never arrived.
         self.with_store(|store| {
-            store.upsert_instance(&record)?;
-            store.save_instance_capabilities(&baseline)?;
-            for approval in &approvals {
-                store.record_capability_approval(approval)?;
-            }
-            store.set_setting(&stopped_setting_key(instance), "1")?;
-            Ok::<_, systemw_store::StoreError>(())
+            store.prepare_instance_atomic(
+                &record,
+                &baseline,
+                &approvals,
+                &stopped_setting_key(instance),
+            )
         })
         .map_err(|e| e.to_string())?;
         // Keep the in-memory stopped set in sync so a not-yet-activated
