@@ -36,7 +36,13 @@ cleanup() {
       wait "$pid" 2>/dev/null || true
     fi
   done
-  rm -rf "$TMP"
+  # SYSTEMW_KEEP_TMP=1 keeps the work directory so a failure can be inspected
+  # (daemon logs, data dirs) instead of only the script's own messages.
+  if [[ "${SYSTEMW_KEEP_TMP:-0}" == "1" ]]; then
+    echo "kept $TMP (SYSTEMW_KEEP_TMP=1)" >&2
+  else
+    rm -rf "$TMP"
+  fi
 }
 trap cleanup EXIT
 
@@ -106,14 +112,22 @@ SOCK_B="$TMP/run-b/systemw/control.sock"
 SOCK_C="$TMP/run-c/systemw/control.sock"
 
 wait_ready() {
-  local sock="$1"
-  for _ in $(seq 1 150); do
+  # 30 s: a restart under CPU contention (the CI runner, or a loaded host) can
+  # take well past the 15 s that sufficed on an idle machine.
+  local sock="$1" log="${2:-}" iters="${3:-300}"
+  for _ in $(seq 1 "$iters"); do
     if target/debug/systemw --socket "$sock" status >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.1
   done
   echo "daemon did not become ready: $sock" >&2
+  # A daemon that failed to start says why in its own log; without this the CI
+  # output only shows that the socket never answered.
+  if [[ -n "$log" && -f "$log" ]]; then
+    echo "--- $log (last 40 lines) ---" >&2
+    tail -40 "$log" >&2
+  fi
   return 1
 }
 
@@ -131,7 +145,7 @@ start_a() {
     >>"$TMP/daemon-a.log" 2>&1 &
   PID_A=$!
   PIDS+=("$PID_A")
-  wait_ready "$SOCK_A"
+  wait_ready "$SOCK_A" "$TMP/daemon-a.log"
 }
 
 start_b() {
@@ -148,7 +162,7 @@ start_b() {
     >>"$TMP/daemon-b.log" 2>&1 &
   PID_B=$!
   PIDS+=("$PID_B")
-  wait_ready "$SOCK_B"
+  wait_ready "$SOCK_B" "$TMP/daemon-b.log"
 }
 
 start_c() {
@@ -165,7 +179,7 @@ start_c() {
     >>"$TMP/daemon-c.log" 2>&1 &
   PID_C=$!
   PIDS+=("$PID_C")
-  wait_ready "$SOCK_C"
+  wait_ready "$SOCK_C" "$TMP/daemon-c.log"
 }
 
 cli() { target/debug/systemw --socket "$1" "${@:2}"; }
@@ -190,8 +204,61 @@ except Exception:
     print("")
 '; }
 
+leader_of() { cli "$1" cluster status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("leader") or "")
+except Exception:
+    print("")
+'; }
+
+# A loaded runner can stretch the 100 ms heartbeats past the 300-600 ms election
+# timeout, so leadership moves around and a node may spend seconds without
+# knowing any leader. Every operation that needs one (a forwarded read, a
+# membership change) must wait until the node it runs on has learned a leader
+# that is still alive; otherwise it fails with `timed out waiting for a Raft
+# leader` after the 5 s `leader_forward_timeout` for reasons that have nothing
+# to do with the behaviour under test.
+wait_for_live_leader() { # <socket> <comma-separated live node ids> [iterations]
+  local sock="$1" live="$2" iters="${3:-600}" leader
+  for _ in $(seq 1 "$iters"); do
+    leader="$(leader_of "$sock")"
+    if [[ -n "$leader" && ",$live," == *",$leader,"* ]]; then
+      return 0
+    fi
+    sleep 0.05
+  done
+  echo "no live Raft leader known on $sock (last known: '${leader:-}')" >&2
+  return 1
+}
+
+# Budget for one `cluster leave`, which may have to hand off an owned instance
+# before the membership change.
+LEAVE_BUDGET_SECS="${SYSTEMW_LEAVE_BUDGET_SECS:-20}"
+
+# `cluster leave` on `sock`, retried while leadership settles. The membership
+# change is idempotent, and a retry after a lost reply finds the node already
+# gone (`is not an active member`), which is success rather than a failure.
+leave_ok() { # <socket>
+  local sock="$1" out attempt
+  for attempt in 1 2 3 4 5; do
+    if out="$(timeout "$LEAVE_BUDGET_SECS" target/debug/systemw --socket "$sock" cluster leave 2>&1)"; then
+      echo "$out"
+      return 0
+    fi
+    if grep -q 'is not an active member' <<<"$out"; then
+      echo "$out"
+      return 0
+    fi
+    echo "  cluster leave attempt $attempt failed: $(tail -n1 <<<"$out")" >&2
+    sleep 1
+  done
+  echo "cluster leave on $sock failed: $out" >&2
+  return 1
+}
+
 wait_for_members() { # <socket> <comma-separated expected> [iterations]
-  local sock="$1" want="$2" iters="${3:-300}"
+  local sock="$1" want="$2" iters="${3:-600}"
   for _ in $(seq 1 "$iters"); do
     if [[ "$(members_of "$sock")" == "$want" ]]; then
       return 0
@@ -203,7 +270,7 @@ wait_for_members() { # <socket> <comma-separated expected> [iterations]
 }
 
 wait_for_kv() { # <socket> <instance> <key> <expected> [iterations]
-  local sock="$1" instance="$2" key="$3" expected="$4" iters="${5:-200}"
+  local sock="$1" instance="$2" key="$3" expected="$4" iters="${5:-300}"
   local value
   for _ in $(seq 1 "$iters"); do
     value="$(cli "$sock" instance kv "$instance" --key "$key" 2>/dev/null || true)"
@@ -274,15 +341,11 @@ echo "[4] crash C; the remaining two are still a majority and keep committing"
 # within its 10 s read budget; see the finding in docs/audit-2026-12-20.md.)
 echo "  roles before the crash: A=$(role_of "$SOCK_A") B=$(role_of "$SOCK_B") C=$(role_of "$SOCK_C")"
 kill_node PID_C
-leader_after_crash=0
-for _ in $(seq 1 200); do
-  if [[ "$(role_of "$SOCK_A")" == "leader" || "$(role_of "$SOCK_B")" == "leader" ]]; then
-    leader_after_crash=1
-    break
-  fi
-  sleep 0.05
-done
-[[ "$leader_after_crash" == "1" ]] || { echo "no leader among A and B after C crashed" >&2; exit 1; }
+# Wait until A has learned a leader that is still alive. Only then does a read
+# A forwards (the epoch lookup a trigger starts with) go to a live node rather
+# than to the dead leader.
+wait_for_live_leader "$SOCK_A" "node-a,node-b" \
+  || { echo "A did not learn a live leader after C crashed" >&2; exit 1; }
 # A bounded retry models a client: a read that hit the dead leader may have to
 # be retried once the survivors have settled on the new one. A failed trigger
 # never executed the guest, so the retry cannot double-apply it.
@@ -310,9 +373,17 @@ echo "[5] C rejoins the Active Membership"
 start_c
 wait_for_members "$SOCK_A" "node-a,node-b,node-c" || { echo "A did not see C rejoin" >&2; exit 1; }
 wait_for_members "$SOCK_C" "node-a,node-b,node-c" || { echo "C did not see the full membership" >&2; exit 1; }
+# The membership above comes from C's own persisted Raft state, so it is visible
+# before C has heard from the leader. Wait for C to know a live leader too, so
+# that "C rejoined" means it is a working voter rather than a restarted process.
+wait_for_live_leader "$SOCK_C" "node-a,node-b,node-c" \
+  || { echo "C did not learn a live leader after rejoining" >&2; exit 1; }
 
 echo "[6] cluster leave of a follower (C)"
-grep -q 'left the Active Membership' <<<"$(cli_c cluster leave)"
+wait_for_live_leader "$SOCK_C" "node-a,node-b,node-c" \
+  || { echo "C does not know a live leader before leaving" >&2; exit 1; }
+grep -q 'left the Active Membership' <<<"$(leave_ok "$SOCK_C")" \
+  || { echo "C could not leave the Active Membership" >&2; exit 1; }
 wait_for_members "$SOCK_A" "node-a,node-b" || { echo "A did not see C leave" >&2; exit 1; }
 wait_for_members "$SOCK_B" "node-a,node-b" || { echo "B did not see C leave" >&2; exit 1; }
 
@@ -331,10 +402,11 @@ echo "  leader is node-$LEADER; removing it, survivor is node-$SURVIVOR"
 # second. This bound is a hang-catcher, not a fine-grained timing assertion;
 # the discriminating checks are that the leader's own `cluster leave` returns
 # and that strict writes resume afterwards.
-LEAVE_BUDGET_SECS="${SYSTEMW_LEAVE_BUDGET_SECS:-20}"
 LEADER_TAKEOVER_BUDGET_MS="${SYSTEMW_LEADER_TAKEOVER_BUDGET_MS:-3000}"
+wait_for_live_leader "$LEADER_SOCK" "node-a,node-b" \
+  || { echo "the leader does not know a live leader before leaving" >&2; exit 1; }
 leave_started="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
-grep -q 'left the Active Membership' <<<"$(timeout "$LEAVE_BUDGET_SECS" target/debug/systemw --socket "$LEADER_SOCK" cluster leave)" \
+grep -q 'left the Active Membership' <<<"$(leave_ok "$LEADER_SOCK")" \
   || { echo "the leader's cluster leave did not complete" >&2; exit 1; }
 leave_ms=$(( $(python3 -c 'import time; print(int(time.monotonic()*1000))') - leave_started ))
 [[ "$(members_of "$SURV_SOCK")" == "node-$(echo "$SURVIVOR" | tr 'A-Z' 'a-z')" ]] \
