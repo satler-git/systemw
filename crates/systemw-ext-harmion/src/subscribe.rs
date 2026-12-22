@@ -27,6 +27,9 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_IDLE_BEFORE_RESUBSCRIBE: Duration = Duration::from_secs(5 * 60);
 const MAX_DELIVERED_IDS: usize = 100_000;
+/// Consecutive failed acknowledgements before abandoning the subscription and
+/// resynchronizing from a fresh snapshot with `reset=true`.
+const MAX_ACK_FAILURES: u32 = 2;
 
 /// In-memory host trigger source for one instance's subscribe condition.
 pub struct SubscribeTriggerSource {
@@ -40,6 +43,10 @@ pub struct SubscribeTriggerSource {
     pending_tracking: Vec<([u8; 32], bool)>,
     last_event_at: Instant,
     backoff: Duration,
+    ack_failures: u32,
+    /// True between opening a subscription and receiving its `snapshot_end`;
+    /// changes observed in this window are initial state, not live changes.
+    snapshot_open: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,6 +99,8 @@ impl SubscribeTriggerSource {
             pending_tracking: Vec::new(),
             last_event_at: Instant::now(),
             backoff: INITIAL_BACKOFF,
+            ack_failures: 0,
+            snapshot_open: false,
         })
     }
 
@@ -118,12 +127,54 @@ impl SubscribeTriggerSource {
         self.delivered.clear();
         self.pending_cursor = None;
         self.pending_tracking.clear();
-        self.queue.clear();
+        // Keep any queued `reset=true` event from the abandoned subscription:
+        // the guest must see the reset before the new initial snapshot.
+        self.snapshot_open = true;
+        self.ack_failures = 0;
         self.last_event_at = Instant::now();
         Ok(ActiveSubscription {
             id: SubscriptionId(id),
             cursor: ResumeCursor(cursor),
         })
+    }
+
+    /// Abandons the active subscription and clears per-subscription state,
+    /// returning the id that must be unsubscribed best-effort.
+    fn abandon_subscription(&mut self) -> Option<SubscriptionId> {
+        let active = self.active.take()?;
+        self.delivered.clear();
+        self.pending_cursor = None;
+        self.pending_tracking.clear();
+        self.queue.clear();
+        self.snapshot_open = false;
+        self.ack_failures = 0;
+        Some(active.id)
+    }
+
+    /// Queues a guest-visible reset so it drops state derived from the
+    /// abandoned subscription before the next snapshot is delivered.
+    fn queue_reset(&mut self) {
+        self.queue
+            .push_back(TriggerEvent::Subscribe(SubscribeEvent {
+                snapshot: false,
+                snapshot_end: false,
+                reset: true,
+                sequence: 0,
+                cursor: Vec::new(),
+                upserts: Vec::new(),
+                removes: Vec::new(),
+            }));
+    }
+
+    async fn unsubscribe_best_effort(&self, id: SubscriptionId) {
+        let body = id.0.to_vec();
+        let _ = self
+            .manager
+            .run(move |client| {
+                let body = body.clone();
+                async move { client.call("unsubscribe", &body).await }
+            })
+            .await;
     }
 
     fn plan_event(
@@ -193,6 +244,7 @@ impl SubscribeTriggerSource {
             RawResume::SnapshotEnd { cursor } => {
                 self.last_event_at = Instant::now();
                 tracing::debug!("Harmion snapshot end received");
+                self.snapshot_open = false;
                 let event = TriggerEvent::Subscribe(SubscribeEvent {
                     snapshot: true,
                     snapshot_end: true,
@@ -263,37 +315,18 @@ impl SubscribeTriggerSource {
                     tracking.push((id, true));
                 }
                 let removes: Vec<Vec<u8>> = removed.into_iter().map(|id| id.to_vec()).collect();
-                let event = TriggerEvent::Subscribe(SubscribeEvent {
-                    snapshot: false,
-                    snapshot_end: false,
-                    reset: false,
-                    sequence,
-                    cursor: cursor.0.to_vec(),
-                    upserts: visible,
-                    removes,
-                });
+                let event = changes_event(self.snapshot_open, sequence, cursor, visible, removes);
                 self.plan_event(event, cursor, tracking);
             }
             RawResume::Idle => {
                 tracing::debug!("Harmion subscription idle");
                 if self.last_event_at.elapsed() >= MAX_IDLE_BEFORE_RESUBSCRIBE {
                     tracing::debug!("Harmion subscription idle timeout; resubscribing");
-                    self.active = None;
-                    self.delivered.clear();
-                    self.pending_cursor = None;
-                    self.pending_tracking.clear();
-                    self.queue.clear();
+                    if let Some(id) = self.abandon_subscription() {
+                        self.unsubscribe_best_effort(id).await;
+                    }
                     self.backoff = INITIAL_BACKOFF;
-                    let event = TriggerEvent::Subscribe(SubscribeEvent {
-                        snapshot: false,
-                        snapshot_end: false,
-                        reset: true,
-                        sequence: 0,
-                        cursor: Vec::new(),
-                        upserts: Vec::new(),
-                        removes: Vec::new(),
-                    });
-                    self.queue.push_back(event);
+                    self.queue_reset();
                     return Ok(());
                 }
                 // The node long-polls; yield briefly for capacity/idle returns
@@ -302,22 +335,11 @@ impl SubscribeTriggerSource {
             }
             RawResume::ResetRequired => {
                 tracing::debug!("Harmion subscription requested a reset; resubscribing");
-                self.active = None;
-                self.delivered.clear();
-                self.pending_cursor = None;
-                self.pending_tracking.clear();
-                self.queue.clear();
+                if let Some(id) = self.abandon_subscription() {
+                    self.unsubscribe_best_effort(id).await;
+                }
                 self.backoff = INITIAL_BACKOFF;
-                let event = TriggerEvent::Subscribe(SubscribeEvent {
-                    snapshot: false,
-                    snapshot_end: false,
-                    reset: true,
-                    sequence: 0,
-                    cursor: Vec::new(),
-                    upserts: Vec::new(),
-                    removes: Vec::new(),
-                });
-                self.queue.push_back(event);
+                self.queue_reset();
             }
         }
         Ok(())
@@ -356,11 +378,10 @@ impl TriggerSource for SubscribeTriggerSource {
             }
             if let Err(error) = self.resume_once().await {
                 tracing::warn!(error = %error, "Harmion subscription resume failed; resubscribing");
-                self.active = None;
-                self.delivered.clear();
-                self.pending_cursor = None;
-                self.pending_tracking.clear();
-                self.queue.clear();
+                if let Some(id) = self.abandon_subscription() {
+                    self.unsubscribe_best_effort(id).await;
+                }
+                self.queue_reset();
                 let delay = self.backoff;
                 self.grow_backoff();
                 sleep(delay).await;
@@ -383,12 +404,25 @@ impl TriggerSource for SubscribeTriggerSource {
                 }
             }
             self.backoff = INITIAL_BACKOFF;
+            self.ack_failures = 0;
         } else {
             // Keep the old cursor and delivered-id set so the next resume
             // re-fetches and re-delivers the failed event.
             self.pending_cursor = None;
             self.pending_tracking.clear();
             self.queue.clear();
+            self.ack_failures = self.ack_failures.saturating_add(1);
+            if self.ack_failures >= MAX_ACK_FAILURES {
+                // Repeated failures with the same cursor mean resuming cannot
+                // make progress; abandon the subscription and force a fresh
+                // snapshot with `reset=true`.
+                if let Some(id) = self.abandon_subscription() {
+                    self.unsubscribe_best_effort(id).await;
+                }
+                self.backoff = INITIAL_BACKOFF;
+                self.queue_reset();
+                return;
+            }
             let delay = self.backoff;
             self.grow_backoff();
             sleep(delay).await;
@@ -423,6 +457,27 @@ fn hex32_field(value: &serde_json::Value, field: &str) -> Result<[u8; 32], Strin
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("missing `{field}` in subscribe response"))?;
     protocol::unhex::<32>(text).map_err(|_| format!("invalid `{field}` in subscribe response"))
+}
+
+/// Builds the event for a `changes` response. A change observed before the
+/// subscription's `snapshot_end` is part of the initial state and must be
+/// presented as a snapshot event rather than a live change.
+fn changes_event(
+    in_snapshot: bool,
+    sequence: u64,
+    cursor: ResumeCursor,
+    visible: Vec<ContentReadView>,
+    removes: Vec<Vec<u8>>,
+) -> TriggerEvent {
+    TriggerEvent::Subscribe(SubscribeEvent {
+        snapshot: in_snapshot,
+        snapshot_end: false,
+        reset: false,
+        sequence: if in_snapshot { 0 } else { sequence },
+        cursor: cursor.0.to_vec(),
+        upserts: visible,
+        removes,
+    })
 }
 
 fn parse_resume(value: &serde_json::Value) -> Result<RawResume, String> {
@@ -616,5 +671,128 @@ mod tests {
         assert_eq!(source.active.unwrap().cursor, next);
         assert!(source.delivered.contains(&[5; 32]));
         assert!(source.pending_tracking.is_empty());
+    }
+
+    fn test_source() -> SubscribeTriggerSource {
+        let manager = HarmionManager::with_clock(
+            std::sync::Arc::new(crate::credentials::MemoryCredentialStore::new()),
+            std::sync::Arc::new(|| 0),
+        );
+        let mut source = SubscribeTriggerSource::new(
+            manager,
+            r#"{"type":"kind","name":"mote"}"#,
+            HarmionConfig::default(),
+        )
+        .unwrap();
+        source.backoff = Duration::ZERO;
+        source
+    }
+
+    fn queued_event() -> TriggerEvent {
+        TriggerEvent::Subscribe(SubscribeEvent {
+            snapshot: false,
+            snapshot_end: false,
+            reset: false,
+            sequence: 1,
+            cursor: vec![2; 32],
+            upserts: Vec::new(),
+            removes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn abandoning_a_subscription_returns_its_id_for_unsubscribe() {
+        let mut source = test_source();
+        source.active = Some(ActiveSubscription {
+            id: SubscriptionId([9; 32]),
+            cursor: ResumeCursor([1; 32]),
+        });
+        source.delivered.insert([5; 32]);
+        source.pending_cursor = Some(ResumeCursor([2; 32]));
+        source.pending_tracking = vec![([5; 32], true)];
+        source.queue.push_back(queued_event());
+        source.snapshot_open = true;
+
+        let id = source
+            .abandon_subscription()
+            .expect("abandoning yields the active id to unsubscribe");
+        assert_eq!(id.0, [9; 32]);
+        assert!(source.active.is_none());
+        assert!(source.delivered.is_empty());
+        assert!(source.pending_cursor.is_none());
+        assert!(source.pending_tracking.is_empty());
+        assert!(source.queue.is_empty());
+        assert!(!source.snapshot_open);
+        assert!(source.abandon_subscription().is_none());
+    }
+
+    #[tokio::test]
+    async fn resume_failure_abandons_the_subscription_and_emits_reset() {
+        let mut source = test_source();
+        source.active = Some(ActiveSubscription {
+            id: SubscriptionId([9; 32]),
+            cursor: ResumeCursor([1; 32]),
+        });
+        source.delivered.insert([5; 32]);
+        source.snapshot_open = true;
+
+        // No connection is configured, so the resume call fails immediately.
+        let event = source.next_event().await.expect("reset event");
+        let TriggerEvent::Subscribe(event) = event;
+        assert!(event.reset, "guest must be told to drop old state");
+        assert!(!event.snapshot);
+        assert!(!event.snapshot_end);
+        assert!(source.active.is_none());
+        assert!(source.delivered.is_empty());
+        assert!(!source.snapshot_open);
+    }
+
+    #[tokio::test]
+    async fn repeated_ack_failures_abandon_and_reset_instead_of_retrying_same_cursor() {
+        let mut source = test_source();
+        source.active = Some(ActiveSubscription {
+            id: SubscriptionId([9; 32]),
+            cursor: ResumeCursor([1; 32]),
+        });
+        source.delivered.insert([5; 32]);
+        source.snapshot_open = true;
+        source.ack_failures = MAX_ACK_FAILURES - 1;
+        source.pending_cursor = Some(ResumeCursor([2; 32]));
+        source.pending_tracking = vec![([5; 32], true)];
+        source.queue.push_back(queued_event());
+
+        source.acknowledge(false).await;
+
+        assert!(source.active.is_none());
+        assert!(source.delivered.is_empty());
+        assert!(source.pending_cursor.is_none());
+        assert!(!source.snapshot_open);
+        match source.queue.front() {
+            Some(TriggerEvent::Subscribe(event)) => {
+                assert!(
+                    event.reset,
+                    "escalation must reset before the next snapshot"
+                );
+                assert!(!event.snapshot);
+            }
+            _ => panic!("expected reset event"),
+        }
+    }
+
+    #[test]
+    fn changes_before_snapshot_end_are_treated_as_initial_snapshot() {
+        let cursor = ResumeCursor([3; 32]);
+        let TriggerEvent::Subscribe(event) = changes_event(true, 7, cursor, Vec::new(), Vec::new());
+        assert!(event.snapshot);
+        assert!(!event.snapshot_end);
+        assert!(!event.reset);
+        assert_eq!(event.sequence, 0);
+        assert_eq!(event.cursor, vec![3; 32]);
+
+        let TriggerEvent::Subscribe(event) =
+            changes_event(false, 7, cursor, Vec::new(), vec![vec![4; 32]]);
+        assert!(!event.snapshot);
+        assert_eq!(event.sequence, 7);
+        assert_eq!(event.removes, vec![vec![4; 32]]);
     }
 }

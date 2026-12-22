@@ -192,7 +192,10 @@ impl InternalHttpRouter for NodeInternalHttpRouter {
         if let Some(cluster) = node.cluster() {
             let proxy_request = ProxyRequest {
                 instance_id: instance_id.clone(),
-                chain: chain.iter().cloned().collect(),
+                // Only hops visited *before* the target travel on the wire:
+                // the receiving node inserts itself into the chain when it
+                // handles the proxy request.
+                chain: self.chain.iter().cloned().collect(),
                 method: request.method,
                 path_with_query: request.path_with_query,
                 headers: request.headers,
@@ -354,6 +357,7 @@ struct StoreCheckpointSink {
     store: Arc<Mutex<systemw_store::Store>>,
     node_id: systemw_domain::NodeId,
     cluster: Option<Arc<systemw_cluster::ClusterNode>>,
+    control: Arc<dyn systemw_cluster::ControlPlane>,
     node: Option<Weak<Node>>,
 }
 
@@ -453,6 +457,45 @@ impl StoreCheckpointSink {
                     node.fence_strict_failure(instance_id).await;
                 }
                 return Err(format!("strict replication failed: {error}"));
+            }
+            // Replication may have taken long enough for ownership to move or
+            // the lease to expire. Re-read the authoritative control state
+            // before advancing the local cut; a stale local apply would claim
+            // durability under an epoch this node no longer owns.
+            let state = self
+                .control
+                .read_control_state(instance_id)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "strict checkpoint could not revalidate control state after replication: {error}"
+                    )
+                })?;
+            let Some(state) = state else {
+                return Err(
+                    "strict checkpoint found no committed control state after replication"
+                        .to_owned(),
+                );
+            };
+            let committed = state.committed();
+            let now = UnixMicros::new(now_micros().max(0) as u64);
+            if committed.owner != self.node_id {
+                return Err(format!(
+                    "strict checkpoint rejected: node `{}` is no longer the committed owner (owner: `{}`)",
+                    self.node_id, committed.owner
+                ));
+            }
+            if committed.epoch != epoch {
+                return Err(format!(
+                    "strict checkpoint rejected: control epoch changed from {:?} to {:?}",
+                    epoch, committed.epoch
+                ));
+            }
+            if now >= committed.lease_until {
+                return Err(
+                    "strict checkpoint rejected: ownership lease expired after replication"
+                        .to_owned(),
+                );
             }
             return self.apply_local_checkpoint(instance_id, epoch, next, delta, alarm);
         }
@@ -986,11 +1029,93 @@ impl Node {
                 }
             }
         }
+        let capabilities_json = serde_json::to_string(&resolved.capabilities)
+            .map_err(|e| NodeError::Serialization(e.to_string()))?;
+        // Serialize apply with any in-flight invocation (resident or not)
+        // before mutating state. New triggers are rejected from here on; if
+        // the apply fails, the previous gate and local execution are restored.
+        let was_draining = {
+            let mut gate = self
+                .cluster_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was = gate.draining.contains(&instance_id);
+            gate.draining.insert(instance_id.clone());
+            was
+        };
+        let was_stopped = self.is_stopped(&instance_id);
+        let had_extension_triggers = self
+            .extension_triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&instance_id)
+            .is_some_and(|handles| !handles.is_empty());
+        self.stop_extension_triggers(&instance_id);
+        // Re-applying replaces any resident (`simple`) execution of the old
+        // manifest before the daemon reconciles the new revision. The resident
+        // task must be drained before taking the invocation lock it holds.
+        let resident = self
+            .residents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&instance_id);
+        let had_resident = resident.is_some();
+        if let Some((drain, mut task)) = resident {
+            drain.store(true, std::sync::atomic::Ordering::SeqCst);
+            let wait = self.runtime.config().drain_timeout + std::time::Duration::from_secs(2);
+            if tokio::time::timeout(wait, &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+        let lock = {
+            let mut locks = self
+                .instance_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                locks
+                    .entry(instance_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let lock_wait = self
+            .runtime
+            .config()
+            .invocation_timeout
+            .max(Duration::from_millis(1));
+        let _invocation_guard = match tokio::time::timeout(lock_wait, lock.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.restore_after_failed_apply(
+                    &instance_id,
+                    was_draining,
+                    was_stopped,
+                    had_resident,
+                    had_extension_triggers,
+                );
+                return Err(NodeError::ServiceUnavailable(format!(
+                    "timed out waiting for an in-flight invocation of instance `{instance_id}` to finish before apply"
+                )));
+            }
+        };
         let now = now_micros();
-        let committed_control = self
+        let committed_control = match self
             .control
             .ensure_initial_owner(&instance_id, &self.node_id, UnixMicros::new(now as u64))
-            .await?;
+            .await
+        {
+            Ok(control) => control,
+            Err(error) => {
+                self.restore_after_failed_apply(
+                    &instance_id,
+                    was_draining,
+                    was_stopped,
+                    had_resident,
+                    had_extension_triggers,
+                );
+                return Err(error.into());
+            }
+        };
         let record = InstanceRecord {
             instance_id: instance_id.clone(),
             app_id: resolved.instance.instance.app.clone(),
@@ -1002,8 +1127,7 @@ impl Node {
         let baseline = InstanceCapabilitiesRecord {
             instance_id: instance_id.clone(),
             fingerprint: resolved.fingerprint.to_string(),
-            capabilities_json: serde_json::to_string(&resolved.capabilities)
-                .map_err(|e| NodeError::Serialization(e.to_string()))?,
+            capabilities_json,
             updated_at_micros: now,
         };
         let (approval_record, implicit_approval) = match &approval {
@@ -1053,21 +1177,14 @@ impl Node {
             )
         });
         if let Err(err) = stored {
+            self.restore_after_failed_apply(
+                &instance_id,
+                was_draining,
+                was_stopped,
+                had_resident,
+                had_extension_triggers,
+            );
             return Err(map_store_error(err));
-        }
-        // Re-applying replaces any resident (`simple`) execution of the old
-        // manifest before the daemon reconciles the new revision.
-        let resident = self
-            .residents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&instance_id);
-        if let Some((drain, mut task)) = resident {
-            drain.store(true, std::sync::atomic::Ordering::SeqCst);
-            let wait = self.runtime.config().drain_timeout + std::time::Duration::from_secs(2);
-            if tokio::time::timeout(wait, &mut task).await.is_err() {
-                task.abort();
-            }
         }
         self.stopped
             .lock()
@@ -1081,6 +1198,8 @@ impl Node {
             gate.draining.remove(&instance_id);
             gate.frozen.remove(&instance_id);
             gate.unhealthy.remove(&instance_id);
+            gate.strict_blocked.remove(&instance_id);
+            gate.strict_resync_at.remove(&instance_id);
         }
         self.alarm_backoff
             .lock()
@@ -1089,6 +1208,46 @@ impl Node {
         self.drop_checkpoint_health(&instance_id);
         self.stop_extension_triggers(&instance_id);
         Ok(plan)
+    }
+
+    /// Undoes the temporary trigger block and restores local execution after
+    /// an `apply_instance` attempt failed before mutating the store.
+    fn restore_after_failed_apply(
+        &self,
+        instance_id: &InstanceId,
+        was_draining: bool,
+        was_stopped: bool,
+        had_resident: bool,
+        had_extension_triggers: bool,
+    ) {
+        if !was_draining {
+            self.cluster_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .draining
+                .remove(instance_id);
+        }
+        if was_stopped || !(had_resident || had_extension_triggers) {
+            return;
+        }
+        let Some(node) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let instance_id = instance_id.clone();
+        tokio::spawn(async move {
+            node.warn_on_err(
+                &instance_id,
+                "resident reconcile after failed apply",
+                node.reconcile_instance(&instance_id),
+            )
+            .await;
+            node.warn_on_err(
+                &instance_id,
+                "extension trigger reconcile after failed apply",
+                node.reconcile_extension_triggers(&instance_id),
+            )
+            .await;
+        });
     }
 
     /// Lists instances with basic summary information.
@@ -1311,6 +1470,29 @@ impl Node {
         if let Some(mut control) = optimistic
             && control.owner == self.node_id
         {
+            // A local optimistic override may only be renewed while the
+            // control plane is unreachable. A bounded read that succeeds and
+            // shows another owner, a lower epoch, or a handoff means this
+            // node must yield instead of extending its own lease.
+            if let Ok(Ok(Some(state))) = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.control.read_control_state(instance_id),
+            )
+            .await
+            {
+                let committed = state.committed();
+                if committed.owner != self.node_id
+                    || committed.epoch < control.epoch
+                    || state.handoff().is_some()
+                {
+                    self.yield_optimistic_owner(instance_id, Some(committed), false)
+                        .await;
+                    return Err(NodeError::Control(format!(
+                        "node `{}` no longer holds optimistic ownership of `{instance_id}` (control-plane owner: `{}`)",
+                        self.node_id, committed.owner
+                    )));
+                }
+            }
             if control.lease_until <= UnixMicros::new(now.get().saturating_add(1_000_000)) {
                 control.lease_until =
                     UnixMicros::new(now.get().saturating_add(self.lease_ttl_micros));
@@ -1484,6 +1666,7 @@ impl Node {
                 store: Arc::clone(&self.store),
                 node_id: self.node_id.clone(),
                 cluster: self.cluster(),
+                control: Arc::clone(&self.control),
                 node: self.self_ref.get().cloned(),
             }),
         );
@@ -1726,7 +1909,9 @@ impl Node {
         if let Some(cluster) = self.cluster() {
             let proxy_request = ProxyRequest {
                 instance_id: instance_id.clone(),
-                chain: vec![instance_id.clone()],
+                // A top-level Surface request has not visited any instance
+                // yet; the owner adds itself when handling the proxy.
+                chain: Vec::new(),
                 method: request.method,
                 path_with_query: request.path_with_query,
                 headers: request.headers,
@@ -1858,9 +2043,415 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NodeConfig;
+    use std::time::Duration;
+    use systemw_domain::{CommittedControl, ConsistencyPolicy, KvDelta, KvMutation, NodeId};
+    use systemw_runtime::RuntimeConfig;
 
     fn instance(name: &str) -> InstanceId {
         InstanceId::parse(name).unwrap()
+    }
+
+    const AUDIT_APP: &str = r#"
+[app]
+id = "audit-app"
+wasm = "guest_acceptance.wasm"
+
+[config]
+required = ["prompt_name"]
+
+[capabilities]
+http_outgoing = ["https://api.example.test/*"]
+"#;
+
+    const AUDIT_STRICT: &str = r#"
+[instance]
+id = "audit-inst"
+app = "audit-app"
+consistency = "strict"
+
+[config]
+prompt_name = "audit-prompt"
+
+[triggers.oneshot.seed]
+"#;
+
+    const AUDIT_OPTIMISTIC: &str = r#"
+[instance]
+id = "audit-inst"
+app = "audit-app"
+consistency = "optimistic"
+
+[config]
+prompt_name = "audit-prompt"
+
+[triggers.oneshot.seed]
+"#;
+
+    fn audit_fixture() -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../fixtures/guests/acceptance/target/wasm32-wasip3/release/guest_acceptance.wasm",
+        );
+        std::fs::read(path).ok()
+    }
+
+    fn digest_hex(bytes: &[u8]) -> ContentDigest {
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::new();
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        ContentDigest::parse(format!("sha256:{hex}")).unwrap()
+    }
+
+    fn artifact(digest: &ContentDigest, bytes: &[u8]) -> ArtifactRef {
+        ArtifactRef {
+            digest: digest.clone(),
+            blob: BlobId::parse(digest.to_string()).unwrap(),
+            size_bytes: bytes.len() as u64,
+        }
+    }
+
+    fn publish_audit_app(node: &Node, wasm: &[u8]) {
+        let digest = digest_hex(wasm);
+        node.put_blob(&digest, wasm).unwrap();
+        let revision_id = compute_revision_id(AUDIT_APP, &digest, None);
+        node.publish_app(AUDIT_APP, revision_id, artifact(&digest, wasm), None)
+            .unwrap();
+    }
+
+    async fn apply_audit_instance(node: &Node, manifest: &str) {
+        let plan = node.plan_instance(manifest).unwrap();
+        let approval = plan.requires_approval.then(|| CapabilityApproval {
+            fingerprint: plan.capability_fingerprint.clone(),
+            approved_by: "owner".to_owned(),
+            approved_at_micros: 1,
+        });
+        node.apply_instance(manifest, approval).await.unwrap();
+    }
+
+    enum FakeControlReply {
+        Committed(CommittedControl),
+        Unavailable,
+    }
+
+    struct FakeControl {
+        reply: Mutex<FakeControlReply>,
+    }
+
+    impl FakeControl {
+        fn new(reply: FakeControlReply) -> Self {
+            Self {
+                reply: Mutex::new(reply),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl systemw_cluster::ControlPlane for FakeControl {
+        async fn read_control(
+            &self,
+            _instance_id: &InstanceId,
+        ) -> Result<Option<CommittedControl>, systemw_cluster::ClusterError> {
+            match &*self.reply.lock().unwrap() {
+                FakeControlReply::Committed(control) => Ok(Some(control.clone())),
+                FakeControlReply::Unavailable => Err(systemw_cluster::ClusterError::Unavailable(
+                    "isolated".to_owned(),
+                )),
+            }
+        }
+
+        async fn ensure_initial_owner(
+            &self,
+            _instance_id: &InstanceId,
+            _owner: &NodeId,
+            _now: UnixMicros,
+        ) -> Result<CommittedControl, systemw_cluster::ClusterError> {
+            Err(systemw_cluster::ClusterError::Unimplemented(
+                "ensure_initial_owner",
+            ))
+        }
+
+        async fn renew_lease(
+            &self,
+            _instance_id: &InstanceId,
+            _owner: &NodeId,
+            _epoch: Epoch,
+            _now: UnixMicros,
+        ) -> Result<CommittedControl, systemw_cluster::ClusterError> {
+            Err(systemw_cluster::ClusterError::Unimplemented("renew_lease"))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optimistic_epoch_yields_when_control_plane_reports_another_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_id = NodeId::new("node-a").unwrap();
+        let other = NodeId::new("node-b").unwrap();
+        let now = UnixMicros::new(now_micros().max(0) as u64);
+        let authoritative = CommittedControl {
+            owner: other.clone(),
+            epoch: Epoch::INITIAL,
+            lease_until: UnixMicros::new(now.get().saturating_add(30_000_000)),
+        };
+        let control = Arc::new(FakeControl::new(FakeControlReply::Committed(authoritative)));
+        let node =
+            Node::open_with_control(NodeConfig::new(node_id.clone(), dir.path()), control).unwrap();
+        let instance = instance("audit-inst");
+        let override_control = CommittedControl {
+            owner: node_id.clone(),
+            epoch: Epoch::INITIAL.next().unwrap(),
+            lease_until: UnixMicros::new(now.get().saturating_add(500)),
+        };
+        node.with_store(|store| store.commit_control(&instance, &override_control))
+            .unwrap();
+        node.optimistic_owners
+            .write()
+            .unwrap()
+            .insert(instance.clone(), override_control.clone());
+
+        let error = node.current_epoch(&instance).await.expect_err(
+            "a readable control plane naming another owner must not renew the override",
+        );
+        assert!(matches!(error, NodeError::Control(_)), "{error:?}");
+        assert!(
+            node.optimistic_owners
+                .read()
+                .unwrap()
+                .get(&instance)
+                .is_none(),
+            "the optimistic override must be removed"
+        );
+        assert!(
+            node.cluster_gate.lock().unwrap().frozen.contains(&instance),
+            "local execution must be fenced after yielding"
+        );
+        let local = node
+            .with_store(|store| store.load_control(&instance))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            local.lease_until, override_control.lease_until,
+            "the stale optimistic lease must not be extended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optimistic_epoch_still_renews_while_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_id = NodeId::new("node-a").unwrap();
+        let now = UnixMicros::new(now_micros().max(0) as u64);
+        let control = Arc::new(FakeControl::new(FakeControlReply::Unavailable));
+        let node = Node::open_with_control(
+            NodeConfig::new(node_id.clone(), dir.path()).with_lease_ttl_micros(30_000_000),
+            control,
+        )
+        .unwrap();
+        let instance = instance("audit-inst");
+        let override_control = CommittedControl {
+            owner: node_id,
+            epoch: Epoch::INITIAL.next().unwrap(),
+            lease_until: UnixMicros::new(now.get().saturating_add(500)),
+        };
+        node.with_store(|store| store.commit_control(&instance, &override_control))
+            .unwrap();
+        node.optimistic_owners
+            .write()
+            .unwrap()
+            .insert(instance.clone(), override_control.clone());
+
+        let epoch = node
+            .current_epoch(&instance)
+            .await
+            .expect("isolation must keep the optimistic lease usable");
+        assert_eq!(epoch, override_control.epoch);
+        assert!(
+            node.optimistic_owners
+                .read()
+                .unwrap()
+                .get(&instance)
+                .is_some(),
+            "isolation must not yield the override"
+        );
+        let local = node
+            .with_store(|store| store.load_control(&instance))
+            .unwrap()
+            .unwrap();
+        assert!(
+            local.lease_until > override_control.lease_until,
+            "an isolated optimistic owner must still renew its local lease"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_checkpoint_rejects_stale_authority_after_replication() {
+        let Some(wasm) = audit_fixture() else {
+            eprintln!("skipping: acceptance fixture wasm not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let node_id = NodeId::new("node-a").unwrap();
+        let node = Node::open(NodeConfig::new(node_id.clone(), dir.path())).unwrap();
+        publish_audit_app(&node, &wasm);
+        apply_audit_instance(&node, AUDIT_STRICT).await;
+        let instance = instance("audit-inst");
+        let control = node
+            .with_store(|store| store.load_control(&instance))
+            .unwrap()
+            .unwrap();
+
+        let cluster_config =
+            systemw_cluster::ClusterConfig::new(node_id.clone(), dir.path().join("cluster"))
+                .with_listen_addr("127.0.0.1:0".parse().unwrap())
+                .with_secret_key(systemw_cluster::generate_secret_key())
+                .with_lease_ttl_micros(30_000_000)
+                .with_max_skew_micros(1_000);
+        let cluster = systemw_cluster::ClusterNode::start(cluster_config)
+            .await
+            .unwrap();
+        cluster.bootstrap().await.unwrap();
+        cluster
+            .wait_until_leader(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while cluster
+            .active_membership()
+            .map(|members| members.len() == 1)
+            .unwrap_or(false)
+            == false
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "single-node membership did not become visible"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let other = NodeId::new("node-b").unwrap();
+        let now = UnixMicros::new(now_micros().max(0) as u64);
+        let fake: Arc<dyn systemw_cluster::ControlPlane> = Arc::new(FakeControl::new(
+            FakeControlReply::Committed(CommittedControl {
+                owner: other,
+                epoch: control.epoch,
+                lease_until: UnixMicros::new(now.get().saturating_add(30_000_000)),
+            }),
+        ));
+        let sink = StoreCheckpointSink {
+            store: Arc::clone(&node.store),
+            node_id: node_id.clone(),
+            cluster: Some(cluster.clone()),
+            control: fake,
+            node: None,
+        };
+        let delta = KvDelta::new(vec![KvMutation::Put {
+            key: "audit-key".to_owned(),
+            value: b"value".to_vec(),
+        }]);
+        let error = sink
+            .persist_inner(&instance, control.epoch, &delta, None)
+            .await
+            .expect_err("a strict checkpoint must revalidate ownership after replication");
+        assert!(
+            error.contains("no longer the committed owner"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            node.with_store(|store| store.load_kv(&instance))
+                .unwrap()
+                .is_empty(),
+            "a rejected strict checkpoint must not advance the local cut"
+        );
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reapply_clears_strict_failure_fence() {
+        let Some(wasm) = audit_fixture() else {
+            eprintln!("skipping: acceptance fixture wasm not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open(NodeConfig::new(NodeId::new("node-a").unwrap(), dir.path())).unwrap();
+        publish_audit_app(&node, &wasm);
+        apply_audit_instance(&node, AUDIT_STRICT).await;
+        let instance = instance("audit-inst");
+        node.cluster_gate
+            .lock()
+            .unwrap()
+            .strict_blocked
+            .insert(instance.clone());
+        assert!(node.trigger_block_reason(&instance).is_some());
+
+        apply_audit_instance(&node, AUDIT_OPTIMISTIC).await;
+        assert!(
+            !node
+                .cluster_gate
+                .lock()
+                .unwrap()
+                .strict_blocked
+                .contains(&instance),
+            "re-applying an instance must clear a stale strict failure fence"
+        );
+        assert!(node.trigger_block_reason(&instance).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_waits_for_in_flight_invocation_before_mutating_state() {
+        let Some(wasm) = audit_fixture() else {
+            eprintln!("skipping: acceptance fixture wasm not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeConfig {
+            invocation_timeout: Duration::from_millis(50),
+            drain_timeout: Duration::from_millis(50),
+            ..RuntimeConfig::default()
+        };
+        let node = Node::open(
+            NodeConfig::new(NodeId::new("node-a").unwrap(), dir.path()).with_runtime(runtime),
+        )
+        .unwrap();
+        publish_audit_app(&node, &wasm);
+        apply_audit_instance(&node, AUDIT_STRICT).await;
+        let instance = instance("audit-inst");
+        let lock = {
+            let mut locks = node.instance_locks.lock().unwrap();
+            Arc::clone(
+                locks
+                    .entry(instance.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _held = lock.lock().await;
+
+        let error = node
+            .apply_instance(AUDIT_OPTIMISTIC, None)
+            .await
+            .expect_err("apply must wait for an in-flight invocation before mutating");
+        assert!(
+            matches!(error, NodeError::ServiceUnavailable(_)),
+            "{error:?}"
+        );
+        let record = node
+            .with_store(|store| store.load_instance(&instance))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.consistency,
+            ConsistencyPolicy::Strict,
+            "a failed apply must not mutate the instance while an invocation is in flight"
+        );
+        assert!(
+            !node
+                .cluster_gate
+                .lock()
+                .unwrap()
+                .draining
+                .contains(&instance),
+            "a failed apply must release its temporary trigger block"
+        );
     }
 
     #[test]

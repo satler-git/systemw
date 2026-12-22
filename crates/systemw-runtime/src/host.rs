@@ -42,11 +42,16 @@ const MAX_LOG_ENTRIES: usize = 4096;
 const MAX_LOG_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_LOG_TOTAL_BYTES: usize = 1024 * 1024;
 
-pub(crate) fn unix_micros_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+/// Converts a wall-clock reading to Unix microseconds, failing closed
+/// (`u64::MAX`) when the clock is unreadable (before the Unix epoch).
+pub(crate) fn unix_micros_at(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+        .unwrap_or(u64::MAX)
+}
+
+pub(crate) fn unix_micros_now() -> u64 {
+    unix_micros_at(SystemTime::now())
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +183,8 @@ pub(crate) struct HostState {
     pub(crate) checkpoints: u32,
     pub(crate) rollbacks: u32,
     pub(crate) drain: Arc<AtomicBool>,
+    /// Serializes checkpoint stage→persist→commit across guest tasks.
+    checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
     // Only the gated `harmion_host` bindings read this; without the feature the
     // field is still constructed for a uniform `HostState`, so silence the
     // resulting dead-code lint rather than threading `cfg` through the
@@ -237,6 +244,7 @@ impl HostState {
             checkpoints: 0,
             rollbacks: 0,
             drain,
+            checkpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
             content_provider,
             sink,
             instance_id,
@@ -283,12 +291,9 @@ impl HostState {
         &mut self,
         pending: &PendingCheckpoint,
     ) -> Result<(), base::systemw::state::state::Error> {
-        if self.kv.commit_checkpoint(&pending.checkpoint).is_err() {
-            return Err(base::systemw::state::state::Error::Rejected);
-        }
-        if pending.alarm.is_some() {
-            let _ = self.alarm.commit_checkpoint();
-        }
+        self.kv
+            .commit_checkpoint_preserving_concurrent(&pending.checkpoint);
+        self.alarm.commit_persisted(pending.alarm);
         self.checkpoints = self.checkpoints.saturating_add(1);
         Ok(())
     }
@@ -298,6 +303,8 @@ impl HostState {
     pub(crate) async fn persist_pending(
         &mut self,
     ) -> Result<(), base::systemw::state::state::Error> {
+        let lock = Arc::clone(&self.checkpoint_lock);
+        let _guard = lock.lock().await;
         let Some(pending) = self.stage_checkpoint() else {
             return Ok(());
         };
@@ -397,6 +404,8 @@ impl base::systemw::state::state::HostWithStore<HostState> for HostState {
         accessor: &wasmtime::component::Accessor<HostState, Self>,
     ) -> impl Future<Output = Result<(), base::systemw::state::state::Error>> + Send {
         async move {
+            let lock = accessor.with(|mut access| Arc::clone(&access.get().checkpoint_lock));
+            let _guard = lock.lock().await;
             let Some(pending) = accessor.with(|mut access| access.get().stage_checkpoint()) else {
                 return Ok(());
             };
@@ -549,5 +558,93 @@ impl base::wasi::logging::logging::Host for HostState {
             format!("[{context}] ")
         };
         self.push_host_log(logging_level(level), format!("{prefix}{message}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use systemw_domain::{AlarmUpdate, KvDelta};
+    use wasmtime::StoreLimitsBuilder;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        kv: Mutex<BTreeMap<String, Vec<u8>>>,
+        alarm: Mutex<Option<UnixMicros>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CheckpointSink for RecordingSink {
+        async fn persist(
+            &self,
+            _instance_id: &InstanceId,
+            _epoch: Epoch,
+            delta: &KvDelta,
+            alarm: Option<AlarmUpdate>,
+        ) -> Result<(), String> {
+            delta.apply_to(&mut self.kv.lock().unwrap());
+            if let Some(update) = alarm {
+                *self.alarm.lock().unwrap() = update.apply();
+            }
+            Ok(())
+        }
+    }
+
+    fn host(sink: Arc<RecordingSink>) -> HostState {
+        HostState::new(
+            InstanceId::parse("test-instance").unwrap(),
+            Epoch::INITIAL,
+            BTreeMap::new(),
+            KvLimits::default(),
+            None,
+            BTreeMap::new(),
+            sink,
+            Arc::new(AtomicBool::new(false)),
+            OutgoingHttpPolicy::default(),
+            None,
+            None,
+            StoreLimitsBuilder::new().build(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_mutation_during_persist_cannot_diverge_durable_and_committed() {
+        let sink = Arc::new(RecordingSink::default());
+        let mut host = host(Arc::clone(&sink));
+        host.kv.set("a", b"staged".to_vec()).unwrap();
+        host.alarm
+            .set(UnixMicros::new(42), UnixMicros::new(1))
+            .unwrap();
+
+        let pending = host.stage_checkpoint().unwrap();
+        // Another guest task mutates KV and alarm while persist is pending.
+        host.kv.set("b", b"later".to_vec()).unwrap();
+        host.kv.set("a", b"newer".to_vec()).unwrap();
+        host.alarm
+            .set(UnixMicros::new(99), UnixMicros::new(1))
+            .unwrap();
+        pending.persist().await.unwrap();
+        host.commit_staged_checkpoint(&pending).unwrap();
+
+        // Durable and in-memory committed state are identical.
+        let durable_kv = sink.kv.lock().unwrap().clone();
+        assert_eq!(durable_kv, host.kv.committed_snapshot().clone());
+        assert_eq!(*sink.alarm.lock().unwrap(), host.alarm.committed());
+        assert_eq!(
+            durable_kv.get("a").map(Vec::as_slice),
+            Some(b"staged".as_slice())
+        );
+        assert_eq!(*sink.alarm.lock().unwrap(), Some(UnixMicros::new(42)));
+
+        // Concurrent mutations remain pending for the next checkpoint.
+        assert_eq!(host.kv.get("a").unwrap(), Some(b"newer".as_slice()));
+        assert_eq!(host.kv.get("b").unwrap(), Some(b"later".as_slice()));
+        assert_eq!(host.kv.pending_len(), 2);
+        assert_eq!(host.alarm.get(), Some(UnixMicros::new(99)));
+        assert_eq!(
+            host.alarm.pending_update(),
+            Some(AlarmUpdate::Set(UnixMicros::new(99)))
+        );
     }
 }

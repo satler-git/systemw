@@ -11,7 +11,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
@@ -93,11 +93,11 @@ impl LeaseFence {
 
     /// True while the local clock is inside the committed lease.
     pub fn is_live(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        now < self.deadline_micros.load(Ordering::SeqCst)
+        self.is_live_at(SystemTime::now())
+    }
+
+    fn is_live_at(&self, time: SystemTime) -> bool {
+        crate::host::unix_micros_at(time) < self.deadline_micros.load(Ordering::SeqCst)
     }
 }
 
@@ -1304,6 +1304,7 @@ pub(crate) async fn collect_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn normalizes_urls_and_rejects_unsafe_forms() {
@@ -1349,6 +1350,20 @@ mod tests {
         ] {
             assert!(normalize_url(bad).is_err(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn lease_fence_fails_closed_when_clock_is_unreadable() {
+        let before_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("platform clock supports pre-epoch time");
+        assert_eq!(crate::host::unix_micros_at(before_epoch), u64::MAX);
+        let fence = LeaseFence::new(systemw_domain::UnixMicros::new(u64::MAX));
+        assert!(
+            !fence.is_live_at(before_epoch),
+            "an unreadable clock must expire the lease, not renew it"
+        );
+        assert!(fence.is_live_at(UNIX_EPOCH + Duration::from_secs(1)));
     }
 
     #[test]

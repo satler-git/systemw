@@ -541,7 +541,7 @@ async fn main() -> Result<()> {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
-                .unwrap_or(0);
+                .unwrap_or(i64::MAX);
             tick_node.tick(now).await;
             tick_node.maintain_cluster().await;
         }
@@ -829,6 +829,14 @@ async fn handle_request(
                         );
                         message.push_str(&format!("; extension trigger start failed: {err}"));
                     }
+                    if let Err(err) = node.reconcile_instance(&plan.instance_id).await {
+                        tracing::warn!(
+                            instance = %plan.instance_id,
+                            error = %err,
+                            "resident reconciliation failed after apply"
+                        );
+                        message.push_str(&format!("; resident start failed: {err}"));
+                    }
                     AdminResponse::Ack { message }
                 }
                 Err(err) => error_response(err),
@@ -869,17 +877,12 @@ async fn handle_request(
                 Err(err) => error_response(err),
             }
         }
-        AdminRequest::StopInstance { instance } => {
-            if let Err(err) = node.resolve_stored_instance(&instance) {
-                return error_response(err);
-            }
-            match node.stop_instance(&instance).await {
-                Ok(()) => AdminResponse::Ack {
-                    message: format!("instance `{instance}` stopped"),
-                },
-                Err(err) => error_response(err),
-            }
-        }
+        AdminRequest::StopInstance { instance } => match node.stop_instance(&instance).await {
+            Ok(()) => AdminResponse::Ack {
+                message: format!("instance `{instance}` stopped"),
+            },
+            Err(err) => error_response(err),
+        },
         AdminRequest::RemoveInstance { instance } => match node.remove_instance(&instance).await {
             Ok(()) => AdminResponse::Ack {
                 message: format!("instance `{instance}` removed"),
@@ -1215,5 +1218,147 @@ mod tests {
         );
         drop(writer);
         server.await.unwrap().unwrap();
+    }
+
+    const SIMPLE_APP: &str = r#"
+[app]
+id = "simple-svc"
+wasm = "guest_simple.wasm"
+"#;
+
+    const SIMPLE_INSTANCE: &str = r#"
+[instance]
+id = "simple-svc"
+app = "simple-svc"
+
+[triggers.simple]
+node_types = ["linux"]
+"#;
+
+    fn simple_fixture_wasm() -> Option<Vec<u8>> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/guests/simple/target/wasm32-wasip3/release/guest_simple.wasm");
+        std::fs::read(path).ok()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> Option<String> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sha256sum")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        child.stdin.take()?.write_all(bytes).ok()?;
+        let output = child.wait_with_output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(text.split_whitespace().next()?.to_owned())
+    }
+
+    async fn open_simple_node(
+        dir: &std::path::Path,
+    ) -> Option<(Arc<Node>, systemw_domain::InstanceId)> {
+        let wasm = simple_fixture_wasm()?;
+        let hex = sha256_hex(&wasm)?;
+        let digest =
+            systemw_protocol::digest::ContentDigest::parse(format!("sha256:{hex}")).ok()?;
+        let config = NodeConfig::new(NodeId::new("node-a").unwrap(), dir);
+        let node = Arc::new(Node::open(config).unwrap());
+        node.put_blob(&digest, &wasm).unwrap();
+        let wasm_ref = systemw_protocol::admin::ArtifactRef {
+            digest: digest.clone(),
+            blob: systemw_protocol::digest::BlobId::parse(digest.to_string()).unwrap(),
+            size_bytes: wasm.len() as u64,
+        };
+        let revision_id = systemw_protocol::digest::compute_revision_id(SIMPLE_APP, &digest, None);
+        node.publish_app(SIMPLE_APP, revision_id, wasm_ref, None)
+            .unwrap();
+        let plan = node.plan_instance(SIMPLE_INSTANCE).unwrap();
+        let approval =
+            plan.requires_approval
+                .then(|| systemw_protocol::admin::CapabilityApproval {
+                    fingerprint: plan.capability_fingerprint.clone(),
+                    approved_by: "owner".to_owned(),
+                    approved_at_micros: 1,
+                });
+        node.apply_instance(SIMPLE_INSTANCE, approval)
+            .await
+            .unwrap();
+        Some((
+            node,
+            systemw_domain::InstanceId::parse("simple-svc").unwrap(),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn apply_instance_handler_starts_simple_resident() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((node, id)) = open_simple_node(dir.path()).await else {
+            eprintln!("skipping: simple fixture wasm or sha256sum unavailable");
+            return;
+        };
+        // Apply through the admin handler: `apply_instance` removes the old
+        // resident, and the handler must reconcile the new one back.
+        let response = handle_request(
+            AdminRequest::ApplyInstance {
+                toml: SIMPLE_INSTANCE.to_owned(),
+                approval: None,
+            },
+            &node,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(response, AdminResponse::Ack { .. }),
+            "{response:?}"
+        );
+        let mut ticks = None;
+        for _ in 0..200 {
+            if let Some(value) = node.kv_get(&id, "ticks").unwrap() {
+                ticks = Some(value);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ticks.is_some(),
+            "ApplyInstance handler did not start the simple resident"
+        );
+        node.stop_instance(&id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_instance_handler_works_when_stored_manifest_no_longer_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((node, id)) = open_simple_node(dir.path()).await else {
+            eprintln!("skipping: simple fixture wasm or sha256sum unavailable");
+            return;
+        };
+        // Corrupt the stored manifest so `resolve_stored_instance` fails; stop
+        // only needs the stored record, not a resolvable manifest.
+        let mut record = node
+            .with_store(|store| store.load_instance(&id))
+            .unwrap()
+            .unwrap();
+        record.manifest_toml = "this is not a valid instance manifest [[[".to_owned();
+        node.with_store(|store| store.upsert_instance(&record))
+            .unwrap();
+        assert!(node.resolve_stored_instance(&id).is_err());
+
+        let response = handle_request(
+            AdminRequest::StopInstance {
+                instance: id.clone(),
+            },
+            &node,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(response, AdminResponse::Ack { .. }),
+            "{response:?}"
+        );
     }
 }

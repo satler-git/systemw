@@ -775,7 +775,9 @@ async fn instance_command(socket: Option<PathBuf>, command: InstanceCommand) -> 
                     for entry in entries {
                         println!(
                             "{} {} {}",
-                            entry.timestamp_micros, entry.level, entry.message
+                            entry.timestamp_micros,
+                            sanitize_terminal_text(&entry.level),
+                            sanitize_terminal_text(&entry.message)
                         );
                     }
                     Ok(())
@@ -932,6 +934,26 @@ fn render_bytes(bytes: &[u8]) -> String {
     }
 }
 
+/// Escapes control characters before guest- or daemon-controlled text is
+/// written to the terminal, so log messages and scopes cannot inject escape
+/// sequences, clear the screen, or forge extra output lines.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "\\u{{{:x}}}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 fn trim_line_ending(mut bytes: Vec<u8>) -> Vec<u8> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -989,10 +1011,15 @@ fn load_termios() -> libc::termios {
     unsafe { termios.assume_init() }
 }
 
+/// Signals that abort a secret prompt. The handler must be installed before
+/// echo is disabled so a signal in that window still runs the guard instead
+/// of terminating with the terminal left quiet.
+const SECRET_PROMPT_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
 extern "C" fn handle_secret_sigint(_signal: libc::c_int) {
     // Async-signal-safe only: one atomic store plus `write(2)`. The terminal
     // is restored by the guard on the main thread once the interrupted `read`
-    // returns `EINTR`.
+    // returns `EINTR` (or the short poll timeout expires).
     SECRET_ECHO_INTERRUPTED.store(true, Ordering::SeqCst);
     // SAFETY: `write` is async-signal-safe and the buffer is static.
     unsafe {
@@ -1002,6 +1029,7 @@ extern "C" fn handle_secret_sigint(_signal: libc::c_int) {
 
 struct EchoOffGuard {
     active: bool,
+    saved_actions: [libc::sigaction; SECRET_PROMPT_SIGNALS.len()],
 }
 
 impl Drop for EchoOffGuard {
@@ -1012,10 +1040,11 @@ impl Drop for EchoOffGuard {
             // `tcgetattr` on that same fd.
             unsafe {
                 let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const saved);
-                // Restore the default SIGINT disposition: the temporary
-                // handler must not outlive the prompt, otherwise a later
-                // Ctrl-C would be swallowed instead of terminating the CLI.
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                // Restore every disposition we replaced, so the temporary
+                // handler cannot outlive the prompt.
+                for (signal, action) in SECRET_PROMPT_SIGNALS.iter().zip(&self.saved_actions) {
+                    let _ = libc::sigaction(*signal, action, std::ptr::null_mut());
+                }
             }
         }
     }
@@ -1027,6 +1056,30 @@ impl Drop for EchoOffGuard {
 fn read_line_interruptible(line: &mut Vec<u8>) -> std::io::Result<()> {
     let mut byte = [0u8; 1];
     loop {
+        // A signal delivered just before this loop iteration sets the flag
+        // without interrupting a `read`; observe it before blocking again.
+        if SECRET_ECHO_INTERRUPTED.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // Wait for input in short slices so a signal delivered outside `read`
+        // is still noticed promptly instead of blocking with echo disabled.
+        let mut pollfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` is a live one-element array and fd 0 is stdin.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 100) };
+        if ready == 0 {
+            continue;
+        }
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
         // SAFETY: `byte` is a live one-byte buffer and fd 0 is stdin.
         let read = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
         if read == 1 {
@@ -1058,12 +1111,6 @@ fn disable_terminal_echo() -> Option<EchoOffGuard> {
             return None;
         }
         let saved = saved.assume_init();
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        if libc::tcsetattr(0, libc::TCSANOW, &quiet) != 0 {
-            return None;
-        }
-        save_termios(&saved);
         SECRET_ECHO_INTERRUPTED.store(false, Ordering::SeqCst);
 
         let mut action: libc::sigaction = std::mem::zeroed();
@@ -1072,11 +1119,35 @@ fn disable_terminal_echo() -> Option<EchoOffGuard> {
         // terminal is restored promptly instead of after the next newline.
         action.sa_flags = 0;
         libc::sigemptyset(&mut action.sa_mask);
-        if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
-            let _ = libc::tcsetattr(0, libc::TCSANOW, &raw const saved);
+        let mut saved_actions: [libc::sigaction; SECRET_PROMPT_SIGNALS.len()] = std::mem::zeroed();
+        let mut installed = 0usize;
+        for signal in SECRET_PROMPT_SIGNALS {
+            if libc::sigaction(signal, &action, &mut saved_actions[installed]) != 0 {
+                for (restore_signal, saved_action) in SECRET_PROMPT_SIGNALS[..installed]
+                    .iter()
+                    .zip(&saved_actions[..installed])
+                {
+                    let _ = libc::sigaction(*restore_signal, saved_action, std::ptr::null_mut());
+                }
+                return None;
+            }
+            installed += 1;
+        }
+        // Install the handlers before changing termios, and restore both if
+        // the mode change fails.
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        if libc::tcsetattr(0, libc::TCSANOW, &quiet) != 0 {
+            for (signal, saved_action) in SECRET_PROMPT_SIGNALS.iter().zip(&saved_actions) {
+                let _ = libc::sigaction(*signal, saved_action, std::ptr::null_mut());
+            }
             return None;
         }
-        Some(EchoOffGuard { active: true })
+        save_termios(&saved);
+        Some(EchoOffGuard {
+            active: true,
+            saved_actions,
+        })
     }
 }
 
@@ -1084,19 +1155,21 @@ fn read_secret_value(prompt: &str) -> Result<Vec<u8>> {
     if std::io::stdin().is_terminal() {
         eprint!("{prompt}");
         std::io::stderr().flush()?;
-        if let Some(guard) = disable_terminal_echo() {
-            let mut line = Vec::new();
-            let result = read_line_interruptible(&mut line);
-            // Restore the terminal before printing the trailing newline and
-            // before deciding whether to exit.
-            drop(guard);
-            eprintln!();
-            result?;
-            if SECRET_ECHO_INTERRUPTED.load(Ordering::SeqCst) {
-                std::process::exit(130);
-            }
-            return Ok(trim_line_ending(line));
+        // Fail closed: if the terminal cannot be put into no-echo mode we must
+        // not fall through to a plain `read_to_end` with echo still enabled.
+        let guard = disable_terminal_echo()
+            .ok_or_else(|| anyhow::anyhow!("failed to configure terminal for secret input"))?;
+        let mut line = Vec::new();
+        let result = read_line_interruptible(&mut line);
+        // Restore the terminal before printing the trailing newline and
+        // before deciding whether to exit.
+        drop(guard);
+        eprintln!();
+        result?;
+        if SECRET_ECHO_INTERRUPTED.load(Ordering::SeqCst) {
+            std::process::exit(130);
         }
+        return Ok(trim_line_ending(line));
     }
     let mut buffer = Vec::new();
     std::io::stdin().read_to_end(&mut buffer)?;
@@ -1247,6 +1320,9 @@ const CALLBACK_REQUEST_MAX_BYTES: usize = 8 * 1024;
 /// Bound on reading and answering one callback request, so a loopback client
 /// that connects and stalls cannot hold the wait loop past its deadline.
 const CALLBACK_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum callback requests handled concurrently; excess connections are
+/// dropped so a local flood cannot consume unbounded tasks or memory.
+const CALLBACK_MAX_INFLIGHT: usize = 8;
 
 /// How long to wait for owner approval, in microseconds from `now_micros`.
 ///
@@ -1310,60 +1386,60 @@ async fn bind_loopback_callback_listener() -> Result<(tokio::net::TcpListener, S
 
 /// What a loopback callback request turned out to be.
 ///
-/// The authorization code and state values are never retained or printed; an
-/// approved request collapses to [`CallbackOutcome::Authorized`].
+/// The query is attacker-controlled: any local process can connect to the
+/// loopback listener. It is therefore never authoritative about approval or
+/// denial; a `/callback` request only wakes the wait loop so the daemon's
+/// connect-poll can decide. Code, error, and state values are never retained
+/// or printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CallbackOutcome {
-    /// The request carried an authorization code.
-    Authorized,
-    /// The request reported an OAuth error (only the sanitized error code).
-    Denied(String),
-    /// A request that carries neither, e.g. a stray probe.
+    /// A request for the `/callback` path that should trigger an immediate poll.
+    CallbackHint,
+    /// A request that is not a usable callback hint.
     Unrelated,
 }
 
 /// Classifies an HTTP request target such as `/callback?code=…&state=…`.
-fn classify_callback_target(target: &str) -> CallbackOutcome {
-    let Some((_, query)) = target.split_once('?') else {
-        return CallbackOutcome::Unrelated;
+///
+/// Only the exact `/callback` path is considered. When the pending OAuth
+/// state is known, a mismatched or missing `state` makes the request
+/// unrelated; when it is not known the request is still only a hint.
+fn classify_callback_target(target: &str, expected_state: Option<&str>) -> CallbackOutcome {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (target, ""),
     };
-    let mut has_code = false;
-    let mut error = None;
+    if path != "/callback" {
+        return CallbackOutcome::Unrelated;
+    }
+    let mut state = None;
+    let mut has_callback_param = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
-            "code" if !value.is_empty() => has_code = true,
-            "error" if !value.is_empty() => error = Some(sanitize_callback_error(value)),
+            "state" => state = Some(value),
+            "code" | "error" if !value.is_empty() => has_callback_param = true,
             _ => {}
         }
     }
-    if let Some(error) = error {
-        return CallbackOutcome::Denied(error);
+    if let Some(expected) = expected_state {
+        if state != Some(expected) {
+            return CallbackOutcome::Unrelated;
+        }
+        return CallbackOutcome::CallbackHint;
     }
-    if has_code {
-        CallbackOutcome::Authorized
+    if has_callback_param {
+        CallbackOutcome::CallbackHint
     } else {
         CallbackOutcome::Unrelated
     }
 }
 
-/// Keeps an OAuth error code printable without echoing attacker-controlled
-/// bytes (or anything secret) into the terminal.
-fn sanitize_callback_error(value: &str) -> String {
-    let cleaned: String = value
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "unknown_error".to_owned()
-    } else {
-        cleaned
-    }
-}
-
 /// Reads one callback request head and answers it, returning what it carried.
-async fn serve_callback(mut stream: tokio::net::TcpStream) -> std::io::Result<CallbackOutcome> {
+async fn serve_callback(
+    mut stream: tokio::net::TcpStream,
+    expected_state: Option<&str>,
+) -> std::io::Result<CallbackOutcome> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut buf = Vec::with_capacity(1024);
@@ -1386,13 +1462,10 @@ async fn serve_callback(mut stream: tokio::net::TcpStream) -> std::io::Result<Ca
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or_default();
-    let outcome = classify_callback_target(target);
+    let outcome = classify_callback_target(target, expected_state);
     let body = match &outcome {
-        CallbackOutcome::Authorized => {
-            "Harmion connection approved. You can close this window and return to the terminal.\n"
-        }
-        CallbackOutcome::Denied(_) => {
-            "Harmion denied the connection. Return to the terminal for details.\n"
+        CallbackOutcome::CallbackHint => {
+            "Harmion callback received. Return to the terminal for the result.\n"
         }
         CallbackOutcome::Unrelated => "Nothing to do here.\n",
     };
@@ -1496,8 +1569,14 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             let mut poll_tick = tokio::time::interval(Duration::from_secs(1));
             poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            // Callback requests are handled in spawned tasks and only wake the
+            // loop; the daemon's connect-poll below is the sole authority on
+            // approval, denial, and expiry.
+            let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let mut callback_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
             loop {
-                tokio::select! {
+                let poll_now = tokio::select! {
                     // The daemon's expiry (or `--timeout-secs`) elapsed without
                     // an approval: say so explicitly, since this is the
                     // "expired" outcome rather than an approval failure.
@@ -1507,51 +1586,77 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
                         );
                     }
                     accepted = callback_listener.accept() => {
-                        let (stream, peer) = accepted.context("callback listener failed")?;
-                        // Defense in depth: the listener is loopback-only, so a
-                        // non-loopback peer is unexpected; ignore it.
-                        if !peer.ip().is_loopback() {
-                            continue;
+                        match accepted {
+                            Ok((stream, peer)) => {
+                                // Defense in depth: the listener is loopback-only,
+                                // so a non-loopback peer is unexpected; ignore it.
+                                if peer.ip().is_loopback() {
+                                    callback_tasks.retain(|task| !task.is_finished());
+                                    if callback_tasks.len() < CALLBACK_MAX_INFLIGHT {
+                                        let wake_tx = wake_tx.clone();
+                                        callback_tasks.push(tokio::spawn(async move {
+                                            // The pending OAuth state lives in the
+                                            // daemon's credential store and is not
+                                            // exposed by connect-start, so it is not
+                                            // available here; the callback remains a
+                                            // hint either way.
+                                            match tokio::time::timeout(
+                                                CALLBACK_REQUEST_TIMEOUT,
+                                                serve_callback(stream, None),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(CallbackOutcome::CallbackHint)) => {
+                                                    let _ = wake_tx.send(());
+                                                }
+                                                Ok(Ok(CallbackOutcome::Unrelated)) => {}
+                                                Ok(Err(error)) => {
+                                                    eprintln!(
+                                                        "ignoring malformed callback request: {error}"
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    eprintln!(
+                                                        "ignoring stalled callback request"
+                                                    );
+                                                }
+                                            }
+                                        }));
+                                    }
+                                }
+                            }
+                            Err(error) => return Err(error).context("callback listener failed"),
                         }
-                        match tokio::time::timeout(
-                            CALLBACK_REQUEST_TIMEOUT,
-                            serve_callback(stream),
-                        )
-                        .await
-                        {
-                            Ok(Ok(CallbackOutcome::Authorized)) => break,
-                            Ok(Ok(CallbackOutcome::Denied(code))) => {
-                                bail!("Harmion owner denied the connection request ({code})");
-                            }
-                            Ok(Ok(CallbackOutcome::Unrelated)) => {}
-                            Ok(Err(error)) => {
-                                eprintln!("ignoring malformed callback request: {error}");
-                            }
-                            Err(_) => {
-                                eprintln!("ignoring stalled callback request");
-                            }
-                        }
+                        false
                     }
-                    _ = poll_tick.tick() => {
-                        let poll: harmion_admin::HarmionConnectPoll = serde_json::from_str(
-                            &extension_call(&mut client, EXTENSION_ID, harmion_admin::OP_CONNECT_POLL, None)
-                                .await?,
-                        )
-                        .context("invalid Harmion connect-poll payload")?;
-                        match poll.status.as_str() {
-                            "pending" => {}
-                            "approved" => break,
-                            "denied" => bail!("Harmion owner denied the connection request"),
-                            "expired" => bail!(
-                                "Harmion connection request expired before owner approval; run the command again with --new"
-                            ),
-                            // Harmion keeps the completed grant for a short
-                            // completion cache; proceed to `connect-complete` to
-                            // recover credentials after a lost response/restart.
-                            "completed" => break,
-                            other => bail!("unexpected Harmion connection status `{other}`"),
-                        }
-                    }
+                    _ = wake_rx.recv() => true,
+                    _ = poll_tick.tick() => true,
+                };
+                if !poll_now {
+                    continue;
+                }
+                let poll: harmion_admin::HarmionConnectPoll = serde_json::from_str(
+                    &extension_call(
+                        &mut client,
+                        EXTENSION_ID,
+                        harmion_admin::OP_CONNECT_POLL,
+                        None,
+                    )
+                    .await?,
+                )
+                .context("invalid Harmion connect-poll payload")?;
+                match poll.status.as_str() {
+                    "pending" => {}
+                    "approved" => break,
+                    "denied" => bail!("Harmion owner denied the connection request"),
+                    "expired" => bail!(
+                        "Harmion connection request expired before owner approval; run the command again with --new"
+                    ),
+                    // Harmion keeps the completed grant for a short
+                    // completion cache; proceed to `connect-complete` to
+                    // recover credentials after a lost response/restart.
+                    "completed" => break,
+                    other => bail!("unexpected Harmion connection status `{other}`"),
                 }
             }
 
@@ -1567,7 +1672,10 @@ async fn harmion_command(socket: Option<PathBuf>, command: HarmionCommand) -> Re
             .context("invalid Harmion connect-complete payload")?;
             println!(
                 "Harmion connection `{}` complete (client_id {}, scope `{}`, health {}).",
-                complete.connection_id, complete.client_id, complete.scope, complete.health_code
+                complete.connection_id,
+                complete.client_id,
+                sanitize_terminal_text(&complete.scope),
+                complete.health_code
             );
             Ok(())
         }
@@ -1725,14 +1833,22 @@ async fn dev(
         Err(err) => {
             if let Ok(logs) = node.instance_logs(&instance_id, Some(200)) {
                 for log in logs {
-                    println!("[{}] {}", log.level, log.message);
+                    println!(
+                        "[{}] {}",
+                        sanitize_terminal_text(&log.level),
+                        sanitize_terminal_text(&log.message)
+                    );
                 }
             }
             return Err(anyhow::anyhow!("dev trigger failed: {err}"));
         }
     };
     for log in &summary.logs {
-        println!("[{}] {}", log.level, log.message);
+        println!(
+            "[{}] {}",
+            sanitize_terminal_text(&log.level),
+            sanitize_terminal_text(&log.message)
+        );
     }
     let keys = node
         .kv_list_keys(&instance_id, None, None)
@@ -2000,6 +2116,30 @@ mod tests {
     }
 
     #[test]
+    fn read_line_interruptible_observes_a_pending_interrupt_without_blocking() {
+        // A signal delivered just before the read loop sets the flag without
+        // interrupting `read`; the loop must notice it instead of blocking
+        // forever with echo disabled.
+        SECRET_ECHO_INTERRUPTED.store(true, Ordering::SeqCst);
+        let mut line = Vec::new();
+        let started = Instant::now();
+        let result = read_line_interruptible(&mut line);
+        SECRET_ECHO_INTERRUPTED.store(false, Ordering::SeqCst);
+        assert!(result.is_ok());
+        assert!(line.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn terminal_text_escapes_control_characters() {
+        assert_eq!(sanitize_terminal_text("plain"), "plain");
+        assert_eq!(sanitize_terminal_text("a\x1b[31mred"), "a\\u{1b}[31mred");
+        assert_eq!(sanitize_terminal_text("a\nb\rc\td"), "a\\nb\\rc\\td");
+        assert_eq!(sanitize_terminal_text("a\u{9b}2Jb"), "a\\u{9b}2Jb");
+        assert_eq!(sanitize_terminal_text("a\u{7f}b"), "a\\u{7f}b");
+    }
+
+    #[test]
     fn bundled_allowlist_comes_from_the_extension_declaration() {
         let bundled = bundled_extensions();
         let allowlist =
@@ -2140,45 +2280,66 @@ mod tests {
     }
 
     #[test]
-    fn callback_classification_never_keeps_the_authorization_code() {
-        // The approved request collapses to a unit outcome: the code value is
-        // not retained anywhere it could be printed.
+    fn callback_classification_is_only_a_poll_hint() {
+        // A fake code or error in the query must never be treated as an
+        // authoritative approval or denial; the daemon poll decides.
         assert_eq!(
-            classify_callback_target("/callback?code=super-secret-code&state=abc"),
-            CallbackOutcome::Authorized
+            classify_callback_target("/callback?code=super-secret-code&state=abc", None),
+            CallbackOutcome::CallbackHint
         );
         assert_eq!(
-            classify_callback_target("/callback?code=super-secret-code"),
-            CallbackOutcome::Authorized
+            classify_callback_target("/callback?code=super-secret-code", None),
+            CallbackOutcome::CallbackHint
+        );
+        assert_eq!(
+            classify_callback_target("/callback?error=access_denied", None),
+            CallbackOutcome::CallbackHint
+        );
+        // Control bytes in the query are not retained or echoed.
+        assert_eq!(
+            classify_callback_target("/callback?error=%3Cscript%3E", None),
+            CallbackOutcome::CallbackHint
         );
     }
 
     #[test]
-    fn callback_classification_reports_errors_and_ignores_stray_requests() {
+    fn callback_classification_validates_path_and_state_when_available() {
         assert_eq!(
-            classify_callback_target("/callback?error=access_denied"),
-            CallbackOutcome::Denied("access_denied".to_owned())
-        );
-        assert_eq!(
-            classify_callback_target("/callback?state=only"),
+            classify_callback_target("/callback?state=only", None),
             CallbackOutcome::Unrelated
         );
         assert_eq!(
-            classify_callback_target("/callback"),
+            classify_callback_target("/callback", None),
             CallbackOutcome::Unrelated
         );
         assert_eq!(
-            classify_callback_target("/favicon.ico"),
+            classify_callback_target("/favicon.ico", None),
             CallbackOutcome::Unrelated
         );
-        // Attacker-controlled bytes are stripped rather than echoed.
+        // A code or error on another path must not wake or approve anything.
         assert_eq!(
-            classify_callback_target("/callback?error=%3Cscript%3E"),
-            CallbackOutcome::Denied("3Cscript3E".to_owned())
+            classify_callback_target("/other?code=abc&state=abc", None),
+            CallbackOutcome::Unrelated
+        );
+        // When the pending state is known it must match exactly.
+        assert_eq!(
+            classify_callback_target("/callback?code=abc&state=expected", Some("expected")),
+            CallbackOutcome::CallbackHint
         );
         assert_eq!(
-            classify_callback_target("/callback?error=@@@"),
-            CallbackOutcome::Denied("unknown_error".to_owned())
+            classify_callback_target("/callback?code=abc&state=wrong", Some("expected")),
+            CallbackOutcome::Unrelated
+        );
+        assert_eq!(
+            classify_callback_target("/callback?code=abc", Some("expected")),
+            CallbackOutcome::Unrelated
+        );
+        assert_eq!(
+            classify_callback_target(
+                "/callback?error=access_denied&state=expected",
+                Some("expected")
+            ),
+            CallbackOutcome::CallbackHint
         );
     }
 }

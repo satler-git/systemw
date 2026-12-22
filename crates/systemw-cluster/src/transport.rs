@@ -839,13 +839,35 @@ struct AttemptFailure {
     delivered: bool,
 }
 
-impl AttemptFailure {
-    /// A failure that happened before the request was fully written.
-    fn undelivered(error: RpcCallError) -> Self {
-        Self {
-            error,
-            delivered: false,
-        }
+/// Which step of one request attempt failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptStage {
+    /// Opening the bidirectional stream failed; no request bytes were sent.
+    OpenStream,
+    /// Writing the request frame failed after the stream was opened.
+    WriteRequest,
+    /// Finishing the request stream failed after the frame was written.
+    FinishRequest,
+    /// Reading the reply failed after the request was written.
+    ReadReply,
+}
+
+impl AttemptStage {
+    /// Whether the request may already have reached the peer at this stage.
+    fn delivered(self) -> bool {
+        !matches!(self, Self::OpenStream)
+    }
+}
+
+/// Builds an attempt failure for `stage`, marking only a stream-open failure as
+/// undelivered so a request is never retried once writing has begun.
+fn attempt_failure(stage: AttemptStage, message: String) -> AttemptFailure {
+    AttemptFailure {
+        error: RpcCallError {
+            message,
+            not_leader: None,
+        },
+        delivered: stage.delivered(),
     }
 }
 
@@ -856,30 +878,28 @@ async fn send_on_connection(
     payload: &[u8],
 ) -> Result<Vec<u8>, AttemptFailure> {
     let (mut send, mut recv) = connection.open_bi().await.map_err(|error| {
-        AttemptFailure::undelivered(RpcCallError {
-            message: format!("open stream failed: {error}"),
-            not_leader: None,
-        })
+        attempt_failure(
+            AttemptStage::OpenStream,
+            format!("open stream failed: {error}"),
+        )
     })?;
     write_frame(&mut send, payload).await.map_err(|error| {
-        AttemptFailure::undelivered(RpcCallError {
-            message: format!("write request failed: {error}"),
-            not_leader: None,
-        })
+        attempt_failure(
+            AttemptStage::WriteRequest,
+            format!("write request failed: {error}"),
+        )
     })?;
     send.finish().map_err(|error| {
-        AttemptFailure::undelivered(RpcCallError {
-            message: format!("finish request failed: {error}"),
-            not_leader: None,
-        })
+        attempt_failure(
+            AttemptStage::FinishRequest,
+            format!("finish request failed: {error}"),
+        )
     })?;
-    read_frame(&mut recv).await.map_err(|error| AttemptFailure {
-        error: RpcCallError {
-            message: format!("read reply failed: {error}"),
-            not_leader: None,
-        },
-        // The request was fully written, so the peer may have acted on it.
-        delivered: true,
+    read_frame(&mut recv).await.map_err(|error| {
+        attempt_failure(
+            AttemptStage::ReadReply,
+            format!("read reply failed: {error}"),
+        )
     })
 }
 
@@ -1536,5 +1556,24 @@ mod tests {
             second_elapsed <= RPC_TIMEOUT + std::time::Duration::from_secs(1),
             "the second RPC after a silent path death took {second_elapsed:?}, over the {RPC_TIMEOUT:?} rpc budget"
         );
+    }
+
+    /// Only failing to open the stream is safe to retry: once frame writing
+    /// starts, the peer may already have received and acted on the request.
+    #[test]
+    fn only_an_open_stream_failure_is_undelivered() {
+        let stages = [
+            (AttemptStage::OpenStream, false),
+            (AttemptStage::WriteRequest, true),
+            (AttemptStage::FinishRequest, true),
+            (AttemptStage::ReadReply, true),
+        ];
+        for (stage, expected) in stages {
+            let failure = attempt_failure(stage, "test failure".to_owned());
+            assert_eq!(
+                failure.delivered, expected,
+                "stage {stage:?} must have delivered={expected}"
+            );
+        }
     }
 }

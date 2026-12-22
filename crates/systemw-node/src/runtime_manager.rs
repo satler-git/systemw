@@ -171,6 +171,9 @@ impl Node {
                 }
             }
         }
+        // Serialize with an in-flight non-resident invocation: deleting the
+        // rows under a live guest would break the single-execution guarantee.
+        self.wait_for_invocation_drain(instance_id).await?;
         self.stop_extension_triggers(instance_id);
         self.with_store(|store| store.delete_instance(instance_id))?;
         self.stopped
@@ -222,11 +225,39 @@ impl Node {
                 task.abort();
             }
         }
+        // Wait for an in-flight non-resident invocation (serialized per
+        // instance) to finish before reporting the stop complete.
+        self.wait_for_invocation_drain(instance_id).await?;
         self.alarm_backoff
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(instance_id);
         self.drop_checkpoint_health(instance_id);
+        Ok(())
+    }
+
+    /// Waits for any in-flight invocation of `instance_id` to release the
+    /// per-instance invocation lock, bounded by the invocation/drain timeouts.
+    async fn wait_for_invocation_drain(&self, instance_id: &InstanceId) -> Result<(), NodeError> {
+        let lock = {
+            let mut locks = self
+                .instance_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                locks
+                    .entry(instance_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let config = self.runtime.config();
+        let wait = config.invocation_timeout.max(config.drain_timeout) + Duration::from_secs(2);
+        let guard = tokio::time::timeout(wait, lock.lock()).await.map_err(|_| {
+            NodeError::Conflict(format!(
+                "instance `{instance_id}` has an in-flight invocation that did not drain"
+            ))
+        })?;
+        drop(guard);
         Ok(())
     }
 
@@ -529,11 +560,8 @@ fn cron_item_matches(kind: CronKind, item: &str, value: u32, min: u32, max: u32)
         None => (item, None),
     };
     let normalize = |v: u32| -> Option<u32> {
-        let v = if matches!(kind, CronKind::DayOfWeek) && v == 7 {
-            0
-        } else {
-            v
-        };
+        // Day-of-week accepts Sunday as both 0 and 7; keep 7 as-is so ranges
+        // like `5-7` span Friday..Sunday instead of collapsing to `5..0`.
         (v >= min && v <= max).then_some(v)
     };
     let (start, end) = if base == "*" {
@@ -560,7 +588,12 @@ fn cron_item_matches(kind: CronKind, item: &str, value: u32, min: u32, max: u32)
         }
     };
     let step = step.unwrap_or(1);
-    value >= start && value <= end && (value - start) % step == 0
+    let in_range = |raw: u32| raw >= start && raw <= end && (raw - start) % step == 0;
+    if matches!(kind, CronKind::DayOfWeek) && value == 0 {
+        in_range(0) || in_range(7)
+    } else {
+        in_range(value)
+    }
 }
 
 fn cron_field_matches(kind: CronKind, field: &str, value: u32, min: u32, max: u32) -> bool {
@@ -591,7 +624,7 @@ pub(crate) fn cron_matches(expr: &str, tz: Tz, now_secs: i64) -> bool {
         return false;
     }
     let dom_match = cron_field_matches(CronKind::DayOfMonth, fields[2], day, 1, 31);
-    let dow_match = cron_field_matches(CronKind::DayOfWeek, fields[4], weekday, 0, 6);
+    let dow_match = cron_field_matches(CronKind::DayOfWeek, fields[4], weekday, 0, 7);
     let dom_restricted = fields[2] != "*";
     let dow_restricted = fields[4] != "*";
     if dom_restricted && dow_restricted {
@@ -632,6 +665,39 @@ mod tests {
     }
 
     #[test]
+    fn cron_day_of_week_treats_sunday_as_both_zero_and_seven() {
+        let utc = Tz::UTC;
+        let at = |day: u32| {
+            Utc.with_ymd_and_hms(2026, 12, day, 0, 0, 0)
+                .single()
+                .unwrap()
+                .timestamp()
+        };
+        let sunday = at(20);
+        let monday = at(21);
+        let friday = at(25);
+        let saturday = at(26);
+
+        // 7 and 0 both mean Sunday.
+        assert!(cron_matches("0 0 * * 7", utc, sunday));
+        assert!(!cron_matches("0 0 * * 7", utc, saturday));
+        assert!(cron_matches("0 0 * * 0", utc, sunday));
+        assert!(!cron_matches("0 0 * * 0", utc, monday));
+
+        // A range ending at 7 includes Friday, Saturday, and Sunday.
+        assert!(cron_matches("0 0 * * 5-7", utc, friday));
+        assert!(cron_matches("0 0 * * 5-7", utc, saturday));
+        assert!(cron_matches("0 0 * * 5-7", utc, sunday));
+        assert!(!cron_matches("0 0 * * 5-7", utc, monday));
+
+        // 0-7 covers the whole week, and 8 is out of range.
+        for day in [sunday, monday, friday, saturday] {
+            assert!(cron_matches("0 0 * * 0-7", utc, day));
+        }
+        assert!(!cron_matches("0 0 * * 8", utc, sunday));
+    }
+
+    #[test]
     fn alarm_backoff_delay_is_exponential_clamped_and_overflow_safe() {
         let base = Duration::from_secs(2);
         let max = Duration::from_secs(300);
@@ -668,6 +734,64 @@ mod tests {
                     .with_checkpoint_policy(health_policy(Duration::from_secs(30))),
             )
             .unwrap(),
+        )
+    }
+
+    fn open_node_with_timeouts(
+        dir: &std::path::Path,
+        invocation_timeout: Duration,
+        drain_timeout: Duration,
+    ) -> Arc<Node> {
+        Arc::new(
+            Node::open(
+                NodeConfig::new(systemw_domain::NodeId::new("node-a").unwrap(), dir).with_runtime(
+                    systemw_runtime::RuntimeConfig {
+                        invocation_timeout,
+                        drain_timeout,
+                        ..systemw_runtime::RuntimeConfig::default()
+                    },
+                ),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn store_instance(node: &Node, id: &InstanceId) {
+        let app_id = systemw_domain::AppId::parse("missing-app").unwrap();
+        node.with_store(|store| {
+            store.upsert_app_revision(&systemw_store::AppRevisionRecord {
+                app_id: app_id.clone(),
+                revision_id: "sha256:missing".to_owned(),
+                manifest_toml: "[app]\nid = \"missing-app\"\nwasm = \"missing.wasm\"\n".to_owned(),
+                wasm_path: "missing.wasm".to_owned(),
+                wasm_digest: "sha256:missing".to_owned(),
+                assets_digest: None,
+                created_at_micros: 0,
+            })
+        })
+        .unwrap();
+        node.with_store(|store| {
+            store.upsert_instance(&systemw_store::InstanceRecord {
+                instance_id: id.clone(),
+                app_id,
+                app_revision_id: None,
+                manifest_toml: format!("[instance]\nid = \"{id}\"\napp = \"missing-app\"\n"),
+                consistency: systemw_domain::ConsistencyPolicy::BoundedLease,
+                applied_at_micros: 0,
+            })
+        })
+        .unwrap();
+    }
+
+    fn instance_lock(node: &Node, id: &InstanceId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = node
+            .instance_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
 
@@ -742,5 +866,61 @@ mod tests {
         assert_eq!(warn_logs(&node, &id), 0);
         // The stale slot is pruned from the process-wide registry.
         assert!(systemw_runtime::kv::checkpoint_health(health_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_instance_waits_for_an_in_flight_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open_checkpoint_node(dir.path());
+        let id = InstanceId::parse("busy").unwrap();
+        store_instance(&node, &id);
+        let lock = instance_lock(&node, &id);
+        let guard = lock.lock().await;
+
+        let stop_node = Arc::clone(&node);
+        let stop_id = id.clone();
+        let stop = tokio::spawn(async move { stop_node.stop_instance(&stop_id).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !stop.is_finished(),
+            "stop_instance returned while an invocation lock was held"
+        );
+
+        drop(guard);
+        stop.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_instance_refuses_to_purge_while_an_invocation_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        // The drain wait is max(invocation_timeout, drain_timeout) + 2 s, so
+        // keep the configured timeouts minimal to exercise the timeout branch.
+        let node = open_node_with_timeouts(
+            dir.path(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        let id = InstanceId::parse("busy").unwrap();
+        store_instance(&node, &id);
+        node.stop_instance(&id).await.unwrap();
+        let lock = instance_lock(&node, &id);
+        let guard = lock.lock().await;
+
+        let err = node.remove_instance(&id).await.unwrap_err();
+        assert!(matches!(err, NodeError::Conflict(_)), "{err:?}");
+        assert!(
+            node.with_store(|store| store.load_instance(&id))
+                .unwrap()
+                .is_some(),
+            "a timed-out remove must not purge the stored instance"
+        );
+
+        drop(guard);
+        node.remove_instance(&id).await.unwrap();
+        assert!(
+            node.with_store(|store| store.load_instance(&id))
+                .unwrap()
+                .is_none()
+        );
     }
 }

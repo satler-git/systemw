@@ -17,8 +17,8 @@ use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Raft, ReadPolicy, ServerState};
 use serde::{Deserialize, Serialize};
 use systemw_domain::{
-    ActiveMembership, AlarmUpdate, CommittedControl, ControlState, Epoch, InstanceId, KvDelta,
-    NodeId, UnixMicros,
+    ActiveMembership, AlarmUpdate, CommittedControl, ControlState, Epoch, HandoffStage, InstanceId,
+    KvDelta, NodeId, UnixMicros,
 };
 use tokio::sync::Semaphore;
 
@@ -42,6 +42,14 @@ use crate::{ClusterError, ControlPlane};
 /// stream error.
 const STREAM_OVERLOAD_CODE: u32 = 11;
 
+/// QUIC application error code used to reset a stream whose request or reply
+/// exceeded the bounded stream I/O timeout.
+const STREAM_TIMEOUT_CODE: u32 = 12;
+
+/// Maximum number of leader-hint redirects `join` follows before treating the
+/// hint as unusable and falling back to a timed retry.
+const MAX_JOIN_HINT_ATTEMPTS: u32 = 8;
+
 /// Default cap on concurrent inbound cluster connections (see
 /// [`ClusterConfig::max_connections`]).
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
@@ -49,6 +57,96 @@ const DEFAULT_MAX_CONNECTIONS: usize = 256;
 /// Default cap on concurrently served bi-directional streams (see
 /// [`ClusterConfig::max_streams`]).
 const DEFAULT_MAX_STREAMS: usize = 1024;
+
+/// What `join` should do after one failed RPC attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum JoinAttemptOutcome {
+    /// Follow the leader hint named by the peer.
+    FollowHint(NodeId),
+    /// Retry the same target after a bounded backoff.
+    Retry,
+    /// Stop and report the failure.
+    GiveUp,
+}
+
+/// Decides how `join` proceeds after a failed attempt.
+///
+/// The deadline is checked first so a leader hint can never keep the loop
+/// spinning past `join_timeout` (for example when two nodes point at each
+/// other). Hint-following is also bounded independently of the deadline.
+fn join_attempt_outcome(
+    leader: &NodeId,
+    hint: Option<&str>,
+    hints_followed: u32,
+    deadline_passed: bool,
+) -> JoinAttemptOutcome {
+    if deadline_passed {
+        return JoinAttemptOutcome::GiveUp;
+    }
+    if hints_followed >= MAX_JOIN_HINT_ATTEMPTS {
+        return JoinAttemptOutcome::Retry;
+    }
+    match hint
+        .and_then(|id| NodeId::new(id).ok())
+        .filter(|next| next != leader)
+    {
+        Some(next) => JoinAttemptOutcome::FollowHint(next),
+        None => JoinAttemptOutcome::Retry,
+    }
+}
+
+/// Validates an inbound `Activate` RPC against the linearizable control state.
+///
+/// The caller-supplied `committed` payload must be exactly the committed state
+/// this node read, so a peer cannot start an instance at a forged epoch or
+/// owner. A graceful handoff activation must target the committed handoff
+/// target at the `Committed` stage; a non-handoff activation must be for the
+/// committed owner with no handoff in progress.
+fn validate_activate(
+    state: &ControlState,
+    node_id: &NodeId,
+    committed: &CommittedControl,
+    from_handoff: bool,
+) -> Result<(), String> {
+    if *committed != *state.committed() {
+        return Err(
+            "Activate committed payload does not match the committed control state".to_owned(),
+        );
+    }
+    if from_handoff {
+        let Some(handoff) = state.handoff() else {
+            return Err(
+                "Activate from_handoff requires a committed handoff in progress".to_owned(),
+            );
+        };
+        if handoff.stage != HandoffStage::Committed {
+            return Err(format!(
+                "Activate from_handoff requires a Committed handoff, got {:?}",
+                handoff.stage
+            ));
+        }
+        if handoff.to != *node_id {
+            return Err(format!(
+                "Activate from_handoff must target the handoff target `{}`",
+                handoff.to
+            ));
+        }
+    } else {
+        if state.handoff().is_some() {
+            return Err(
+                "Activate without from_handoff is not allowed while a handoff is in progress"
+                    .to_owned(),
+            );
+        }
+        if state.committed().owner != *node_id {
+            return Err(format!(
+                "Activate without from_handoff must be for the committed owner `{}`",
+                state.committed().owner
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Configuration for one cluster node.
 #[derive(Debug, Clone)]
@@ -902,6 +1000,13 @@ impl ClusterNode {
                 "peer `{node_id}` is already bound to a different endpoint id"
             )));
         }
+        if let Some(existing_node) = self.transport.peers.node_for_endpoint(&parsed)
+            && existing_node != *node_id
+        {
+            return Err(ClusterError::InvalidState(format!(
+                "endpoint id `{endpoint_id}` is already bound to node `{existing_node}`"
+            )));
+        }
         self.register_peer(node_id, endpoint_id, direct_addrs)
     }
 
@@ -1307,14 +1412,22 @@ impl ClusterNode {
             if peer_id == self.node_id || peer_id == request.node_id {
                 continue;
             }
-            let _ = self
+            if let Err(error) = self
                 .transport
                 .call::<_, ()>(
                     &peer_id,
                     ALPN_CONTROL,
                     &ControlRequest::RegisterPeer(request.clone()),
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    peer = %peer_id,
+                    node = %request.node_id,
+                    error = %error.message,
+                    "failed to propagate new peer registration"
+                );
+            }
         }
         Ok(())
     }
@@ -1428,6 +1541,7 @@ impl ClusterNode {
         // follow that hint instead of retrying a node that can never serve the
         // join -- otherwise the restart blocks for the whole `join_timeout`.
         let mut leader = leader.clone();
+        let mut hints_followed: u32 = 0;
         let response: JoinResponse = loop {
             attempts += 1;
             match self
@@ -1443,37 +1557,42 @@ impl ClusterNode {
             {
                 Ok(response) => break response,
                 Err(error) => {
-                    if let Some(next) = error
-                        .not_leader
-                        .as_deref()
-                        .and_then(|id| NodeId::new(id).ok())
-                        .filter(|next| *next != leader)
-                    {
-                        tracing::info!(
-                            previous = %leader,
-                            next = %next,
-                            attempt = attempts,
-                            "join target is not the leader; following the leader hint"
-                        );
-                        leader = next;
-                        // Bounded backoff so two nodes that disagree about who
-                        // leads cannot make this loop spin.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
+                    let deadline_passed = tokio::time::Instant::now() >= deadline;
+                    match join_attempt_outcome(
+                        &leader,
+                        error.not_leader.as_deref(),
+                        hints_followed,
+                        deadline_passed,
+                    ) {
+                        JoinAttemptOutcome::FollowHint(next) => {
+                            hints_followed += 1;
+                            tracing::info!(
+                                previous = %leader,
+                                next = %next,
+                                attempt = attempts,
+                                "join target is not the leader; following the leader hint"
+                            );
+                            leader = next;
+                            // Bounded backoff so two nodes that disagree about
+                            // who leads cannot make this loop spin.
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        JoinAttemptOutcome::GiveUp => {
+                            return Err(ClusterError::Unavailable(format!(
+                                "join with `{leader}` failed after {attempts} attempts within {:?}: {}",
+                                self.config.join_timeout, error.message
+                            )));
+                        }
+                        JoinAttemptOutcome::Retry => {
+                            tracing::warn!(
+                                leader = %leader,
+                                attempt = attempts,
+                                error = %error.message,
+                                "cluster join attempt failed; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(ClusterError::Unavailable(format!(
-                            "join with `{leader}` failed after {attempts} attempts within {:?}: {}",
-                            self.config.join_timeout, error.message
-                        )));
-                    }
-                    tracing::warn!(
-                        leader = %leader,
-                        attempt = attempts,
-                        error = %error.message,
-                        "cluster join attempt failed; retrying"
-                    );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
         };
@@ -1556,7 +1675,7 @@ impl ClusterNode {
             if candidate == source || !active.contains(&candidate) {
                 continue;
             }
-            let readiness: HostReadiness = self
+            let readiness: HostReadiness = match self
                 .transport
                 .call(
                     &candidate,
@@ -1569,7 +1688,15 @@ impl ClusterNode {
                     },
                 )
                 .await
-                .map_err(ClusterError::from)?;
+            {
+                Ok(readiness) => readiness,
+                Err(error) => {
+                    // One unreachable candidate must not abort the whole
+                    // handoff; keep looking for a healthy one.
+                    last_reason = error.message;
+                    continue;
+                }
+            };
             match readiness {
                 HostReadiness::Ready => {
                     chosen = Some(candidate);
@@ -1751,7 +1878,9 @@ impl ClusterNode {
             )
             .await
             .map_err(ClusterError::from)?;
-        self.activate_forced_owner(instance, &committed).await?;
+        // The leader already activates the new owner as part of its local
+        // force-release. Doing it again here would double-activate the new
+        // owner (and fail when this follower is not that owner).
         Ok(committed)
     }
 
@@ -2643,15 +2772,28 @@ async fn serve_control(
         let remote = remote.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let reply = match read_frame(&mut recv).await {
-                Ok(bytes) => match bincode::deserialize::<ControlRequest>(&bytes) {
+            let timeout = node.config.rpc_timeout;
+            let reply = match tokio::time::timeout(timeout, read_frame(&mut recv)).await {
+                Err(_) => {
+                    let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                    let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                    return;
+                }
+                Ok(Err(error)) => WireReply::Err(format!("read control request: {error}")),
+                Ok(Ok(bytes)) => match bincode::deserialize::<ControlRequest>(&bytes) {
                     Ok(request) => dispatch_control(&node, &remote, request).await,
                     Err(error) => WireReply::Err(format!("decode control request: {error}")),
                 },
-                Err(error) => WireReply::Err(format!("read control request: {error}")),
             };
             if let Ok(bytes) = bincode::serialize(&reply) {
-                let _ = write_frame(&mut send, &bytes).await;
+                match tokio::time::timeout(timeout, write_frame(&mut send, &bytes)).await {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                        let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                        return;
+                    }
+                }
             }
             let _ = send.finish();
         });
@@ -2678,15 +2820,28 @@ async fn serve_state(
         let remote = remote.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let reply = match read_frame(&mut recv).await {
-                Ok(bytes) => match bincode::deserialize::<StateRequest>(&bytes) {
+            let timeout = node.config.rpc_timeout;
+            let reply = match tokio::time::timeout(timeout, read_frame(&mut recv)).await {
+                Err(_) => {
+                    let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                    let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                    return;
+                }
+                Ok(Err(error)) => WireReply::Err(format!("read state request: {error}")),
+                Ok(Ok(bytes)) => match bincode::deserialize::<StateRequest>(&bytes) {
                     Ok(request) => dispatch_state(&node, &remote, request).await,
                     Err(error) => WireReply::Err(format!("decode state request: {error}")),
                 },
-                Err(error) => WireReply::Err(format!("read state request: {error}")),
             };
             if let Ok(bytes) = bincode::serialize(&reply) {
-                let _ = write_frame(&mut send, &bytes).await;
+                match tokio::time::timeout(timeout, write_frame(&mut send, &bytes)).await {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                        let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                        return;
+                    }
+                }
             }
             let _ = send.finish();
         });
@@ -2708,18 +2863,31 @@ async fn serve_http(node: Arc<ClusterNode>, connection: iroh::endpoint::Connecti
         let node = Arc::clone(&node);
         tokio::spawn(async move {
             let _permit = permit;
-            let reply = match read_frame(&mut recv).await {
-                Ok(bytes) => match bincode::deserialize::<ProxyRequest>(&bytes) {
+            let timeout = node.config.rpc_timeout;
+            let reply = match tokio::time::timeout(timeout, read_frame(&mut recv)).await {
+                Err(_) => {
+                    let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                    let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                    return;
+                }
+                Ok(Err(error)) => WireReply::Err(format!("read proxy request: {error}")),
+                Ok(Ok(bytes)) => match bincode::deserialize::<ProxyRequest>(&bytes) {
                     Ok(request) => match dispatch_proxy(&node, request).await {
                         Ok(result) => ok_reply(&result),
                         Err(error) => WireReply::Err(error.to_string()),
                     },
                     Err(error) => WireReply::Err(format!("decode proxy request: {error}")),
                 },
-                Err(error) => WireReply::Err(format!("read proxy request: {error}")),
             };
             if let Ok(bytes) = bincode::serialize(&reply) {
-                let _ = write_frame(&mut send, &bytes).await;
+                match tokio::time::timeout(timeout, write_frame(&mut send, &bytes)).await {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        let _ = send.reset(STREAM_TIMEOUT_CODE.into());
+                        let _ = recv.stop(STREAM_TIMEOUT_CODE.into());
+                        return;
+                    }
+                }
             }
             let _ = send.finish();
         });
@@ -2913,6 +3081,11 @@ async fn dispatch_control(
                             "Activate must come from the handoff source or target, the committed owner, or the current leader"
                                 .to_owned(),
                         );
+                    }
+                    if let Err(error) =
+                        validate_activate(&state, &node.node_id, &committed, from_handoff)
+                    {
+                        return WireReply::Err(error);
                     }
                 }
                 Ok(None) => {
@@ -3141,8 +3314,13 @@ async fn dispatch_control(
             }
         }
         ControlRequest::RegisterPeer(request) => {
-            if !node.raft.is_leader() {
-                return WireReply::NotLeader(node.raft.current_leader().await);
+            let leader = node.raft.current_leader().await;
+            // The leader propagates a newly joined peer to every member. A
+            // follower must accept that registration from its current Raft
+            // leader (or the leader itself), and reject other callers.
+            let allowed = node.raft.is_leader() || leader.as_deref() == Some(remote.as_str());
+            if !allowed {
+                return WireReply::NotLeader(leader);
             }
             match node.register_peer_compatible(
                 &request.node_id,
@@ -3289,5 +3467,154 @@ mod admission_tests {
             log_capacity_rejection(&counter, "stream");
             assert_eq!(counter.load(Ordering::Relaxed), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod join_hint_tests {
+    use super::*;
+
+    fn node(name: &str) -> NodeId {
+        NodeId::new(name).unwrap()
+    }
+
+    #[test]
+    fn join_follows_a_valid_leader_hint_within_the_budget() {
+        let leader = node("node-b");
+        assert_eq!(
+            join_attempt_outcome(&leader, Some("node-a"), 0, false),
+            JoinAttemptOutcome::FollowHint(node("node-a"))
+        );
+    }
+
+    #[test]
+    fn join_gives_up_at_the_deadline_even_when_a_hint_is_present() {
+        let leader = node("node-b");
+        assert_eq!(
+            join_attempt_outcome(&leader, Some("node-a"), 0, true),
+            JoinAttemptOutcome::GiveUp
+        );
+    }
+
+    #[test]
+    fn join_stops_following_hints_after_the_attempt_budget() {
+        let leader = node("node-b");
+        assert_eq!(
+            join_attempt_outcome(&leader, Some("node-a"), MAX_JOIN_HINT_ATTEMPTS, false),
+            JoinAttemptOutcome::Retry
+        );
+    }
+
+    #[test]
+    fn join_ignores_a_self_hint_or_unparseable_hint() {
+        let leader = node("node-b");
+        assert_eq!(
+            join_attempt_outcome(&leader, Some("node-b"), 0, false),
+            JoinAttemptOutcome::Retry
+        );
+        assert_eq!(
+            join_attempt_outcome(&leader, Some("not a valid node id"), 0, false),
+            JoinAttemptOutcome::Retry
+        );
+        assert_eq!(
+            join_attempt_outcome(&leader, None, 0, false),
+            JoinAttemptOutcome::Retry
+        );
+    }
+}
+
+#[cfg(test)]
+mod activate_validation_tests {
+    use super::*;
+
+    fn node(name: &str) -> NodeId {
+        NodeId::new(name).unwrap()
+    }
+
+    fn active() -> ActiveMembership {
+        ActiveMembership::new([node("node-a"), node("node-b")]).unwrap()
+    }
+
+    /// A state with a handoff from node-a to node-b driven to `Committed`.
+    fn committed_handoff_state() -> (ControlState, CommittedControl) {
+        let a = node("node-a");
+        let b = node("node-b");
+        let active = active();
+        let mut state = ControlState::new(a.clone(), UnixMicros::new(1_000));
+        let observed = state.committed().clone();
+        state
+            .begin_handoff(&a, &b, &active, &observed, UnixMicros::new(10))
+            .unwrap();
+        state.finish_drain(&a).unwrap();
+        state.stage_bundle(&b).unwrap();
+        let committed = state
+            .commit_handoff(&active, &observed, UnixMicros::new(20), 1_000)
+            .unwrap();
+        (state, committed)
+    }
+
+    #[test]
+    fn activate_accepts_the_exact_committed_state_for_the_owner() {
+        let state = ControlState::new(node("node-a"), UnixMicros::new(1_000));
+        let committed = state.committed().clone();
+        assert!(validate_activate(&state, &node("node-a"), &committed, false).is_ok());
+    }
+
+    #[test]
+    fn activate_rejects_a_forged_committed_payload() {
+        let state = ControlState::new(node("node-a"), UnixMicros::new(1_000));
+        let forged = CommittedControl {
+            owner: node("node-b"),
+            epoch: Epoch::new(2).unwrap(),
+            lease_until: UnixMicros::new(9_999),
+        };
+        let error = validate_activate(&state, &node("node-b"), &forged, false)
+            .expect_err("a payload that differs from the committed state must be rejected");
+        assert!(error.contains("does not match"), "got: {error}");
+    }
+
+    #[test]
+    fn activate_from_handoff_accepts_only_the_committed_target() {
+        let (state, committed) = committed_handoff_state();
+        assert!(validate_activate(&state, &node("node-b"), &committed, true).is_ok());
+        // The source is not the handoff target, even though it is authorized
+        // to talk about the handoff.
+        let error = validate_activate(&state, &node("node-a"), &committed, true)
+            .expect_err("from_handoff must target the handoff target");
+        assert!(error.contains("handoff target"), "got: {error}");
+    }
+
+    #[test]
+    fn activate_from_handoff_rejects_a_pre_commit_handoff() {
+        let a = node("node-a");
+        let b = node("node-b");
+        let active = active();
+        let mut state = ControlState::new(a.clone(), UnixMicros::new(1_000));
+        let observed = state.committed().clone();
+        state
+            .begin_handoff(&a, &b, &active, &observed, UnixMicros::new(10))
+            .unwrap();
+        state.finish_drain(&a).unwrap();
+        state.stage_bundle(&b).unwrap();
+        let error = validate_activate(&state, &b, &observed, true)
+            .expect_err("a Staged handoff must not activate");
+        assert!(error.contains("Committed handoff"), "got: {error}");
+    }
+
+    #[test]
+    fn activate_without_from_handoff_is_rejected_while_a_handoff_is_active() {
+        let (state, committed) = committed_handoff_state();
+        let error = validate_activate(&state, &node("node-b"), &committed, false)
+            .expect_err("a handoff must be activated as from_handoff");
+        assert!(error.contains("handoff is in progress"), "got: {error}");
+    }
+
+    #[test]
+    fn activate_without_from_handoff_rejects_a_non_owner() {
+        let state = ControlState::new(node("node-a"), UnixMicros::new(1_000));
+        let committed = state.committed().clone();
+        let error = validate_activate(&state, &node("node-b"), &committed, false)
+            .expect_err("only the committed owner may activate without a handoff");
+        assert!(error.contains("committed owner"), "got: {error}");
     }
 }

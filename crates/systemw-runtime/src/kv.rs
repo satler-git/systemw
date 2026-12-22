@@ -195,11 +195,16 @@ pub fn unregister_checkpoint_health(id: KvCheckpointHealthId) {
         .remove(&id.0);
 }
 
-fn now_micros() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+/// Converts a wall-clock reading to Unix microseconds, failing closed
+/// (`i64::MAX`) when the clock is unreadable.
+fn now_micros_at(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+        .unwrap_or(i64::MAX)
+}
+
+fn now_micros() -> i64 {
+    now_micros_at(SystemTime::now())
 }
 
 fn duration_micros(duration: Duration) -> i64 {
@@ -297,6 +302,7 @@ pub struct KeyPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvCheckpoint {
     generation: u64,
+    rollback_seq: u64,
     delta: KvDelta,
 }
 
@@ -324,6 +330,9 @@ pub struct KvBuffer {
     /// Incremented on every effective mutation/rollback/commit to invalidate
     /// outstanding checkpoint tokens.
     generation: u64,
+    /// Incremented on every rollback so a checkpoint commit can tell a
+    /// discarded staging from a concurrent delete of a staged-only key.
+    rollback_seq: u64,
 }
 
 impl KvBuffer {
@@ -363,6 +372,7 @@ impl KvBuffer {
             limits,
             health,
             generation: 0,
+            rollback_seq: 0,
         })
     }
 
@@ -514,6 +524,7 @@ impl KvBuffer {
         );
         KvCheckpoint {
             generation: self.generation,
+            rollback_seq: self.rollback_seq,
             delta,
         }
     }
@@ -549,10 +560,54 @@ impl KvBuffer {
         Ok(checkpoint.delta.clone())
     }
 
+    /// Commits the exact delta of `checkpoint` into the committed map while
+    /// preserving mutations that arrived after the snapshot (including a
+    /// rollback). Used by the host checkpoint path so the durable store and
+    /// the in-memory committed state cannot diverge when guest tasks mutate
+    /// KV while `persist()` is pending.
+    pub fn commit_checkpoint_preserving_concurrent(
+        &mut self,
+        checkpoint: &KvCheckpoint,
+    ) -> KvDelta {
+        checkpoint.delta.apply_to(&mut self.committed);
+        let rolled_back = checkpoint.rollback_seq != self.rollback_seq;
+        if !rolled_back {
+            for mutation in &checkpoint.delta.mutations {
+                match mutation {
+                    KvMutation::Put { key, value } => match self.staged.get(key) {
+                        Some(Some(current)) if current == value => {
+                            self.staged.remove(key);
+                        }
+                        None => {
+                            // A staged-only put was deleted while persisting:
+                            // keep the delete relative to the committed value.
+                            self.staged.insert(key.clone(), None);
+                        }
+                        _ => {}
+                    },
+                    KvMutation::Delete { key } => {
+                        if matches!(self.staged.get(key), Some(None)) {
+                            self.staged.remove(key);
+                        }
+                    }
+                }
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(health) = &self.health {
+            health.record_checkpoint(now_micros());
+            for _ in 0..self.staged.len() {
+                health.record_write();
+            }
+        }
+        checkpoint.delta.clone()
+    }
+
     /// Discards all pending mutations and invalidates outstanding tokens.
     pub fn rollback(&mut self) {
         self.staged.clear();
         self.generation = self.generation.wrapping_add(1);
+        self.rollback_seq = self.rollback_seq.wrapping_add(1);
         if let Some(health) = &self.health {
             // Rolled-back writes are gone; they are no longer "forgotten".
             health.record_checkpoint(now_micros());
@@ -888,5 +943,63 @@ mod tests {
         .unwrap();
         kv.set("a", b"1".to_vec()).unwrap();
         kv.rollback();
+    }
+
+    #[test]
+    fn clock_failure_fails_closed() {
+        let before_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("platform clock supports pre-epoch time");
+        assert_eq!(now_micros_at(before_epoch), i64::MAX);
+    }
+
+    #[test]
+    fn checkpoint_commit_preserves_concurrent_mutations_without_diverging() {
+        let mut kv = buffer();
+        kv.set("a", b"new".to_vec()).unwrap();
+        kv.delete("b").unwrap();
+        let checkpoint = kv.snapshot_checkpoint();
+
+        // Another guest task mutates while persist() is pending.
+        kv.set("a", b"newer".to_vec()).unwrap();
+        kv.set("c", b"cee".to_vec()).unwrap();
+        let delta = kv.commit_checkpoint_preserving_concurrent(&checkpoint);
+        assert_eq!(&delta, checkpoint.delta());
+
+        // Committed state equals exactly what the sink persisted.
+        assert_eq!(kv.committed_snapshot().get("a").unwrap(), b"new");
+        assert!(!kv.committed_snapshot().contains_key("b"));
+        assert!(!kv.committed_snapshot().contains_key("c"));
+        // The concurrent writes remain pending and visible.
+        assert_eq!(kv.get("a").unwrap(), Some(b"newer".as_slice()));
+        assert_eq!(kv.get("c").unwrap(), Some(b"cee".as_slice()));
+        assert_eq!(kv.pending_len(), 2);
+        let next = kv.snapshot_checkpoint();
+        assert_eq!(next.delta().len(), 2);
+    }
+
+    #[test]
+    fn checkpoint_commit_keeps_post_rollback_and_staged_delete_mutations() {
+        // Rollback during persist: durable snapshot still commits, and a
+        // post-rollback write stays pending.
+        let mut kv = buffer();
+        kv.set("a", b"new".to_vec()).unwrap();
+        let checkpoint = kv.snapshot_checkpoint();
+        kv.rollback();
+        kv.set("c", b"cee".to_vec()).unwrap();
+        kv.commit_checkpoint_preserving_concurrent(&checkpoint);
+        assert_eq!(kv.committed_snapshot().get("a").unwrap(), b"new");
+        assert_eq!(kv.get("a").unwrap(), Some(b"new".as_slice()));
+        assert_eq!(kv.get("c").unwrap(), Some(b"cee".as_slice()));
+
+        // Deleting a staged-only key during persist survives the commit.
+        let mut kv = buffer();
+        kv.set("d", b"v".to_vec()).unwrap();
+        let checkpoint = kv.snapshot_checkpoint();
+        kv.delete("d").unwrap();
+        kv.commit_checkpoint_preserving_concurrent(&checkpoint);
+        assert_eq!(kv.committed_snapshot().get("d").unwrap(), b"v");
+        assert_eq!(kv.get("d").unwrap(), None);
+        assert!(kv.has_pending());
     }
 }

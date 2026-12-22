@@ -40,9 +40,8 @@ const FAMILY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 /// trusted: accepting up to 3600s would skip refresh for almost an hour and
 /// surface as a sustained 401 stream.
 ///
-/// Scope: this bound is applied where the raw `expires_in` JSON field is read
-/// here. The proactive refresh path stores the lifetime parsed by
-/// `harmion-client` without re-checking this constant.
+/// The same bound is applied to the `expires_in` returned by the proactive
+/// refresh path before the rotated tokens are stored.
 const MAX_ACCESS_TTL_SECONDS: i64 = 10 * 60;
 /// Delay before retrying a refresh whose response may have been lost.
 const REFRESH_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -475,8 +474,8 @@ impl HarmionManager {
         let expires_in = response
             .get("expires_in")
             .and_then(serde_json::Value::as_i64)
-            .filter(|seconds| (1..=MAX_ACCESS_TTL_SECONDS).contains(seconds))
             .ok_or(ManagerError::InvalidResponse)?;
+        let expires_in = validate_access_ttl_seconds(expires_in)?;
         let scope = response
             .get("scope")
             .and_then(serde_json::Value::as_str)
@@ -803,13 +802,14 @@ impl HarmionManager {
                 }
             }
         };
+        let expires_in = validate_access_ttl_seconds(tokens.expires_in)?;
         let now = self.now();
         let refreshed = StoredCredentials {
             connection_fingerprint: credentials.connection_fingerprint.clone(),
             client_id: credentials.client_id.clone(),
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
-            expires_at_micros: now.saturating_add(tokens.expires_in.saturating_mul(1_000_000)),
+            expires_at_micros: now.saturating_add(expires_in.saturating_mul(1_000_000)),
             scope: tokens.scope,
             authorized_at_micros: credentials.authorized_at_micros,
             family_expires_at_micros: credentials.family_expires_at_micros,
@@ -1041,6 +1041,16 @@ fn hex32_field(value: &serde_json::Value, field: &str) -> Result<String, Manager
         .ok_or(ManagerError::InvalidResponse)?;
     harmion_client::protocol::unhex::<32>(text).map_err(|_| ManagerError::InvalidResponse)?;
     Ok(text.to_owned())
+}
+
+/// Enforces the documented access-token lifetime ceiling on every
+/// `expires_in` value before it is converted into a stored expiry.
+fn validate_access_ttl_seconds(seconds: i64) -> Result<i64, ManagerError> {
+    if (1..=MAX_ACCESS_TTL_SECONDS).contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(ManagerError::InvalidResponse)
+    }
 }
 
 fn is_uncertain_refresh_error(error: &HarmionError) -> bool {
@@ -1290,5 +1300,18 @@ mod tests {
             stored.fingerprint
         );
         assert!(store.get(SECRET_TOKENS).unwrap().is_some());
+    }
+
+    #[test]
+    fn access_token_ttl_is_bounded_for_connect_and_refresh() {
+        assert_eq!(validate_access_ttl_seconds(1), Ok(1));
+        assert_eq!(validate_access_ttl_seconds(MAX_ACCESS_TTL_SECONDS), Ok(600));
+        for invalid in [0, -1, MAX_ACCESS_TTL_SECONDS + 1, 3600, i64::MAX] {
+            assert_eq!(
+                validate_access_ttl_seconds(invalid),
+                Err(ManagerError::InvalidResponse),
+                "expires_in {invalid} must be rejected"
+            );
+        }
     }
 }

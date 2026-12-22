@@ -138,8 +138,19 @@ impl AlarmBuffer {
     /// the KV checkpoint first.
     pub fn commit_checkpoint(&mut self) -> Option<AlarmUpdate> {
         let update = self.pending_update()?;
+        self.commit_persisted(Some(update))
+    }
+
+    /// Applies the exact update that was persisted for a checkpoint, ending
+    /// the firing context, without recomputing it from current pending state.
+    /// A newer staged change made while the checkpoint was being persisted is
+    /// preserved for the next checkpoint.
+    pub fn commit_persisted(&mut self, update: Option<AlarmUpdate>) -> Option<AlarmUpdate> {
+        let update = update?;
         self.committed = update.apply();
-        self.staged = None;
+        if self.staged == Some(update) {
+            self.staged = None;
+        }
         self.firing = None;
         Some(update)
     }
@@ -258,5 +269,33 @@ mod tests {
         alarm.rollback();
         assert_eq!(alarm.committed(), None);
         assert_eq!(alarm.get(), None);
+    }
+
+    #[test]
+    fn commit_persisted_applies_the_exact_update_and_preserves_newer_staged() {
+        let mut alarm = AlarmBuffer::default();
+        alarm.set(at(42), at(1)).unwrap();
+        let persisted = alarm.pending_update();
+        // A concurrent guest task replaces the staged alarm during persist.
+        alarm.set(at(99), at(1)).unwrap();
+        assert_eq!(
+            alarm.commit_persisted(persisted),
+            Some(AlarmUpdate::Set(at(42)))
+        );
+        assert_eq!(alarm.committed(), Some(at(42)));
+        assert_eq!(alarm.get(), Some(at(99)));
+        assert_eq!(alarm.pending_update(), Some(AlarmUpdate::Set(at(99))));
+
+        // Consuming a fired reservation while a new alarm is staged keeps the
+        // newer staged value and ends the firing context.
+        let mut alarm = AlarmBuffer::new(Some(at(42)));
+        alarm.begin_firing(at(42)).unwrap();
+        let persisted = alarm.pending_update();
+        alarm.set(at(100), at(50)).unwrap();
+        assert_eq!(alarm.commit_persisted(persisted), Some(AlarmUpdate::Clear));
+        assert_eq!(alarm.committed(), None);
+        assert_eq!(alarm.get(), Some(at(100)));
+        assert!(!alarm.is_firing());
+        assert_eq!(alarm.pending_update(), Some(AlarmUpdate::Set(at(100))));
     }
 }

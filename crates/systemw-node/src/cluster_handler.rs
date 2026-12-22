@@ -558,6 +558,7 @@ impl Node {
         instance: &InstanceId,
         committed: CommittedControl,
         from_handoff: bool,
+        local_recovery: bool,
     ) -> Result<(), String> {
         let cluster = self
             .cluster()
@@ -588,6 +589,43 @@ impl Node {
                 }
                 return Err(format!("staged bundle {} is missing", path.display()));
             }
+        }
+        // Defense in depth: the caller-supplied control record must match the
+        // authoritative control state, and the handoff conditions must allow
+        // this activation. A stale or forged `committed` must never be
+        // committed into the local store.
+        let state = cluster
+            .read_control_state(instance)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "instance has no control state".to_owned())?;
+        if state.committed() != &committed {
+            return Err(format!(
+                "control state committed {:?} does not match supplied {:?}",
+                state.committed(),
+                committed
+            ));
+        }
+        if from_handoff {
+            let committed_handoff_to_self = state.handoff().is_some_and(|handoff| {
+                handoff.stage == systemw_domain::HandoffStage::Committed
+                    && handoff.to == self.node_id
+            });
+            // Pure local recovery after the Raft Activate commit: the handoff
+            // is already cleared but the staged bundle still has to be
+            // installed before the instance can run.
+            let already_activated = local_recovery
+                && state.handoff().is_none()
+                && state.committed().owner == self.node_id;
+            if !committed_handoff_to_self && !already_activated {
+                return Err(
+                    "activation from handoff requires a committed handoff to this node".to_owned(),
+                );
+            }
+        } else if state.handoff().is_some() || state.committed().owner != self.node_id {
+            return Err(
+                "activation without a handoff requires no handoff and local ownership".to_owned(),
+            );
         }
         // Keep the instance stopped until local state is fully installed and
         // the control-plane handoff has been cleared.
@@ -678,6 +716,8 @@ impl Node {
             gate.draining.remove(instance);
             gate.frozen.remove(instance);
             gate.unhealthy.remove(instance);
+            gate.strict_blocked.remove(instance);
+            gate.strict_resync_at.remove(instance);
             if let Some(cooldown) = handoff_cooldown {
                 if cooldown.is_zero() {
                     gate.health_handoff_cooldown_until.remove(instance);
@@ -991,6 +1031,103 @@ impl Node {
         Some(control.clone())
     }
 
+    /// Drops a local optimistic override and fences local execution after the
+    /// control plane became readable and showed that this node no longer owns
+    /// the instance (or owns an older epoch than the override).
+    pub(crate) async fn yield_optimistic_owner(
+        &self,
+        instance: &InstanceId,
+        authoritative: Option<&CommittedControl>,
+        drain_residents: bool,
+    ) {
+        let removed = self
+            .optimistic_owners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance)
+            .is_some();
+        {
+            let mut gate = self
+                .cluster_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.draining.remove(instance);
+            gate.frozen.insert(instance.clone());
+        }
+        if let Some(committed) = authoritative
+            && let Err(error) = self.with_store(|store| store.commit_control(instance, committed))
+        {
+            tracing::warn!(
+                instance = %instance,
+                error = %error,
+                "failed to persist the authoritative control state while yielding optimistic ownership"
+            );
+        }
+        self.stop_extension_triggers(instance);
+        if removed {
+            tracing::warn!(
+                instance = %instance,
+                "optimistic local ownership yielded to the control plane; local execution fenced"
+            );
+        }
+        if !drain_residents {
+            // Called from inside an invocation (which may itself be the
+            // resident task): waiting on its handle would deadlock. The gate
+            // fence stops it from starting another run after this one returns.
+            return;
+        }
+        let resident = self
+            .residents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(instance);
+        if let Some((drain, mut task)) = resident {
+            drain.store(true, std::sync::atomic::Ordering::SeqCst);
+            let wait = self.runtime.config().drain_timeout + Duration::from_secs(2);
+            if tokio::time::timeout(wait, &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Finishes a takeover attempt for an optimistic override: adopts the new
+    /// authoritative ownership when it succeeded, otherwise yields and fences.
+    async fn finish_optimistic_takeover(
+        &self,
+        instance: &InstanceId,
+        override_control: &CommittedControl,
+        authoritative: &CommittedControl,
+        takeover: Result<Option<CommittedControl>, systemw_cluster::ClusterError>,
+    ) -> bool {
+        match takeover {
+            Ok(Some(new_committed))
+                if new_committed.owner == self.node_id
+                    && new_committed.epoch >= override_control.epoch =>
+            {
+                if let Err(error) =
+                    self.with_store(|store| store.commit_control(instance, &new_committed))
+                {
+                    tracing::warn!(
+                        instance = %instance,
+                        error = %error,
+                        "failed to persist the reconciled takeover control record"
+                    );
+                }
+                self.optimistic_owners
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(instance);
+                tracing::info!(instance = %instance, "optimistic ownership advanced via Raft takeover");
+                true
+            }
+            _ => {
+                self.yield_optimistic_owner(instance, Some(authoritative), true)
+                    .await;
+                false
+            }
+        }
+    }
+
     /// Optimistic policy: start from the locally replicated latest state while
     /// isolated from the control quorum.
     async fn try_optimistic_start(self: &Arc<Self>, instance: &InstanceId) -> bool {
@@ -1050,10 +1187,16 @@ impl Node {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(instance.clone(), committed.clone());
-        let _ = self.with_store(|store| {
+        if let Err(error) = self.with_store(|store| {
             store.set_setting(&stopped_setting_key(instance), "0")?;
             Ok::<_, systemw_store::StoreError>(())
-        });
+        }) {
+            tracing::warn!(
+                instance = %instance,
+                error = %error,
+                "failed to clear the persisted stopped flag for an optimistic start"
+            );
+        }
         self.stopped
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1104,10 +1247,16 @@ impl Node {
         else {
             return false;
         };
+        let committed = state.committed();
+        let authority_lost =
+            committed.owner != self.node_id || committed.epoch < override_control.epoch;
         if state.handoff().is_some() {
+            if authority_lost {
+                self.yield_optimistic_owner(instance, Some(committed), true)
+                    .await;
+            }
             return false;
         }
-        let committed = state.committed();
         if committed.owner == self.node_id && committed.epoch >= override_control.epoch {
             if let Err(error) = self.with_store(|store| store.commit_control(instance, committed)) {
                 tracing::warn!(
@@ -1124,31 +1273,15 @@ impl Node {
             return true;
         }
         if committed.owner != self.node_id {
-            match cluster.try_takeover(instance).await {
-                Ok(Some(new_committed)) if new_committed.epoch >= override_control.epoch => {
-                    if let Err(error) =
-                        self.with_store(|store| store.commit_control(instance, &new_committed))
-                    {
-                        tracing::warn!(
-                            instance = %instance,
-                            error = %error,
-                            "failed to persist the reconciled takeover control record"
-                        );
-                    }
-                    self.optimistic_owners
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(instance);
-                    tracing::info!(instance = %instance, "optimistic ownership advanced via Raft takeover");
-                    return true;
-                }
-                _ => {
-                    self.renew_local_optimistic(instance);
-                }
-            }
-        } else {
-            self.renew_local_optimistic(instance);
+            let takeover = cluster.try_takeover(instance).await;
+            return self
+                .finish_optimistic_takeover(instance, &override_control, committed, takeover)
+                .await;
         }
+        // The control plane still names this node but at an older epoch than
+        // the optimistic override: the override is not authoritative.
+        self.yield_optimistic_owner(instance, Some(committed), true)
+            .await;
         false
     }
 
@@ -1277,9 +1410,12 @@ impl Node {
                     if handoff.stage == systemw_domain::HandoffStage::Committed
                         && handoff.to == self.node_id
                     {
-                        let _ = self
-                            .activate_local_instance(&instance, committed.clone(), true)
-                            .await;
+                        self.warn_on_err(
+                            &instance,
+                            "handoff activation recovery",
+                            self.activate_local_instance(&instance, committed.clone(), true, false),
+                        )
+                        .await;
                     } else if handoff.stage.is_pre_commit()
                         && handoff.from == self.node_id
                         && !cluster.is_handoff_running(&instance)
@@ -1290,7 +1426,12 @@ impl Node {
                             if handoff.to != self.node_id {
                                 cluster.discard_staged_on(&handoff.to, &instance).await;
                             }
-                            let _ = self.resume_local_instance(&instance).await;
+                            self.warn_on_err(
+                                &instance,
+                                "resume after aborted handoff",
+                                self.resume_local_instance(&instance),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1307,9 +1448,12 @@ impl Node {
                     .as_deref()
                     == Some("1");
                 if staged && stopped_setting {
-                    let _ = self
-                        .activate_local_instance(&instance, committed.clone(), true)
-                        .await;
+                    self.warn_on_err(
+                        &instance,
+                        "staged activation recovery",
+                        self.activate_local_instance(&instance, committed.clone(), true, true),
+                    )
+                    .await;
                     continue;
                 }
                 // Refresh an idle owner's lease before it expires so proxy
@@ -1798,7 +1942,7 @@ impl NodeHost for NodeClusterHost {
         from_handoff: bool,
     ) -> Result<(), String> {
         let node = self.upgrade()?;
-        node.activate_local_instance(instance, committed, from_handoff)
+        node.activate_local_instance(instance, committed, from_handoff, false)
             .await
     }
 
@@ -1913,5 +2057,106 @@ impl NodeHost for NodeClusterHost {
             store.apply_replica_checkpoint(instance, epoch, kv_seq, &delta, alarm)
         })
         .map_err(|e| format!("apply replica checkpoint: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use systemw_cluster::{ClusterConfig, ClusterNode, generate_secret_key};
+    use systemw_domain::{ControlState, Epoch, InstanceId, NodeId};
+
+    use crate::clock::now_micros;
+    use crate::config::NodeConfig;
+    use crate::node::Node;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optimistic_owner_yields_when_authoritative_state_disagrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_id = NodeId::new("node-a").unwrap();
+        let cluster_config = ClusterConfig::new(node_id.clone(), dir.path().join("cluster"))
+            .with_listen_addr("127.0.0.1:0".parse().unwrap())
+            .with_secret_key(generate_secret_key())
+            .with_lease_ttl_micros(30_000_000)
+            .with_max_skew_micros(1_000);
+        let cluster = ClusterNode::start(cluster_config).await.unwrap();
+        let node = Arc::new(
+            Node::open_with_control(
+                NodeConfig::new(node_id.clone(), dir.path()).with_lease_ttl_micros(30_000_000),
+                cluster.clone(),
+            )
+            .unwrap(),
+        );
+        node.bind_self();
+        node.attach_cluster(cluster.clone());
+        cluster.bootstrap().await.unwrap();
+        cluster
+            .wait_until_leader(Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let now = UnixMicros::new(now_micros().max(0) as u64);
+        let future = UnixMicros::new(now.get().saturating_add(30_000_000));
+        let cases = [
+            (
+                "other-owner",
+                CommittedControl {
+                    owner: NodeId::new("node-b").unwrap(),
+                    epoch: Epoch::INITIAL,
+                    lease_until: future,
+                },
+            ),
+            (
+                "lower-epoch",
+                CommittedControl {
+                    owner: node_id.clone(),
+                    epoch: Epoch::INITIAL,
+                    lease_until: future,
+                },
+            ),
+        ];
+        for (name, authoritative) in cases {
+            let instance = InstanceId::parse(name).unwrap();
+            let override_control = CommittedControl {
+                owner: node_id.clone(),
+                epoch: Epoch::INITIAL.next().unwrap(),
+                lease_until: UnixMicros::new(now.get().saturating_add(500)),
+            };
+            node.with_store(|store| store.commit_control(&instance, &override_control))
+                .unwrap();
+            node.optimistic_owners
+                .write()
+                .unwrap()
+                .insert(instance.clone(), override_control.clone());
+
+            let state = ControlState::from_committed(authoritative);
+            let reconciled = node
+                .reconcile_optimistic_owner(&instance, &cluster, &state)
+                .await;
+            assert!(!reconciled, "{name}: must not claim reconciliation");
+            assert!(
+                node.optimistic_owners
+                    .read()
+                    .unwrap()
+                    .get(&instance)
+                    .is_none(),
+                "{name}: the optimistic override must be removed"
+            );
+            assert!(
+                node.cluster_gate.lock().unwrap().frozen.contains(&instance),
+                "{name}: local execution must be fenced"
+            );
+            let local = node
+                .with_store(|store| store.load_control(&instance))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                local.lease_until, override_control.lease_until,
+                "{name}: the stale optimistic lease must not be renewed"
+            );
+        }
+        cluster.shutdown().await;
     }
 }

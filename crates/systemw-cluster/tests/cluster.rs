@@ -17,6 +17,10 @@ struct HostState {
     active: BTreeMap<InstanceId, Epoch>,
     replicated: Vec<(InstanceId, Epoch, u64)>,
     proxies: Vec<String>,
+    /// Instances whose Prepare must fail, to simulate an unhealthy candidate.
+    prepare_errors: BTreeMap<InstanceId, String>,
+    /// Every successful activation, for asserting it happened exactly once.
+    activations: Vec<(InstanceId, Epoch, bool)>,
 }
 
 struct TestHost {
@@ -49,10 +53,20 @@ impl NodeHost for TestHost {
 
     async fn prepare_package(
         &self,
-        _instance: &InstanceId,
+        instance: &InstanceId,
         metadata: Vec<u8>,
         artifacts: Vec<Artifact>,
     ) -> Result<HostReadiness, String> {
+        if let Some(error) = self
+            .state
+            .lock()
+            .unwrap()
+            .prepare_errors
+            .get(instance)
+            .cloned()
+        {
+            return Err(error);
+        }
         if metadata != b"test-metadata"
             || artifacts.len() != 1
             || artifacts[0].bytes != b"wasm-bytes"
@@ -131,6 +145,9 @@ impl NodeHost for TestHost {
             }
         }
         state.active.insert(instance.clone(), committed.epoch);
+        state
+            .activations
+            .push((instance.clone(), committed.epoch, from_handoff));
         Ok(())
     }
 
@@ -1274,4 +1291,261 @@ async fn remove_member_ignores_an_unrelated_handoff() {
     a.shutdown().await;
     b.shutdown().await;
     c.shutdown().await;
+}
+
+/// A dynamically joined node must be registered on existing followers, not
+/// only on the leader that ran the join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_learns_a_dynamically_joined_peer() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let c = node("node-c", secret_c, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    let c_addrs = c.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    a.register_peer(&node_c, &endpoint_c, &c_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    c.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    b.join(&node_a).await.unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+    // Make sure B already knows A as the leader before C joins: a follower
+    // accepts the registration from its current leader.
+    b.wait_for_leader(Duration::from_secs(10)).await.unwrap();
+
+    c.join(&node_a).await.unwrap();
+    wait_for_membership(&[&a, &b, &c], 3).await;
+
+    let info = b.cluster_info().await;
+    let learned = info
+        .peers
+        .iter()
+        .any(|peer| peer.node_id == node_c && peer.endpoint_id == endpoint_c);
+    assert!(
+        learned,
+        "follower B must learn the dynamically joined peer C; peers={:?}",
+        info.peers
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+/// A follower that forwards a forced release must not activate the new owner a
+/// second time (and must not fail because the leader already did).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_release_from_a_follower_does_not_activate_twice() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+
+    let (a, host_a) = node_and_host("node-a", secret_a, None, 30_000_000, 1_000_000, None).await;
+    let (b, _host_b) = node_and_host("node-b", secret_b, None, 30_000_000, 1_000_000, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    let instance = InstanceId::parse("follower-force-release").unwrap();
+    a.ensure_initial_owner(&instance, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    commit_handoff_without_activation(&a, &instance, &node_a, &node_b).await;
+
+    // B is the follower and the handoff target. It forwards the forced release
+    // to leader A, which activates the chosen new owner A.
+    b.wait_for_leader(Duration::from_secs(10)).await.unwrap();
+    let released = b
+        .force_release_handoff(&instance, Some(node_a.clone()))
+        .await
+        .expect("a follower must forward the forced release without a second activation");
+    assert_eq!(released.owner, node_a);
+    assert_eq!(released.epoch, Epoch::new(3).unwrap());
+
+    let activations: Vec<_> = host_a
+        .state
+        .lock()
+        .unwrap()
+        .activations
+        .iter()
+        .filter(|(activated, _, _)| *activated == instance)
+        .cloned()
+        .collect();
+    assert_eq!(
+        activations,
+        vec![(instance.clone(), Epoch::new(3).unwrap(), false)],
+        "the new owner must be activated exactly once"
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// An unreachable/unhealthy first handoff candidate must not abort the search
+/// for a healthy later candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_tries_later_candidates_after_a_prepare_error() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+
+    let (a, _host_a) = node_and_host("node-a", secret_a, None, 30_000_000, 1_000_000, None).await;
+    let (b, host_b) = node_and_host("node-b", secret_b, None, 30_000_000, 1_000_000, None).await;
+    let (c, _host_c) = node_and_host("node-c", secret_c, None, 30_000_000, 1_000_000, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    let c_addrs = c.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    a.register_peer(&node_c, &endpoint_c, &c_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    c.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    a.add_member(node_c.clone(), &endpoint_c, &c_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b, &c], 3).await;
+
+    let instance = InstanceId::parse("candidate-fallback").unwrap();
+    a.ensure_initial_owner(&instance, &node_a, UnixMicros::new(1))
+        .await
+        .unwrap();
+    // The first candidate (B, sorted before C) fails Prepare over the
+    // transport. Handoff must still reach C.
+    host_b.state.lock().unwrap().prepare_errors.insert(
+        instance.clone(),
+        "simulated prepare transport failure".to_owned(),
+    );
+
+    let committed = a
+        .handoff(&instance, None)
+        .await
+        .expect("handoff must try the healthy later candidate");
+    assert_eq!(committed.owner, node_c);
+    assert_eq!(committed.epoch, Epoch::new(2).unwrap());
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+/// The same Iroh endpoint id must not be rebound to a different node id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_peer_rejects_an_endpoint_id_bound_to_another_node() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    b.register_peer(&NodeId::new("node-a").unwrap(), &endpoint_a, &a_addrs)
+        .unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    a.add_member(node_b.clone(), &endpoint_b, &b_addrs)
+        .await
+        .unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    let error = a
+        .add_member(node_c, &endpoint_b, &b_addrs)
+        .await
+        .expect_err("an endpoint id already bound to node-b must not bind to node-c");
+    assert!(
+        error.to_string().contains("already bound to node"),
+        "got: {error}"
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// A peer that opens a stream and never sends a request must not hold the
+/// stream permit forever: the server bounds the read and resets the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_stream_read_timeout_releases_the_permit() {
+    use systemw_cluster::transport::{ALPN_CONTROL, read_frame, write_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let secret = generate_secret_key();
+    let dir = tempfile::tempdir().unwrap().keep();
+    let config = ClusterConfig::new(NodeId::new("node-a").unwrap(), dir)
+        .with_listen_addr("127.0.0.1:0".parse().unwrap())
+        .with_secret_key(secret)
+        .with_rpc_timeout(Duration::from_millis(250))
+        .with_max_streams(1);
+    let a = start_with_config(config, "node-a").await;
+    let a_addr = a.endpoint_addr();
+
+    let client_secret = generate_secret_key();
+    let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(iroh::SecretKey::from_bytes(&client_secret))
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+    let client_id = client.id().to_string();
+    a.register_peer(&NodeId::new(client_id.clone()).unwrap(), &client_id, &[])
+        .unwrap();
+    let connection = client.connect(a_addr, ALPN_CONTROL).await.unwrap();
+
+    // Hold the only stream permit with an incomplete frame: the server reads
+    // the length header and then waits for a payload that never arrives.
+    let (mut first_send, _first_recv) = connection.open_bi().await.unwrap();
+    first_send.write_all(&(64u32).to_be_bytes()).await.unwrap();
+    first_send.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // With the permit still held, this stream would be reset for overload.
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    write_frame(&mut send, &[0u8]).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv))
+        .await
+        .expect("the server must accept a new stream after the timed-out one")
+        .expect("the new stream must not be rejected as stream overload");
+    assert!(!reply.is_empty());
+
+    drop(first_send);
+    connection.close(0u32.into(), b"done");
+    client.close().await;
+    a.shutdown().await;
 }
