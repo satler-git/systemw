@@ -1421,12 +1421,19 @@ impl ClusterNode {
         let deadline = tokio::time::Instant::now() + self.config.join_timeout;
         let rpc_timeout = self.config.rpc_timeout.max(Duration::from_secs(30));
         let mut attempts: u32 = 0;
+        // The node named by the caller may not be the leader any more: a
+        // restarted node joins through a `--cluster-join` target that was
+        // written when the cluster looked different, and leadership can move
+        // while it is down. A follower answers `NotLeader(Some(leader))`, so
+        // follow that hint instead of retrying a node that can never serve the
+        // join -- otherwise the restart blocks for the whole `join_timeout`.
+        let mut leader = leader.clone();
         let response: JoinResponse = loop {
             attempts += 1;
             match self
                 .transport
                 .call_with_timeout(
-                    leader,
+                    &leader,
                     None,
                     ALPN_CONTROL,
                     &ControlRequest::Join(request.clone()),
@@ -1436,6 +1443,24 @@ impl ClusterNode {
             {
                 Ok(response) => break response,
                 Err(error) => {
+                    if let Some(next) = error
+                        .not_leader
+                        .as_deref()
+                        .and_then(|id| NodeId::new(id).ok())
+                        .filter(|next| *next != leader)
+                    {
+                        tracing::info!(
+                            previous = %leader,
+                            next = %next,
+                            attempt = attempts,
+                            "join target is not the leader; following the leader hint"
+                        );
+                        leader = next;
+                        // Bounded backoff so two nodes that disagree about who
+                        // leads cannot make this loop spin.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(ClusterError::Unavailable(format!(
                             "join with `{leader}` failed after {attempts} attempts within {:?}: {}",

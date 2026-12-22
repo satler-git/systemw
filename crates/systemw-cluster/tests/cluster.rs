@@ -947,6 +947,59 @@ async fn joining_an_existing_member_is_idempotent() {
     b.shutdown().await;
 }
 
+/// A join that names a *follower* must follow the `NotLeader` hint the follower
+/// replies with.
+///
+/// A restarted node joins through the `--cluster-join` target from its config,
+/// which may not be the leader any more: leadership can move while the node is
+/// down. Before this, `join` retried the same follower every second until
+/// `join_timeout` (90 s), so the node's startup blocked for the whole budget
+/// even though the reply already named the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_through_a_follower_follows_the_leader_hint() {
+    let secret_a = generate_secret_key();
+    let secret_b = generate_secret_key();
+    let secret_c = generate_secret_key();
+    let endpoint_a = endpoint_id_from_secret(&secret_a);
+    let endpoint_b = endpoint_id_from_secret(&secret_b);
+    let endpoint_c = endpoint_id_from_secret(&secret_c);
+    let node_a = NodeId::new("node-a").unwrap();
+    let node_b = NodeId::new("node-b").unwrap();
+    let node_c = NodeId::new("node-c").unwrap();
+
+    let a = node("node-a", secret_a, None).await;
+    let b = node("node-b", secret_b, None).await;
+    let c = node("node-c", secret_c, None).await;
+    let a_addrs = a.direct_addrs();
+    let b_addrs = b.direct_addrs();
+    let c_addrs = c.direct_addrs();
+    // Every node knows every other, so the hint is resolvable without discovery.
+    a.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    a.register_peer(&node_c, &endpoint_c, &c_addrs).unwrap();
+    b.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    b.register_peer(&node_c, &endpoint_c, &c_addrs).unwrap();
+    c.register_peer(&node_a, &endpoint_a, &a_addrs).unwrap();
+    c.register_peer(&node_b, &endpoint_b, &b_addrs).unwrap();
+    a.bootstrap().await.unwrap();
+    a.wait_until_leader(Duration::from_secs(10)).await.unwrap();
+    b.join(&node_a).await.unwrap();
+    wait_for_membership(&[&a, &b], 2).await;
+
+    // C joins through B, which is a follower: B answers `NotLeader(node-a)`.
+    let started = std::time::Instant::now();
+    c.join(&node_b).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "join through a follower took {elapsed:?}; the leader hint was not followed"
+    );
+    wait_for_membership(&[&a, &b, &c], 3).await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
 /// Drives a handoff to the `Committed` stage without activating the target —
 /// exactly the state left behind when the target dies after the Commit.
 async fn commit_handoff_without_activation(
